@@ -1,10 +1,15 @@
 //! AinForge editor: a 3D viewport with the Thumb Forge egui shell
 //! over it. `app` owns state and the frame loop, `ui` owns the
-//! layout, `gpu` owns the wgpu surface.
+//! layout, `gpu` owns the wgpu surface, `quality` the viewport
+//! resolution tiers, `cloud` owns the optional
+//! account/project sync (guest local editing needs none of it).
 
 mod app;
+mod browser;
+mod cloud;
 mod downloads;
 mod gpu;
+mod quality;
 mod ui;
 mod zoom;
 
@@ -76,6 +81,9 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // the saver needs the VM and activity pointers before the
     // handle moves into the event loop builder.
     downloads::init_android(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
+    // Same pointers for the ACTION_VIEW browser intent used by
+    // Discord sign-in (see browser.rs).
+    browser::init_android(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
     // Private app storage: projects/ lives here, no storage
     // permission needed.
     let data_dir = app.internal_data_path();

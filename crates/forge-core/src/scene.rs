@@ -147,6 +147,19 @@ impl SceneObject {
     }
 }
 
+/// World AABB of a box with local `half_extents` under `model`:
+/// each world half extent is the sum of the absolute matrix
+/// column contributions, which is exact for rotated and
+/// non-uniformly scaled boxes (a scaled plank rotated 90 degrees
+/// swaps its footprint axes instead of keeping a square).
+pub fn world_aabb_from_model(model: Mat4, half_extents: Vec3) -> (Vec3, Vec3) {
+    let center = model.transform_point3(Vec3::ZERO);
+    let half = model.x_axis.truncate().abs() * half_extents.x
+        + model.y_axis.truncate().abs() * half_extents.y
+        + model.z_axis.truncate().abs() * half_extents.z;
+    (center, half)
+}
+
 /// Whether a world matrix can be inverted without producing
 /// NaN/inf or absurd local transforms. A zero (or near-zero) scale
 /// axis anywhere in the parent chain makes the matrix singular:
@@ -452,6 +465,17 @@ impl Scene {
 
     pub fn world_location(&self, id: ObjectId) -> Vec3 {
         self.world_matrix(id).transform_point3(Vec3::ZERO)
+    }
+
+    /// World axis-aligned bounds `(center, half_extents)` of a
+    /// mesh object, correct under rotation and non-uniform scale.
+    /// None for fixtures and missing objects.
+    pub fn world_aabb(&self, id: ObjectId) -> Option<(Vec3, Vec3)> {
+        let kind = self.get(id)?.primitive()?;
+        Some(world_aabb_from_model(
+            self.world_matrix(id),
+            kind.half_extents(),
+        ))
     }
 
     /// Visible and every ancestor visible. Hidden parents hide
@@ -803,6 +827,37 @@ mod tests {
         // Hidden parent removes the whole subtree in one walk.
         scene.get_mut(ObjectId(0)).unwrap().visible = false;
         assert!(scene.visible_mesh_world_matrices().is_empty());
+    }
+
+    #[test]
+    fn world_aabb_tracks_rotation_and_scale() {
+        // Plank: scale x=5, z=0.25 resting at z=0.25.
+        let mut scene = Scene::starter();
+        let id = scene.selected.expect("cube");
+        if let Some(object) = scene.get_mut(id) {
+            object.transform.location = Vec3::new(0.0, 0.0, 0.25);
+            object.transform.scale = Vec3::new(5.0, 1.0, 0.25);
+        }
+        let (center, half) = scene.world_aabb(id).expect("mesh aabb");
+        assert!(close(center, Vec3::new(0.0, 0.0, 0.25)));
+        assert!(close(half, Vec3::new(5.0, 1.0, 0.25)), "half {half}");
+        // Rotated 90 degrees about Z, the long axis moves to Y.
+        if let Some(object) = scene.get_mut(id) {
+            object.transform.rotation_deg = Vec3::new(0.0, 0.0, 90.0);
+        }
+        let (_, half) = scene.world_aabb(id).expect("mesh aabb");
+        assert!(
+            close(half, Vec3::new(1.0, 5.0, 0.25)),
+            "rotated half {half}"
+        );
+        // Fixtures have no mesh bounds.
+        let sun = scene
+            .objects()
+            .iter()
+            .find(|o| matches!(o.kind, ObjectKind::SunLight))
+            .map(|o| o.id)
+            .expect("sun");
+        assert_eq!(scene.world_aabb(sun), None);
     }
 
     #[test]

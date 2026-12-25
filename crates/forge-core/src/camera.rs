@@ -6,7 +6,10 @@
 
 use glam::{Mat4, Vec3};
 
-pub(crate) const MIN_DISTANCE: f32 = 2.5;
+/// Closest the eye may get to the orbit target with nothing
+/// selected. A selected object raises this (see
+/// [`OrbitCamera::zoom_with_min`]) so pinch zoom cannot enter it.
+pub(crate) const MIN_DISTANCE: f32 = 1.2;
 pub(crate) const MAX_DISTANCE: f32 = 60.0;
 /// Pitch stops just short of the poles so the view never flips.
 pub(crate) const MAX_PITCH: f32 = 1.45;
@@ -53,11 +56,24 @@ impl OrbitCamera {
         (right, up, forward)
     }
 
+    /// Near plane for the current distance. A fixed 0.1 near with
+    /// a 200 far wastes depth precision and made coplanar edges
+    /// z-fight; scaling near with distance keeps the ratio sane
+    /// at both the 1.2 minimum and full zoom-out.
+    pub fn near_plane(&self) -> f32 {
+        near_plane_for(self.distance)
+    }
+
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         // glam's directx projection is Y-up with depth 0..1, which is
         // what wgpu expects on every backend. The vulkan variant is
         // Y-down and renders the scene upside down.
-        let proj = glam::camera::rh::proj::directx::perspective(0.8, aspect.max(0.1), 0.1, 200.0);
+        let proj = glam::camera::rh::proj::directx::perspective(
+            0.8,
+            aspect.max(0.1),
+            self.near_plane(),
+            200.0,
+        );
         let view = glam::camera::rh::view::look_at_mat4(self.eye(), self.target, Vec3::Z);
         proj * view
     }
@@ -82,8 +98,24 @@ impl OrbitCamera {
     /// wheel up). Clamped so the camera never enters the cube or
     /// loses the scene.
     pub fn zoom(&mut self, factor: f32) {
-        if factor > 0.0 {
-            self.distance = (self.distance / factor).clamp(MIN_DISTANCE, MAX_DISTANCE);
+        self.zoom_with_min(factor, MIN_DISTANCE);
+    }
+
+    /// Zoom with a caller-raised minimum distance, e.g. the
+    /// selected object's bounding sphere plus a margin, so pinch
+    /// zoom stops outside the object instead of entering it.
+    /// Zooming back out from inside that minimum (possible after
+    /// a pan) moves smoothly instead of jumping to the minimum.
+    pub fn zoom_with_min(&mut self, factor: f32, min_distance: f32) {
+        if factor > 0.0 && factor.is_finite() {
+            let min = min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
+            let desired = self.distance / factor;
+            self.distance = if desired < self.distance {
+                desired.max(min)
+            } else {
+                desired
+            }
+            .min(MAX_DISTANCE);
         }
     }
 
@@ -125,6 +157,21 @@ impl OrbitCamera {
             dir,
         }
     }
+}
+
+/// Near plane for an orbit distance: distance/20, floored so
+/// close-ups do not clip the selected face, capped so zoomed-out
+/// depth precision stays usable.
+pub fn near_plane_for(distance: f32) -> f32 {
+    (distance / 20.0).clamp(0.05, 1.0)
+}
+
+/// Minimum orbit distance that keeps the eye outside a bounding
+/// sphere (`center`, `radius`) around a possibly different orbit
+/// `target`, with a small margin. Never below the global minimum.
+pub fn min_distance_outside(target: Vec3, center: Vec3, radius: f32) -> f32 {
+    let needed = (center - target).length() + radius.max(0.0) + 0.35;
+    needed.clamp(MIN_DISTANCE, MAX_DISTANCE)
 }
 
 /// Projected length factor for a gizmo axis: the screen length of
@@ -284,6 +331,44 @@ mod tests {
         let fresh = OrbitCamera::starter();
         assert!(close(cam.eye(), fresh.eye()));
         assert!(close(cam.target, fresh.target));
+    }
+
+    #[test]
+    fn zoom_with_min_stops_outside_selected_object() {
+        // A unit cube at the target: bounding radius sqrt(3).
+        let min = min_distance_outside(
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            3.0_f32.sqrt(),
+        );
+        assert!((min - (3.0_f32.sqrt() + 0.35)).abs() < 1e-6);
+        let mut cam = OrbitCamera::starter();
+        cam.zoom_with_min(1000.0, min);
+        assert_eq!(cam.distance, min);
+        // Eye stays outside the bounding sphere.
+        assert!((cam.eye() - cam.target).length() > 3.0_f32.sqrt());
+        // Nothing selected: the global floor is 1.2, not inside.
+        let mut cam = OrbitCamera::starter();
+        cam.zoom(1000.0);
+        assert_eq!(cam.distance, 1.2);
+        // Zooming out from inside the minimum is smooth, no jump.
+        let mut cam = OrbitCamera::starter();
+        cam.distance = 1.5;
+        cam.zoom_with_min(0.9, min);
+        assert!(cam.distance > 1.5 && cam.distance < min);
+        // A huge selected object cannot push the minimum past max.
+        assert_eq!(
+            min_distance_outside(Vec3::ZERO, Vec3::ZERO, 10_000.0),
+            MAX_DISTANCE
+        );
+    }
+
+    #[test]
+    fn near_plane_scales_with_distance() {
+        assert!((near_plane_for(1.2) - 0.06).abs() < 1e-6);
+        assert!((near_plane_for(11.0) - 0.55).abs() < 1e-6);
+        assert_eq!(near_plane_for(60.0), 1.0);
+        assert_eq!(near_plane_for(0.0), 0.05);
     }
 
     #[test]

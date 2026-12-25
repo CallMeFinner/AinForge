@@ -18,6 +18,12 @@ use forge_core::{ObjectId, ObjectKind, OrbitCamera, PrimitiveKind, Scene};
 use forge_render::Shading;
 use glam::{EulerRot, Vec3};
 
+use crate::cloud::{
+    CloudError, CloudEvent, CloudProject, CloudService, DownloadedProject, ProjectVersion, Session,
+    MAX_CLOUD_PROJECTS, MAX_CLOUD_PROJECT_BYTES,
+};
+use crate::quality::Quality;
+
 pub const BG: Color32 = Color32::from_rgb(0x16, 0x18, 0x1D);
 pub const PANEL: Color32 = Color32::from_rgb(0x22, 0x26, 0x2E);
 pub const LINE: Color32 = Color32::from_rgb(0x34, 0x39, 0x45);
@@ -32,9 +38,9 @@ const AXIS_COLORS: [Color32; 3] = [
 const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
 /// Gizmo axes are drawn this long on screen regardless of zoom, so
 /// they stay thumb-sized at any camera distance.
-const GIZMO_LEN_PT: f32 = 110.0;
+const GIZMO_LEN_PT: f32 = 124.0;
 /// A press this close (points) to a gizmo axis grabs it.
-const GIZMO_PICK_PT: f32 = 28.0;
+const GIZMO_PICK_PT: f32 = 32.0;
 /// An axis pointing near the camera projects shorter than this; it
 /// cannot be dragged sensibly, so it is not pickable until the
 /// user orbits a little.
@@ -114,7 +120,24 @@ struct RedoPanel {
 enum ConfirmAction {
     NewProject,
     OpenProject(PathBuf),
-    SaveOverwrite { name: String, file_name: String },
+    SaveOverwrite {
+        name: String,
+        file_name: String,
+    },
+    /// Downloaded cloud project waiting on discarding unsaved
+    /// work (kept in `Editor::pending_cloud_open`).
+    OpenCloudProject {
+        name: String,
+    },
+    DeleteCloudProject {
+        id: String,
+        name: String,
+    },
+    RestoreCloudVersion {
+        id: String,
+        name: String,
+        version: u64,
+    },
 }
 
 pub struct Editor {
@@ -122,6 +145,9 @@ pub struct Editor {
     pub camera: OrbitCamera,
     pub tool: Tool,
     pub shading: Shading,
+    /// Viewport render-resolution tier (menu > Quality). The
+    /// egui shell always renders native; see quality.rs.
+    pub quality: Quality,
     pub panel: Option<RightPanel>,
     /// Center viewport in egui points; the app converts to pixels
     /// for the wgpu viewport and scissor.
@@ -168,6 +194,45 @@ pub struct Editor {
     /// Screen rects of floating panels from last frame, so the app
     /// never starts a viewport gesture on top of them.
     floating_rects: Vec<Rect>,
+    // -- cloud (Phase 1B) ------------------------------------------
+    /// Background network service; results arrive via
+    /// `poll_cloud` once per frame. Idle while signed out.
+    cloud: CloudService,
+    /// Signed-in session, restored from `session.json` on launch
+    /// and validated in the background. None = guest local mode,
+    /// which is fully functional.
+    session: Option<Session>,
+    show_account: bool,
+    /// Last account-panel message (sign-in errors, offline, …).
+    account_status: String,
+    /// A sign-in attempt is waiting on the browser/poll loop.
+    login_waiting: bool,
+    login_generation: u64,
+    login_url: Option<String>,
+    login_deadline: Option<Instant>,
+    cloud_projects: Vec<CloudProject>,
+    /// The cloud list has been fetched at least once this
+    /// sign-in, so "no projects" is a fact, not a guess.
+    cloud_loaded: bool,
+    /// A cloud project operation is in flight; cloud buttons
+    /// dim until its result lands.
+    cloud_busy: bool,
+    cloud_status: String,
+    /// Cloud project the open scene came from / was saved to.
+    /// "Save to cloud" updates it; None creates a new one.
+    current_cloud_id: Option<String>,
+    pending_cloud_open: Option<DownloadedProject>,
+    /// Cloud project whose version list is expanded in the
+    /// Projects panel, and the versions fetched for it.
+    versions_for: Option<String>,
+    cloud_versions: Vec<ProjectVersion>,
+    /// The expanded version list actually loaded (vs. failed),
+    /// so an empty list is never misreported.
+    versions_loaded: bool,
+    /// A cloud list fetch was attempted this sign-in. Stops
+    /// the panel auto-fetching every frame after a failure;
+    /// manual Refresh still retries.
+    cloud_fetch_attempted: bool,
 }
 
 impl Default for Editor {
@@ -187,6 +252,7 @@ impl Editor {
             camera: OrbitCamera::starter(),
             tool: Tool::Select,
             shading: Shading::Solid,
+            quality: Quality::platform_default(),
             panel: None,
             viewport_rect: Rect::NOTHING,
             history: History::new(),
@@ -212,6 +278,24 @@ impl Editor {
             confirm: None,
             exported_names: Vec::new(),
             floating_rects: Vec::new(),
+            cloud: CloudService::new(),
+            session: None,
+            show_account: false,
+            account_status: String::new(),
+            login_waiting: false,
+            login_generation: 0,
+            login_url: None,
+            login_deadline: None,
+            cloud_projects: Vec::new(),
+            cloud_loaded: false,
+            cloud_busy: false,
+            cloud_status: String::new(),
+            current_cloud_id: None,
+            pending_cloud_open: None,
+            versions_for: None,
+            cloud_versions: Vec::new(),
+            versions_loaded: false,
+            cloud_fetch_attempted: false,
         };
         if let Some(dir) = editor.projects_dir() {
             let _ = std::fs::create_dir_all(&dir);
@@ -244,7 +328,20 @@ impl Editor {
         if let Some(dir) = editor.exports_dir() {
             let _ = std::fs::create_dir_all(&dir);
         }
+        editor.quality = crate::quality::load_quality(editor.data_dir.as_deref());
         editor.save_as_name = editor.project_name.clone();
+        // Restore a previous sign-in, if any, and validate it in
+        // the background. Guest mode (no session file) starts
+        // exactly as before; a dead token signs out with a
+        // status, an offline check keeps the session and says so.
+        if let Some(path) = editor.session_file() {
+            if let Some(session) = crate::cloud::load_session(&path) {
+                editor.account_status =
+                    format!("Signed in as {} — checking session…", session.user.username);
+                editor.cloud.validate_session(session.token.clone());
+                editor.session = Some(session);
+            }
+        }
         editor
     }
 
@@ -561,6 +658,7 @@ impl Editor {
         self.pending_edit_for = None;
         self.name_edit_for = None;
         self.saved_file = None;
+        self.current_cloud_id = None;
         self.unsaved = false;
         self.status = "New project".to_string();
         self.mark_dirty();
@@ -577,32 +675,49 @@ impl Editor {
         };
         match forge_core::project::load_json(&text) {
             Ok((name, scene, camera)) => {
-                self.project_name = name;
-                self.save_as_name = self.project_name.clone();
-                self.scene = scene;
-                self.camera = camera;
-                self.history.clear();
-                self.redo_panel = None;
-                self.pending_edit = None;
-                self.pending_edit_changed = false;
-                self.pending_edit_for = None;
-                self.name_edit_for = None;
-                self.saved_file = path.file_name().map(|n| n.to_string_lossy().into_owned());
-                self.unsaved = false;
-                self.status = format!("Opened {}", self.project_name);
-                if self.mesh_count() > forge_render::MAX_RENDERABLE_OBJECTS {
-                    self.status = format!(
-                        "Opened {} — {} objects over the {} render limit, extras will not draw",
-                        self.project_name,
-                        self.mesh_count(),
-                        forge_render::MAX_RENDERABLE_OBJECTS
-                    );
-                }
-                self.mark_dirty();
-                self.flush_autosave();
+                let saved_file = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                self.apply_loaded_project(name, scene, camera, saved_file, None);
             }
             Err(error) => self.status = format!("Open failed: {error}"),
         }
+    }
+
+    /// Replaces the editor scene with an already-validated
+    /// project (local file or cloud download — both arrive here
+    /// through `forge_core::project::load_json`). Exactly one of
+    /// `saved_file` / `cloud_id` names where it came from.
+    fn apply_loaded_project(
+        &mut self,
+        name: String,
+        scene: Scene,
+        camera: OrbitCamera,
+        saved_file: Option<String>,
+        cloud_id: Option<String>,
+    ) {
+        self.project_name = name;
+        self.save_as_name = self.project_name.clone();
+        self.scene = scene;
+        self.camera = camera;
+        self.history.clear();
+        self.redo_panel = None;
+        self.pending_edit = None;
+        self.pending_edit_changed = false;
+        self.pending_edit_for = None;
+        self.name_edit_for = None;
+        self.saved_file = saved_file;
+        self.current_cloud_id = cloud_id;
+        self.unsaved = false;
+        self.status = format!("Opened {}", self.project_name);
+        if self.mesh_count() > forge_render::MAX_RENDERABLE_OBJECTS {
+            self.status = format!(
+                "Opened {} — {} objects over the {} render limit, extras will not draw",
+                self.project_name,
+                self.mesh_count(),
+                forge_render::MAX_RENDERABLE_OBJECTS
+            );
+        }
+        self.mark_dirty();
+        self.flush_autosave();
     }
 
     fn refresh_files(&mut self) {
@@ -622,11 +737,544 @@ impl Editor {
         self.project_files.sort();
     }
 
+    // -- cloud ------------------------------------------------------
+
+    fn session_file(&self) -> Option<PathBuf> {
+        self.data_dir
+            .as_ref()
+            .map(|dir| crate::cloud::session_path(dir))
+    }
+
+    fn persist_session(&mut self) {
+        let (Some(path), Some(session)) = (self.session_file(), self.session.clone()) else {
+            return;
+        };
+        if let Err(error) = crate::cloud::save_session(&path, &session) {
+            // Signed in for this run, but say plainly that it
+            // will not survive a restart.
+            self.account_status = format!("{error} Sign-in will not be remembered.");
+        }
+    }
+
+    /// Drops the local session and everything tied to it. Local
+    /// projects, autosave, and the open scene are untouched —
+    /// guest mode is the same editor.
+    fn sign_out_locally(&mut self, message: String) {
+        self.session = None;
+        // Any cloud result still in flight belongs to the old
+        // account; drop it when it lands.
+        self.cloud.invalidate_pending();
+        self.cloud_fetch_attempted = false;
+        if let Some(path) = self.session_file() {
+            crate::cloud::clear_session(&path);
+        }
+        self.cloud_projects.clear();
+        self.cloud_loaded = false;
+        self.cloud_busy = false;
+        self.current_cloud_id = None;
+        self.pending_cloud_open = None;
+        self.versions_for = None;
+        self.cloud_versions.clear();
+        self.account_status = message;
+    }
+
+    /// A 401 from any cloud call means the stored token is dead:
+    /// sign out locally and say so, instead of failing forever.
+    fn handle_cloud_error(&mut self, error: &CloudError) {
+        if error.is_unauthorized() {
+            let message = error.to_string();
+            self.sign_out_locally(message.clone());
+            self.status = message;
+            self.cloud_status = String::new();
+        } else {
+            self.cloud_status = error.to_string();
+            self.status = error.to_string();
+        }
+    }
+
+    fn start_sign_in(&mut self) {
+        if self.login_waiting || self.session.is_some() {
+            return;
+        }
+        self.login_generation = self.cloud.start_login();
+        self.login_waiting = true;
+        self.login_url = None;
+        self.login_deadline = None;
+        self.account_status = "Contacting the AinForge server…".to_string();
+    }
+
+    fn cancel_sign_in(&mut self) {
+        self.cloud.cancel_login();
+        self.login_waiting = false;
+        self.login_url = None;
+        self.login_deadline = None;
+        self.account_status = "Sign-in cancelled.".to_string();
+    }
+
+    fn sign_out(&mut self) {
+        if let Some(session) = self.session.take() {
+            // Best effort server-side; local sign-out happens now
+            // regardless of connection.
+            self.cloud.logout(session.token);
+        }
+        self.sign_out_locally("Signed out on this device.".to_string());
+        self.status = "Signed out — local projects still work".to_string();
+    }
+
+    fn refresh_cloud_projects(&mut self) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.cloud_busy {
+            return;
+        }
+        self.cloud_busy = true;
+        self.cloud_fetch_attempted = true;
+        self.cloud_status = "Loading cloud projects…".to_string();
+        self.cloud.refresh_projects(session.token.clone());
+    }
+
+    fn request_open_cloud_project(&mut self, id: String) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.cloud_busy {
+            return;
+        }
+        self.cloud_busy = true;
+        self.cloud_status = "Downloading from cloud…".to_string();
+        self.cloud.open_project(session.token.clone(), id);
+    }
+
+    /// Downloaded project arrived: validate through the same
+    /// loader as local files, and confirm first if opening it
+    /// would discard unsaved work (checked now, not at click
+    /// time, so edits made during the download are protected).
+    fn receive_cloud_project(&mut self, downloaded: DownloadedProject) {
+        if self.has_unsaved_work() {
+            self.confirm = Some(ConfirmAction::OpenCloudProject {
+                name: downloaded.name.clone(),
+            });
+            self.pending_cloud_open = Some(downloaded);
+        } else {
+            self.open_cloud_project(downloaded);
+        }
+    }
+
+    fn open_cloud_project(&mut self, downloaded: DownloadedProject) {
+        match forge_core::project::load_json(&downloaded.data) {
+            Ok((name, scene, camera)) => {
+                // The cloud name is what the user tapped; the
+                // file's inner name should match, but trust the
+                // listing when they disagree.
+                let name = if downloaded.name.trim().is_empty() {
+                    name
+                } else {
+                    downloaded.name.clone()
+                };
+                self.apply_loaded_project(name, scene, camera, None, Some(downloaded.id));
+                self.cloud_status = format!("Opened {} from cloud", self.project_name);
+            }
+            Err(error) => {
+                self.cloud_status = format!("Cloud project is damaged: {error}");
+                self.status = self.cloud_status.clone();
+            }
+        }
+    }
+
+    fn save_to_cloud(&mut self) {
+        let Some(token) = self.session.as_ref().map(|session| session.token.clone()) else {
+            return;
+        };
+        if self.cloud_busy {
+            return;
+        }
+        self.commit_pending_edits();
+        let name = {
+            let typed = self.save_as_name.trim();
+            if typed.is_empty() {
+                self.project_name.clone()
+            } else {
+                typed.to_string()
+            }
+        };
+        if name.chars().count() > 80 {
+            self.cloud_status =
+                "Project name is over 80 characters — shorten it to save to cloud.".to_string();
+            self.status = self.cloud_status.clone();
+            return;
+        }
+        let data = match forge_core::project::save_json(&name, &self.scene, &self.camera) {
+            Ok(data) => data,
+            Err(error) => {
+                self.cloud_status = format!("Save to cloud failed: {error}");
+                return;
+            }
+        };
+        if data.len() > MAX_CLOUD_PROJECT_BYTES {
+            self.cloud_status = format!(
+                "Project is {:.1} MiB — over the {} MiB cloud limit. It is still saved locally.",
+                data.len() as f32 / (1024.0 * 1024.0),
+                MAX_CLOUD_PROJECT_BYTES / (1024 * 1024)
+            );
+            self.status = self.cloud_status.clone();
+            return;
+        }
+        self.cloud_busy = true;
+        self.cloud_status = if self.current_cloud_id.is_some() {
+            "Updating cloud project…".to_string()
+        } else {
+            "Saving to cloud…".to_string()
+        };
+        self.cloud
+            .save_project(token, self.current_cloud_id.clone(), name, data);
+    }
+
+    fn request_delete_cloud_project(&mut self, id: String, name: String) {
+        self.confirm = Some(ConfirmAction::DeleteCloudProject { id, name });
+    }
+
+    fn delete_cloud_project(&mut self, id: String) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.cloud_busy {
+            return;
+        }
+        self.cloud_busy = true;
+        self.cloud_status = "Deleting cloud project…".to_string();
+        self.cloud.delete_project(session.token.clone(), id);
+    }
+
+    /// Expands/collapses a project's version list, fetching it
+    /// on expand. The server keeps the last 5 versions.
+    fn toggle_cloud_versions(&mut self, id: String) {
+        if self.versions_for.as_deref() == Some(id.as_str()) {
+            self.versions_for = None;
+            self.cloud_versions.clear();
+            return;
+        }
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.cloud_busy {
+            return;
+        }
+        self.versions_for = Some(id.clone());
+        self.cloud_versions.clear();
+        self.versions_loaded = false;
+        self.cloud_busy = true;
+        self.cloud_status = "Loading versions…".to_string();
+        self.cloud.list_versions(session.token.clone(), id);
+    }
+
+    fn restore_cloud_version(&mut self, id: String, version: u64) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        if self.cloud_busy {
+            return;
+        }
+        self.cloud_busy = true;
+        self.cloud_status = format!("Restoring version {version}…");
+        self.cloud
+            .restore_version(session.token.clone(), id, version);
+    }
+
+    /// Drains finished background cloud work. Called once per
+    /// frame from `show`; every branch updates honest status
+    /// text, nothing blocks.
+    fn poll_cloud(&mut self) {
+        while let Some(event) = self.cloud.poll_event() {
+            match event {
+                CloudEvent::LoginUrl {
+                    generation,
+                    url,
+                    expires_in,
+                } => {
+                    if generation != self.login_generation || !self.login_waiting {
+                        continue;
+                    }
+                    self.login_deadline = Some(Instant::now() + Duration::from_secs(expires_in));
+                    match crate::browser::open_url(&url) {
+                        Ok(()) => {
+                            self.account_status =
+                                "Finish signing in in your browser, then come back here."
+                                    .to_string();
+                        }
+                        Err(error) => {
+                            // Polling continues; the panel shows
+                            // the link so sign-in can still finish.
+                            self.account_status = error;
+                        }
+                    }
+                    self.login_url = Some(url);
+                }
+                CloudEvent::LoginDone { generation, result } => {
+                    if generation != self.login_generation || !self.login_waiting {
+                        continue;
+                    }
+                    self.login_waiting = false;
+                    self.login_url = None;
+                    self.login_deadline = None;
+                    match result {
+                        Ok(session) => {
+                            self.account_status = format!("Signed in as {}", session.user.username);
+                            self.status = format!("Signed in as {}", session.user.username);
+                            self.session = Some(session);
+                            // Drop anything spawned as guest /
+                            // previous account, then fetch fresh.
+                            self.cloud.invalidate_pending();
+                            self.cloud_fetch_attempted = false;
+                            self.persist_session();
+                            self.refresh_cloud_projects();
+                        }
+                        Err(error) => {
+                            self.account_status = error.to_string();
+                            self.status = error.to_string();
+                        }
+                    }
+                }
+                CloudEvent::Me(result) => match result {
+                    Ok(user) => {
+                        if let Some(session) = &mut self.session {
+                            session.user = user;
+                            self.account_status = format!("Signed in as {}", session.user.username);
+                            self.persist_session();
+                        }
+                    }
+                    Err(error) if error.is_unauthorized() => {
+                        let message = error.to_string();
+                        self.sign_out_locally(message.clone());
+                        self.status = message;
+                    }
+                    Err(error) => {
+                        // Offline at launch: keep the session,
+                        // say it could not be verified.
+                        if self.session.is_some() {
+                            self.account_status = format!(
+                                "Could not verify your session ({error}) \
+                                 You stay signed in on this device."
+                            );
+                        }
+                    }
+                },
+                CloudEvent::Projects(result) => {
+                    self.cloud_busy = false;
+                    if self.session.is_none() {
+                        continue;
+                    }
+                    match result {
+                        Ok(projects) => {
+                            self.cloud_projects = projects;
+                            self.cloud_loaded = true;
+                            self.cloud_status = format!(
+                                "{} cloud project{}",
+                                self.cloud_projects.len(),
+                                if self.cloud_projects.len() == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            );
+                        }
+                        Err(error) => self.handle_cloud_error(&error),
+                    }
+                }
+                CloudEvent::Opened(result) => {
+                    self.cloud_busy = false;
+                    if self.session.is_none() {
+                        continue;
+                    }
+                    match result {
+                        Ok(downloaded) => self.receive_cloud_project(downloaded),
+                        Err(error) => {
+                            let not_found = error.is_not_found();
+                            self.handle_cloud_error(&error);
+                            if not_found {
+                                self.refresh_cloud_projects();
+                            }
+                        }
+                    }
+                }
+                CloudEvent::Saved(result) => {
+                    self.cloud_busy = false;
+                    if self.session.is_none() {
+                        continue;
+                    }
+                    match result {
+                        Ok(saved) => {
+                            self.current_cloud_id = Some(saved.id.clone());
+                            self.project_name = saved.name.clone();
+                            self.save_as_name = saved.name.clone();
+                            self.unsaved = false;
+                            self.cloud_status = if saved.created {
+                                format!("Saved {} to cloud", saved.name)
+                            } else {
+                                format!("Updated {} in cloud", saved.name)
+                            };
+                            self.status = self.cloud_status.clone();
+                            // Reflect it in the list locally; a
+                            // manual Refresh re-reads the server.
+                            match self.cloud_projects.iter_mut().find(|p| p.id == saved.id) {
+                                Some(entry) => {
+                                    entry.name = saved.name.clone();
+                                    entry.size = saved.size;
+                                    entry.updated_at = "just now".to_string();
+                                }
+                                None => self.cloud_projects.insert(
+                                    0,
+                                    CloudProject {
+                                        id: saved.id.clone(),
+                                        name: saved.name.clone(),
+                                        size: saved.size,
+                                        updated_at: "just now".to_string(),
+                                    },
+                                ),
+                            }
+                            self.cloud_loaded = true;
+                            self.mark_dirty();
+                            self.flush_autosave();
+                        }
+                        Err(error) => {
+                            if error.is_not_found() {
+                                // Linked project was deleted
+                                // elsewhere; next save creates a
+                                // fresh one instead of failing
+                                // forever.
+                                self.current_cloud_id = None;
+                                self.handle_cloud_error(&error);
+                                self.cloud_status = format!(
+                                    "{} Save to cloud again to create it as new.",
+                                    self.cloud_status
+                                );
+                            } else {
+                                self.handle_cloud_error(&error);
+                            }
+                        }
+                    }
+                }
+                CloudEvent::Deleted { id, result } => {
+                    self.cloud_busy = false;
+                    if self.session.is_none() {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.cloud_projects.retain(|p| p.id != id);
+                            if self.versions_for.as_deref() == Some(id.as_str()) {
+                                self.versions_for = None;
+                                self.cloud_versions.clear();
+                            }
+                            if self.current_cloud_id.as_deref() == Some(id.as_str()) {
+                                self.current_cloud_id = None;
+                            }
+                            self.cloud_status = "Cloud project deleted".to_string();
+                            self.status = self.cloud_status.clone();
+                        }
+                        Err(error) if error.is_not_found() => {
+                            self.cloud_projects.retain(|p| p.id != id);
+                            if self.current_cloud_id.as_deref() == Some(id.as_str()) {
+                                self.current_cloud_id = None;
+                            }
+                            self.cloud_status =
+                                "That cloud project was already deleted.".to_string();
+                        }
+                        Err(error) => self.handle_cloud_error(&error),
+                    }
+                }
+                CloudEvent::Versions { id, result } => {
+                    self.cloud_busy = false;
+                    if self.session.is_none() || self.versions_for.as_deref() != Some(&id) {
+                        continue;
+                    }
+                    match result {
+                        Ok(versions) => {
+                            self.cloud_versions = versions;
+                            self.versions_loaded = true;
+                            self.cloud_status = format!(
+                                "{} version{} kept (last 5)",
+                                self.cloud_versions.len(),
+                                if self.cloud_versions.len() == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            );
+                        }
+                        Err(error) => self.handle_cloud_error(&error),
+                    }
+                }
+                CloudEvent::Restored { id, result } => {
+                    self.cloud_busy = false;
+                    if self.session.is_none() {
+                        continue;
+                    }
+                    match result {
+                        Ok(restored) => {
+                            self.cloud_status =
+                                "Version restored as the current cloud version".to_string();
+                            self.status = self.cloud_status.clone();
+                            // The version list changed (restore
+                            // is a new version); collapse it so
+                            // stale numbers are never shown.
+                            self.versions_for = None;
+                            self.cloud_versions.clear();
+                            if let Some(downloaded) = restored {
+                                if self.current_cloud_id.as_deref() == Some(&id) {
+                                    self.receive_cloud_project(downloaded);
+                                }
+                            }
+                            self.refresh_cloud_projects();
+                        }
+                        Err(error) => self.handle_cloud_error(&error),
+                    }
+                }
+            }
+        }
+    }
+
     // -- object actions ---------------------------------------------
 
     fn selected_mesh(&self) -> Option<ObjectId> {
         let id = self.scene.selected?;
         self.scene.get(id).filter(|o| o.is_mesh()).map(|o| o.id)
+    }
+
+    /// Closest pinch/wheel zoom may bring the eye to the orbit
+    /// target: outside the selected object's bounding sphere
+    /// (world AABB diagonal) plus a margin, so zooming in never
+    /// enters the selected object. Nothing selected keeps the
+    /// camera's global 1.2 floor.
+    pub fn min_camera_distance(&self) -> f32 {
+        let Some(id) = self.selected_mesh() else {
+            return forge_core::min_distance_outside(self.camera.target, self.camera.target, 0.0);
+        };
+        match self.scene.world_aabb(id) {
+            Some((center, half)) => {
+                forge_core::min_distance_outside(self.camera.target, center, half.length())
+            }
+            None => forge_core::min_distance_outside(self.camera.target, self.camera.target, 0.0),
+        }
+    }
+
+    /// Sets the viewport quality tier and persists it in app
+    /// storage. A failed write still applies for this run and
+    /// says so in the status line.
+    fn set_quality(&mut self, quality: Quality) {
+        self.quality = quality;
+        match &self.data_dir {
+            Some(dir) => match crate::quality::save_quality(dir, quality) {
+                Ok(()) => self.status = format!("Viewport quality: {}", quality.label()),
+                Err(_) => {
+                    self.status = format!(
+                        "Viewport quality: {} (not saved, resets on restart)",
+                        quality.label()
+                    )
+                }
+            },
+            None => self.status = format!("Viewport quality: {}", quality.label()),
+        }
     }
 
     /// Status suffix when the scene is near the renderable
@@ -849,6 +1497,9 @@ struct GizmoGeom {
     axis_world: [Vec3; 3],
     axis_len_world: f32,
     rings: [Vec<Pos2>; 3],
+    /// Per ring point: on the camera side of the object center.
+    /// Back halves draw dimmer so the ring reads as 3D.
+    ring_front: [Vec<bool>; 3],
 }
 
 impl Editor {
@@ -939,7 +1590,9 @@ impl Editor {
                 .unwrap_or(center);
         }
         let mut rings: [Vec<Pos2>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let mut ring_front: [Vec<bool>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         if self.tool == Tool::Rotate {
+            let (_, _, forward) = self.camera.basis();
             for axis in 0..3 {
                 let a = axis_world[axis];
                 let helper = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
@@ -947,9 +1600,11 @@ impl Editor {
                 let v = a.cross(u);
                 for step in 0..=48 {
                     let angle = step as f32 / 48.0 * std::f32::consts::TAU;
-                    let point = origin + (u * angle.cos() + v * angle.sin()) * axis_len_world;
-                    if let Some(screen) = self.project_to_screen(point) {
+                    let offset = (u * angle.cos() + v * angle.sin()) * axis_len_world;
+                    if let Some(screen) = self.project_to_screen(origin + offset) {
                         rings[axis].push(screen);
+                        // Toward the eye is opposite camera forward.
+                        ring_front[axis].push(offset.dot(forward) < 0.0);
                     }
                 }
             }
@@ -961,6 +1616,7 @@ impl Editor {
             axis_world,
             axis_len_world,
             rings,
+            ring_front,
         })
     }
 
@@ -1241,8 +1897,11 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.extreme_bg_color = BG;
     style.visuals.widgets.noninteractive.bg_fill = PANEL;
     style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    style.visuals.widgets.inactive.bg_fill = PANEL;
+    // Slider rail color. This was PANEL, the same as the panel
+    // fill, so the redo slider track was invisible on the phone.
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x3A, 0x41, 0x50);
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    style.visuals.slider_trailing_fill = true;
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2B, 0x30, 0x3B);
     style.visuals.widgets.active.bg_fill = Color32::from_rgb(0x33, 0x39, 0x46);
     style.visuals.selection.bg_fill = ORANGE;
@@ -1251,11 +1910,15 @@ fn apply_theme(ctx: &egui::Context) {
     // Thumb Forge rule: every interactive target at least 48 design points,
     // including built-in widgets (checkbox, DragValue, slider).
     style.spacing.interact_size = vec2(48.0, 48.0);
+    style.spacing.slider_rail_height = 8.0;
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
 pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     apply_theme(ctx);
+    // Finished background cloud work lands before layout, so
+    // panels never draw one frame of stale account state.
+    editor.poll_cloud();
     editor.floating_rects.clear();
     ctx.root_ui(|ui| {
         top_bar(ui, editor, fps);
@@ -1278,6 +1941,9 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     }
     if editor.show_menu {
         menu_panel(ctx, editor);
+    }
+    if editor.show_account {
+        account_panel(ctx, editor);
     }
     if editor.show_about {
         about_window(ctx, editor);
@@ -1345,7 +2011,7 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     editor.redo();
                 }
 
-                // Right side: shading toggle and FPS.
+                // Right side: account, shading toggle, FPS.
                 let right = rect.right() - 14.0;
                 let fps_text = format!("{fps:.0} FPS");
                 ui.painter().text(
@@ -1361,8 +2027,73 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     vec2(toggle_w, 54.0),
                 );
                 shading_toggle(ui, toggle_rect, editor);
+                account_button(ui, editor, toggle_rect.left() - 12.0, rect.center().y);
             });
         });
+}
+
+/// Top-bar account entry, right-aligned ending at `right_edge`:
+/// an initial avatar circle + username when signed in, a plain
+/// "Sign in" button as guest. Either way it opens the account
+/// panel; 48 tall like every other target.
+fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, center_y: f32) {
+    let (label, initial) = match &editor.session {
+        Some(session) => (
+            truncate(&session.user.username, 14),
+            Some(session.user.initial()),
+        ),
+        None => ("Sign in".to_string(), None),
+    };
+    // Width from the label at 14pt (~7.5pt/char) plus padding;
+    // the avatar circle takes its own 40 when present.
+    let text_w = label.chars().count() as f32 * 7.5;
+    let width = text_w + if initial.is_some() { 72.0 } else { 36.0 };
+    let rect = Rect::from_min_size(pos2(right_edge - width, center_y - 24.0), vec2(width, 48.0));
+    let response = ui.interact(rect, ui.scope_id().with("account"), Sense::click());
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::same(10),
+        if response.hovered() || response.is_pointer_button_down_on() {
+            Color32::from_rgb(0x2B, 0x30, 0x3B)
+        } else {
+            PANEL
+        },
+    );
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(10),
+        Stroke::new(
+            if editor.show_account { 1.2 } else { 1.0 },
+            if editor.show_account { ORANGE } else { LINE },
+        ),
+        StrokeKind::Inside,
+    );
+    let text_x = match &initial {
+        Some(initial) => {
+            let center = pos2(rect.left() + 28.0, rect.center().y);
+            ui.painter().circle_filled(center, 17.0, ORANGE);
+            ui.painter().text(
+                center,
+                Align2::CENTER_CENTER,
+                initial,
+                FontId::proportional(16.0),
+                Color32::from_rgb(0x1C, 0x12, 0x06),
+            );
+            rect.left() + 54.0
+        }
+        None => rect.left() + 18.0,
+    };
+    ui.painter().text(
+        pos2(text_x, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.0),
+        TEXT,
+    );
+    if response.clicked() {
+        editor.show_account = !editor.show_account;
+        editor.show_menu = false;
+    }
 }
 
 fn shading_toggle(ui: &mut egui::Ui, rect: Rect, editor: &mut Editor) {
@@ -1979,36 +2710,38 @@ fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
         .frame(Frame::new().fill(BG).inner_margin(14.0))
         .show(ui, |ui| {
             panel_title(ui, "Projects");
-            ui.label(egui::RichText::new("Save as").color(MUTED).size(13.0));
-            ui.add_sized(
-                [ui.available_width(), 48.0],
-                egui::TextEdit::singleline(&mut editor.save_as_name).hint_text("Project name"),
-            );
-            if button(ui, "Save Project", ui.available_width(), true, false).clicked() {
-                let name = editor.save_as_name.trim().to_string();
-                if name.is_empty() {
-                    editor.status = "Project name cannot be empty".to_string();
-                } else {
-                    editor.request_save(name);
-                }
-            }
-            ui.add_space(6.0);
-            ui.label(
-                egui::RichText::new("Projects save in projects/ · exports go to Downloads")
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            ui.add_space(12.0);
-            ui.label(
-                egui::RichText::new("Saved projects")
-                    .color(MUTED)
-                    .size(13.0),
-            );
-            if editor.project_files.is_empty() {
-                ui.label(egui::RichText::new("No saved projects yet").color(MUTED));
-            }
-            let files = editor.project_files.clone();
+            // One scroll area for local + cloud: both lists can
+            // grow past the panel height.
             egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label(egui::RichText::new("Save as").color(MUTED).size(13.0));
+                ui.add_sized(
+                    [ui.available_width(), 48.0],
+                    egui::TextEdit::singleline(&mut editor.save_as_name).hint_text("Project name"),
+                );
+                if button(ui, "Save Project", ui.available_width(), true, false).clicked() {
+                    let name = editor.save_as_name.trim().to_string();
+                    if name.is_empty() {
+                        editor.status = "Project name cannot be empty".to_string();
+                    } else {
+                        editor.request_save(name);
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Projects save in projects/ · exports go to Downloads")
+                        .size(12.0)
+                        .color(MUTED),
+                );
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("Saved projects")
+                        .color(MUTED)
+                        .size(13.0),
+                );
+                if editor.project_files.is_empty() {
+                    ui.label(egui::RichText::new("No saved projects yet").color(MUTED));
+                }
+                let files = editor.project_files.clone();
                 for path in &files {
                     let label = path
                         .file_stem()
@@ -2032,8 +2765,228 @@ fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                         }
                     });
                 }
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+                cloud_section(ui, editor);
             });
         });
+}
+
+/// Cloud projects under the local list. Signed out it is a
+/// sign-in prompt (guest local work needs no account); signed
+/// in it lists the account's projects with Open/Delete, plus
+/// Save to cloud for the open scene.
+fn cloud_section(ui: &mut egui::Ui, editor: &mut Editor) {
+    ui.label(
+        egui::RichText::new("CLOUD PROJECTS")
+            .size(12.5)
+            .strong()
+            .color(MUTED),
+    );
+    ui.add_space(8.0);
+    if editor.session.is_none() {
+        ui.label(
+            egui::RichText::new(
+                "Sign in with Discord to save projects to your account. \
+                 Local projects work without an account.",
+            )
+            .size(13.0)
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+        if button(ui, "Sign in", ui.available_width(), true, false).clicked() {
+            editor.show_account = true;
+        }
+        return;
+    }
+    // First open of the panel after sign-in fetches the list;
+    // after that Refresh is manual, so the panel never hammers
+    // the server just by being drawn.
+    if !editor.cloud_loaded && !editor.cloud_fetch_attempted && !editor.cloud_busy {
+        editor.refresh_cloud_projects();
+    }
+    let busy = editor.cloud_busy;
+    let save_label = if editor.current_cloud_id.is_some() {
+        "Save to cloud (update)"
+    } else {
+        "Save to cloud (new)"
+    };
+    if button(ui, save_label, ui.available_width(), !busy, false).clicked() && !busy {
+        editor.save_to_cloud();
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let half = (ui.available_width() - 8.0) / 2.0;
+        if button(ui, "Refresh", half, !busy, false).clicked() && !busy {
+            editor.refresh_cloud_projects();
+        }
+        ui.add_space(0.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{}/{MAX_CLOUD_PROJECTS} projects",
+                editor.cloud_projects.len()
+            ))
+            .size(13.0)
+            .color(MUTED),
+        );
+    });
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(format!(
+            "Max {MAX_CLOUD_PROJECTS} projects · {} MiB each",
+            MAX_CLOUD_PROJECT_BYTES / (1024 * 1024)
+        ))
+        .size(12.0)
+        .color(MUTED),
+    );
+    if !editor.cloud_status.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(&editor.cloud_status)
+                .size(13.0)
+                .color(TEXT),
+        );
+    }
+    ui.add_space(10.0);
+    if editor.cloud_loaded && editor.cloud_projects.is_empty() {
+        ui.label(egui::RichText::new("No cloud projects yet").color(MUTED));
+    }
+    let projects = editor.cloud_projects.clone();
+    for project in &projects {
+        let is_current = editor.current_cloud_id.as_deref() == Some(project.id.as_str());
+        ui.label(
+            egui::RichText::new(truncate(&project.name, 30))
+                .size(14.5)
+                .strong()
+                .color(if is_current { ORANGE } else { TEXT }),
+        );
+        let meta = if project.updated_at.is_empty() {
+            format_size(project.size)
+        } else {
+            format!(
+                "{} · {}",
+                format_size(project.size),
+                format_updated_at(&project.updated_at)
+            )
+        };
+        ui.label(
+            egui::RichText::new(truncate(&meta, 34))
+                .size(12.0)
+                .color(MUTED),
+        );
+        ui.horizontal(|ui| {
+            let half = (ui.available_width() - 8.0) / 2.0;
+            if button(ui, "Open", half, !busy, is_current).clicked() && !busy {
+                editor.request_open_cloud_project(project.id.clone());
+            }
+            if button(ui, "Delete", half, !busy, false).clicked() && !busy {
+                editor.request_delete_cloud_project(project.id.clone(), project.name.clone());
+            }
+        });
+        let versions_open = editor.versions_for.as_deref() == Some(project.id.as_str());
+        if button(
+            ui,
+            if versions_open {
+                "Hide versions"
+            } else {
+                "Versions"
+            },
+            ui.available_width(),
+            !busy || versions_open,
+            versions_open,
+        )
+        .clicked()
+            && (!busy || versions_open)
+        {
+            editor.toggle_cloud_versions(project.id.clone());
+        }
+        if versions_open {
+            if editor.cloud_versions.is_empty() && !busy {
+                ui.label(
+                    egui::RichText::new(if editor.versions_loaded {
+                        "No versions kept yet"
+                    } else {
+                        "Versions did not load — see the message above."
+                    })
+                    .color(MUTED),
+                );
+            }
+            let versions = editor.cloud_versions.clone();
+            for version in &versions {
+                ui.horizontal(|ui| {
+                    let width = ui.available_width() - 116.0;
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(width.max(48.0), 48.0), Sense::hover());
+                    let label = format!(
+                        "v{} · {} · {}",
+                        version.version,
+                        format_size(version.size),
+                        format_updated_at(&version.updated_at)
+                    );
+                    let clip =
+                        Rect::from_min_max(rect.min, pos2(rect.right() - 6.0, rect.bottom()));
+                    ui.painter().with_clip_rect(clip).text(
+                        pos2(rect.left() + 4.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        truncate(&label, 26),
+                        FontId::proportional(13.5),
+                        TEXT,
+                    );
+                    if button(ui, "Restore", 108.0, !busy, false).clicked() && !busy {
+                        editor.confirm = Some(ConfirmAction::RestoreCloudVersion {
+                            id: project.id.clone(),
+                            name: project.name.clone(),
+                            version: version.version,
+                        });
+                    }
+                });
+            }
+        }
+        ui.add_space(8.0);
+    }
+}
+
+/// Cloud timestamps arrive as epoch seconds; show a readable
+/// UTC date. Anything non-numeric ("just now", an ISO string)
+/// passes through unchanged.
+fn format_updated_at(value: &str) -> String {
+    let Ok(epoch) = value.trim().parse::<i64>() else {
+        return value.to_string();
+    };
+    if epoch <= 0 {
+        return value.to_string();
+    }
+    let days = epoch.div_euclid(86_400);
+    let secs = epoch.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm), no date
+    // crate needed for one label.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+/// Human size for cloud rows: `812 B`, `46 KiB`, `1.0 MiB`.
+fn format_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{:.1} MiB", bytes as f32 / (1024.0 * 1024.0))
+    }
 }
 
 fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
@@ -2062,25 +3015,33 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
         } else if editor.tool == Tool::Rotate && active_axis.is_some() {
             AXIS_COLORS[axis].gamma_multiply(0.35)
         } else if editor.tool == Tool::Rotate {
-            AXIS_COLORS[axis].gamma_multiply(0.65)
+            AXIS_COLORS[axis].gamma_multiply(0.8)
         } else {
             AXIS_COLORS[axis]
         };
-        let width = if active { 5.0 } else { 3.0 };
+        let width = if active { 5.5 } else { 3.5 };
         match editor.tool {
             Tool::Rotate => {
                 if geom.rings[axis].len() > 1 {
-                    painter.add(egui::Shape::line(
-                        geom.rings[axis].clone(),
-                        Stroke::new(width, color),
-                    ));
+                    // Segment by segment: the back half of each
+                    // ring dims so front/back reads at a glance.
+                    for (i, pair) in geom.rings[axis].windows(2).enumerate() {
+                        let front = geom.ring_front[axis].get(i).copied().unwrap_or(true)
+                            && geom.ring_front[axis].get(i + 1).copied().unwrap_or(true);
+                        let segment_color = if front {
+                            color
+                        } else {
+                            color.gamma_multiply(0.32)
+                        };
+                        painter.line_segment([pair[0], pair[1]], Stroke::new(width, segment_color));
+                    }
                     // Label at the ring's highest screen point.
                     if let Some(top) = geom.rings[axis].iter().min_by(|a, b| a.y.total_cmp(&b.y)) {
                         painter.text(
-                            *top + vec2(0.0, -14.0),
+                            *top + vec2(0.0, -16.0),
                             Align2::CENTER_CENTER,
                             AXIS_NAMES[axis],
-                            FontId::proportional(15.0),
+                            FontId::proportional(17.0),
                             color,
                         );
                     }
@@ -2093,15 +3054,15 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
                     // Arrowhead: triangle pointing along the axis.
                     let dir = (end - geom.center).normalized();
                     let side = vec2(-dir.y, dir.x);
-                    let tip = end + dir * 18.0;
+                    let tip = end + dir * 21.0;
                     let base = end - dir * 2.0;
                     painter.add(egui::Shape::convex_polygon(
-                        vec![tip, base + side * 9.0, base - side * 9.0],
+                        vec![tip, base + side * 11.0, base - side * 11.0],
                         color,
                         Stroke::NONE,
                     ));
                 } else {
-                    let handle = Rect::from_center_size(end, vec2(19.0, 19.0));
+                    let handle = Rect::from_center_size(end, vec2(23.0, 23.0));
                     painter.rect_filled(handle, egui::CornerRadius::same(3), color);
                     if active {
                         painter.rect_stroke(
@@ -2113,18 +3074,18 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
                     }
                 }
                 painter.text(
-                    end + vec2(0.0, -20.0),
+                    end + vec2(0.0, -23.0),
                     Align2::CENTER_CENTER,
                     AXIS_NAMES[axis],
-                    FontId::proportional(15.0),
+                    FontId::proportional(17.0),
                     color,
                 );
             }
             _ => {}
         }
     }
-    painter.circle_filled(geom.center, 5.0, Color32::WHITE);
-    painter.circle_stroke(geom.center, 5.0, Stroke::new(1.5, BG));
+    painter.circle_filled(geom.center, 6.0, Color32::WHITE);
+    painter.circle_stroke(geom.center, 6.0, Stroke::new(1.5, BG));
 }
 
 /// Small orientation cube in the viewport corner. Axis directions
@@ -2215,6 +3176,33 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
+                // Viewport quality: 3D resolution only, UI stays
+                // native. Labels carry the real scale; the status
+                // line confirms the full tier name on tap.
+                ui.label(
+                    egui::RichText::new(format!("Quality — {}", editor.quality.label()))
+                        .size(13.0)
+                        .color(MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    for quality in Quality::ALL {
+                        if button(
+                            ui,
+                            quality.short_label(),
+                            68.0,
+                            true,
+                            editor.quality == quality,
+                        )
+                        .clicked()
+                        {
+                            editor.set_quality(quality);
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
                 if menu_button(ui, "About").clicked() {
                     editor.show_about = true;
                     editor.show_menu = false;
@@ -2246,6 +3234,151 @@ fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         TEXT,
     );
     response
+}
+
+/// Account panel from the top-bar button. Three states:
+/// signed out (sign-in offer, guest note), waiting on the
+/// browser (countdown, link, cancel), signed in (who + sign
+/// out). Errors/offline land in `account_status`, in plain
+/// words, never as a dead button.
+fn account_panel(ctx: &egui::Context, editor: &mut Editor) {
+    let response = egui::Area::new(egui::Id::unique("ainforge_account"))
+        .anchor(Align2::RIGHT_TOP, vec2(-14.0, 70.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            floating_frame().show(ui, |ui| {
+                ui.set_width(360.0);
+                panel_title(ui, "Account");
+                if let Some(session) = editor.session.clone() {
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
+                        ui.painter().circle_filled(rect.center(), 22.0, ORANGE);
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            session.user.initial(),
+                            FontId::proportional(20.0),
+                            Color32::from_rgb(0x1C, 0x12, 0x06),
+                        );
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new(truncate(&session.user.username, 28))
+                                    .size(17.0)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                egui::RichText::new("Discord account")
+                                    .size(13.0)
+                                    .color(MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Cloud projects: max {MAX_CLOUD_PROJECTS}, {} MiB each. \
+                             Find them in Projects (Files).",
+                            MAX_CLOUD_PROJECT_BYTES / (1024 * 1024)
+                        ))
+                        .size(13.0)
+                        .color(MUTED),
+                    );
+                    if !editor.account_status.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(&editor.account_status)
+                                .size(13.0)
+                                .color(TEXT),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if button(ui, "Sign out", 170.0, true, false).clicked() {
+                            editor.sign_out();
+                        }
+                        if button(ui, "Close", 170.0, true, false).clicked() {
+                            editor.show_account = false;
+                        }
+                    });
+                } else if editor.login_waiting {
+                    ui.label(
+                        egui::RichText::new("Waiting for Discord sign-in…")
+                            .size(16.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(8.0);
+                    if !editor.account_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&editor.account_status)
+                                .size(13.0)
+                                .color(TEXT),
+                        );
+                        ui.add_space(8.0);
+                    }
+                    if let Some(url) = &editor.login_url {
+                        // Shown even when the browser opened, so
+                        // a browser that did not appear is never
+                        // a dead end.
+                        ui.label(egui::RichText::new(url).size(12.0).color(MUTED));
+                        ui.add_space(8.0);
+                    }
+                    if let Some(deadline) = editor.login_deadline {
+                        let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Link expires in {}:{:02}",
+                                left / 60,
+                                left % 60
+                            ))
+                            .size(13.0)
+                            .color(MUTED),
+                        );
+                        ui.add_space(8.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if button(ui, "Cancel", 170.0, true, false).clicked() {
+                            editor.cancel_sign_in();
+                        }
+                        if button(ui, "Close", 170.0, true, false).clicked() {
+                            // Closing hides the panel; polling
+                            // continues and sign-in still lands.
+                            editor.show_account = false;
+                        }
+                    });
+                } else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Sign in to save projects to your account and open \
+                             them on any device. Everything local — editing, \
+                             autosave, projects, export — works without an account.",
+                        )
+                        .size(13.5)
+                        .color(MUTED),
+                    );
+                    if !editor.account_status.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(&editor.account_status)
+                                .size(13.0)
+                                .color(ORANGE),
+                        );
+                    }
+                    ui.add_space(12.0);
+                    if button(ui, "Sign in with Discord", ui.available_width(), true, true)
+                        .clicked()
+                    {
+                        editor.start_sign_in();
+                    }
+                    ui.add_space(8.0);
+                    if button(ui, "Close", ui.available_width(), true, false).clicked() {
+                        editor.show_account = false;
+                    }
+                }
+            });
+        });
+    editor.floating_rects.push(response.response.rect);
 }
 
 fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
@@ -2317,12 +3450,17 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
     let mut shown = display_value;
     let mut changed = false;
     let mut close = false;
+    // Compact: the panel hugs its content (title row + value and
+    // slider row), no empty box. The slider track reads because
+    // the theme rail color contrasts with the panel and trailing
+    // fill is on (see apply_theme); the value field is dark with
+    // light text at readable size.
     let response = egui::Area::new(egui::Id::unique("ainforge_redo"))
         .anchor(Align2::LEFT_BOTTOM, vec2(104.0, -76.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
-                ui.set_width(340.0);
+                ui.set_width(272.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("{verb} {}", AXIS_NAMES[axis]))
@@ -2330,22 +3468,22 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
                             .strong()
                             .color(AXIS_COLORS[axis]),
                     );
-                    let spacer = (ui.available_width() - 96.0).max(0.0);
+                    let spacer = (ui.available_width() - 72.0).max(0.0);
                     ui.add_space(spacer);
-                    if button(ui, "Close", 96.0, true, false).clicked() {
+                    if button(ui, "Close", 72.0, true, false).clicked() {
                         close = true;
                     }
                 });
                 ui.horizontal(|ui| {
                     let value_response = ui.add_sized(
-                        [110.0, 48.0],
+                        [92.0, 48.0],
                         egui::DragValue::new(&mut shown)
                             .speed(speed)
                             .fixed_decimals(decimals)
                             .range(range.clone()),
                     );
                     let slider_response = ui.add_sized(
-                        [214.0, 48.0],
+                        [172.0, 48.0],
                         egui::Slider::new(&mut shown, range).show_value(false),
                     );
                     changed = value_response.changed() || slider_response.changed();
@@ -2400,6 +3538,27 @@ fn confirm_dialog(ctx: &egui::Context, editor: &mut Editor) {
             format!("{file_name} already exists in projects/. Saving replaces it."),
             "Overwrite",
         ),
+        Some(ConfirmAction::OpenCloudProject { name }) => (
+            "Open cloud project?",
+            format!(
+                "{} has unsaved changes. Opening {name} from cloud discards them from the editor.",
+                editor.project_name
+            ),
+            "Discard and open",
+        ),
+        Some(ConfirmAction::RestoreCloudVersion { name, version, .. }) => (
+            "Restore this version?",
+            format!(
+                "Version {version} of {name} becomes the current cloud version. \
+                 The version it replaces stays in the list, so this can be undone."
+            ),
+            "Restore version",
+        ),
+        Some(ConfirmAction::DeleteCloudProject { name, .. }) => (
+            "Delete cloud project?",
+            format!("{name} will be deleted from your account. Local copies are not touched."),
+            "Delete from cloud",
+        ),
         None => return,
     };
     let mut confirmed = false;
@@ -2427,12 +3586,25 @@ fn confirm_dialog(ctx: &egui::Context, editor: &mut Editor) {
         });
     editor.floating_rects.push(response.response.rect);
     if cancelled {
+        if matches!(editor.confirm, Some(ConfirmAction::OpenCloudProject { .. })) {
+            editor.pending_cloud_open = None;
+            editor.cloud_status = "Open cancelled — your unsaved work is still here.".to_string();
+        }
         editor.confirm = None;
     } else if confirmed {
         match editor.confirm.take() {
             Some(ConfirmAction::NewProject) => editor.new_project(),
             Some(ConfirmAction::OpenProject(path)) => editor.open_project(&path),
             Some(ConfirmAction::SaveOverwrite { name, .. }) => editor.save_project(name),
+            Some(ConfirmAction::OpenCloudProject { .. }) => {
+                if let Some(downloaded) = editor.pending_cloud_open.take() {
+                    editor.open_cloud_project(downloaded);
+                }
+            }
+            Some(ConfirmAction::DeleteCloudProject { id, .. }) => editor.delete_cloud_project(id),
+            Some(ConfirmAction::RestoreCloudVersion { id, version, .. }) => {
+                editor.restore_cloud_version(id, version)
+            }
             None => {}
         }
     }
@@ -2448,9 +3620,11 @@ fn about_window(ctx: &egui::Context, editor: &mut Editor) {
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(
-                    "Phase 1A: object tools. Add primitives, move / rotate / scale with the \
+                    "Object tools: add primitives, move / rotate / scale with the \
                      gizmo, parent objects, undo, save projects, export OBJ / GLB / Roblox. \
-                     Edit mode, materials, and animation land in later phases.",
+                     Sign in with Discord (top bar) to sync projects to your account; \
+                     local editing works without an account. Edit mode, materials, and \
+                     animation land in later phases.",
                 )
                 .color(MUTED),
             );
@@ -2749,7 +3923,19 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
 
 #[cfg(test)]
 mod tests {
-    use super::scale_drag_factor;
+    use super::{format_size, format_updated_at, scale_drag_factor};
+
+    #[test]
+    fn cloud_labels_format() {
+        assert_eq!(format_size(812), "812 B");
+        assert_eq!(format_size(46 * 1024), "46 KiB");
+        assert_eq!(format_size(1024 * 1024), "1.0 MiB");
+        // 2026-12-26T00:00:00Z
+        assert_eq!(format_updated_at("1798243200"), "2026-12-26 00:00 UTC");
+        assert_eq!(format_updated_at("1798246861"), "2026-12-26 01:01 UTC");
+        assert_eq!(format_updated_at("just now"), "just now");
+        assert_eq!(format_updated_at(""), "");
+    }
 
     #[test]
     fn scale_drag_is_gentle_and_multiplicative() {

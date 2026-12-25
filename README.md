@@ -2,13 +2,13 @@
 
 Model, sculpt, and animate in 3D on an Android phone.
 
-AinForge is a 3D creation app built for phones first. It will be online: Discord sign-in, cloud projects, and a gallery where finished work can be published for other creators to see and download. That online part is Phase 1B and is not built yet.
+AinForge is a 3D creation app built for phones first. It will be online: Discord sign-in, cloud projects, and a gallery where finished work can be published for other creators to see and download. Discord sign-in and cloud projects (Phase 1B) are built in code; the backend is not deployed yet, so sign-in does not work in a build until it is.
 
 Blender is the reference for what tools creators expect. AinForge uses the same kinds of systems, written from scratch in Rust and sized for a phone GPU. It is not a Blender port and it does not copy Blender code.
 
 ## Status
 
-Phase 0 passed its phone test on the OPPO A3x. Phase 1A code is in: add primitives, move/rotate/scale gizmo, outliner with rename/duplicate/delete/hide/parent, undo/redo, save and open `.aforge` projects with autosave, and export OBJ, glTF (.glb), and Roblox (.rbxmx). It has not passed its phone test yet, and there is no official APK to download. Discord sign-in and cloud sync are Phase 1B.
+Phase 0 passed its phone test on the OPPO A3x. Phase 1A code is in: add primitives, move/rotate/scale gizmo, outliner with rename/duplicate/delete/hide/parent, undo/redo, save and open `.aforge` projects with autosave, viewport quality tiers (High / Balanced 75% / Performance 60% render resolution, UI always native), and export OBJ, glTF (.glb), and Roblox (.rbxmx). It has not passed its phone test yet, and there is no official APK to download. Phase 1B code is in (Discord sign-in, cloud projects, Worker backend in `server/`), waiting on backend deploy and its phone test.
 
 The build order is in [ROADMAP.md](ROADMAP.md). How the app is put together is in [ARCHITECTURE.md](ARCHITECTURE.md). How to build it is in [BUILDING.md](BUILDING.md). Each phase ends with a test on a real phone (OPPO A3x, Adreno 610) before the next phase starts.
 

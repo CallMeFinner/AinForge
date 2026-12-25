@@ -36,6 +36,15 @@ serde_json = "1"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1.0"
 log = "0.4"
+# Cloud sync HTTP (app/src/cloud.rs). ureq is small and blocking,
+# which fits the background-thread design; no async runtime.
+# rustls-no-provider + ring instead of ureq's default "rustls"
+# feature: that pulls aws-lc-rs, whose native C/CMake build does
+# not fit the Android NDK toolchain, while ring builds for
+# arm64 + armv7 with the NDK clang. No gzip/cookies: the API is
+# plain JSON with a Bearer token.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [profile.release]
 # Phone builds: size and speed both matter, panic=abort keeps the .so small.

@@ -1,13 +1,13 @@
 # Architecture
 
-AinForge is a Rust app. A small online backend is planned for Phase 1B; it does not exist yet. This file describes the structure as built, and the parts still planned. It gets updated in the same commit as any change it describes.
+AinForge is a Rust app. The Phase 1B online backend exists in `server/` but is not deployed yet. This file describes the structure as built, and the parts still planned. It gets updated in the same commit as any change it describes.
 
 ## Crates
 
 Built so far (Phase 1A):
 
 - `forge-core`: scene data with index-based object IDs, primitive mesh generation, orbit camera math, tap picking, undo history, `.aforge` project format, OBJ/glTF/Roblox export. No rendering, no Android code. Unit tests run on any machine. The edit-mode mesh kernel and property registry land here in later phases.
-- `forge-render`: wgpu viewport renderer. Grid floor with distance fade, axis lines, primitives in solid or wireframe shading, feature-edge selection outline (no triangulation diagonals), blob contact shadows, one buffer per primitive kind. Materials, lights, shadow maps, and PNG render output land here in Phase 3.
+- `forge-render`: wgpu viewport renderer. Grid floor with distance fade, axis lines, primitives in solid or wireframe shading, feature-edge selection outline (no triangulation diagonals, depth-tested with a shader depth pull so visible edges stay solid), soft blob contact shadows sized from the world AABB footprint, one buffer per primitive kind. Materials, lights, shadow maps, and PNG render output land here in Phase 3.
 - `app` (crate `ainforge`): Android shell and egui editor. Thumb Forge layout, touch gestures, transform gizmo, outliner, properties, project files, Downloads export. Builds as a cdylib for Android and a desktop binary for development.
 
 Planned:
@@ -28,7 +28,7 @@ Blender is the reference. Each system below does the same job as its Blender cou
 | Recompute only what changed | Dirty flags per object: transform, mesh, material | Planned |
 | Edit-mode mesh | Own mesh kernel. Faces keep their real shape (n-gons), triangles are made only for rendering | Planned, Phase 2 |
 | Non-destructive edits | Modifier stack evaluated on a copy: mirror, array, subdivide, solidify, bevel | Planned, Phase 2 |
-| Viewport and render | wgpu, Vulkan first, GLES fallback. Quality tiers scale shadows and resolution | Viewport built; tiers Phase 3 |
+| Viewport and render | wgpu, Vulkan first, GLES fallback. Quality tiers scale viewport resolution now, shadows with lights later | Viewport + resolution tiers built; shadow tiers Phase 3 |
 | Sculpting | Brushes over a spatial grid, with a vertex count cap shown in the UI | Planned, Phase 4 |
 | Animation | Keyframes evaluated through the same dirty-flag path as everything else | Planned, Phase 4 |
 | Project file | `.aforge`, versioned JSON, validated on load | Built |
@@ -46,9 +46,9 @@ The renderer holds 4094 renderable objects (one uniform slot each, plus grid and
 The test phone is an OPPO A3x with an Adreno 610. Rules that come from measuring render cost:
 
 - Two shadow-casting lights by default. Each extra shadow light costs far more than a plain light, so extra lights are fill lights without shadows.
-- Quality tiers (low, medium, high) scale shadow map size, render resolution, and effects. Features are scaled, not removed.
+- Viewport quality tiers are built: High renders the 3D viewport at native resolution, Balanced at 0.75x per axis, Performance at 0.6x, into an offscreen target that is blitted up into the viewport rect. The egui shell always renders native, so text stays sharp. Default is Balanced on Android, High on desktop; the choice is in the menu (Quality) and persists in `settings.json` in app storage. Shadow-map tiers arrive with lights in Phase 3. Features are scaled, not removed.
 - Mesh buffers are built once per primitive kind. Each frame stages all uniform blocks (grid, objects, outlines, contact shadows) and uploads them in one batched write; visibility and world matrices come from one scene tree walk, so frame CPU cost stays small for table-and-chair scenes.
-- Viewport target is 60 FPS on simple scenes. The FPS counter stays visible in development builds.
+- Viewport target is 60 FPS on simple scenes. Present mode is Mailbox when the surface offers it, Fifo otherwise: on the 90 Hz A3x, Fifo quantizes a 12-16 ms frame to every other refresh (~45 FPS, as measured on the phone), while Mailbox presents the newest frame each refresh so 60 FPS displays as 60. Mailbox does not tear; its cost is frames rendered but replaced before display, held in check by a 60 FPS pacing cap in the app loop and the reduced viewport resolution. The FPS counter stays visible in development builds. Whether this holds 60 on the A3x is phone-unverified until kaizen's next build.
 
 ## Editor layout
 
@@ -56,13 +56,13 @@ Thumb Forge: one fixed landscape layout where only the tools change with the mod
 
 Theme is black and light gray: `#16181D` background, `#22262E` panels, light gray text, forge orange `#FF8A3D` for the active tool and selection only. Red, green, and blue stay reserved for the XYZ axes. Flat fills, no blur or glass effects, so the UI stays cheap on low-end GPUs and simple in egui. Touch targets are at least 48 design points with icon and label (48dp at the design density; the zoom-fit scales them with the surface). The layout is designed in a 1604 x 720 point space and zoom-fitted to the surface, so sizes mean the same on every screen density. Every visible button works; panels for later phases appear when their phase lands, not before.
 
-## Online backend (planned, Phase 1B)
+## Online backend (Phase 1B, built, not deployed)
 
-The app will be online. Sign-in is Discord OAuth2 with the `identify` scope: user ID, username, avatar. No email is requested and no password is stored. The Discord client secret lives on the server only. Login uses state and PKCE, then deep-links back into the app.
+The app will be online. Sign-in is Discord OAuth2 with the `identify` scope: user ID, username, avatar. No email is requested and no password is stored. The Discord client secret lives on the server only. Login uses a device-style code flow, no deep link: the app requests a short-lived code from the Worker, opens the system browser to the Worker, the Worker redirects to Discord and exchanges the code server-side (state checked; the client is confidential, so no PKCE), and the app polls until its session token is issued. Sessions are random tokens stored hashed server-side with a 30-day expiry.
 
-The backend will run on Cloudflare Workers with its storage services, on the free tier. That sets real limits, so the app shows storage and file-size quotas instead of failing silently. Projects will be private unless the user publishes them to the gallery. Gallery posts will have report and block tools and a moderation queue. There will be no direct messages.
+The backend is a Cloudflare Worker with D1 storage on the free tier (KV's 1,000 writes/day cap is too tight; D1 allows 100,000 rows written/day). Quotas: 50 cloud projects per user, 1 MiB per project, last 5 versions kept. The app shows these quotas instead of failing silently. Projects are private unless the user publishes them to the gallery (Phase 3). Gallery posts will have report and block tools and a moderation queue. There will be no direct messages.
 
-A local cache will keep the current project on the phone so a dropped connection does not lose work; sync resumes when the connection returns.
+Local projects and autosave keep working signed out, so a dropped connection never loses work; cloud save/open is explicit in the Projects panel.
 
 ## Project file format
 

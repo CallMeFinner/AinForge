@@ -1,0 +1,15 @@
+# AinForge server (Cloudflare Worker + D1).
+# The Discord client secret is NOT stored here. Set it with:
+#   wrangler secret put DISCORD_CLIENT_SECRET
+name = "ainforge"
+main = "src/index.js"
+compatibility_date = "2025-06-01"
+
+[vars]
+DISCORD_CLIENT_ID = "1017696251510272060"
+REDIRECT_URI = "https://ainforge.kaizenkurosakiyt.workers.dev/auth/discord/callback"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "ainforge"
+database_id = "REPLACE_WITH_D1_ID"

@@ -22,6 +22,11 @@ egui-winit.workspace = true
 glam.workspace = true
 pollster.workspace = true
 log.workspace = true
+# Cloud account/sync (src/cloud.rs): JSON types + HTTPS client.
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+rustls.workspace = true
 
 # MediaStore export (src/downloads.rs) talks to Java on Android
 # only; the desktop build never links JNI. Version matches

@@ -22,13 +22,31 @@ use crate::ui::{self, Editor, Tool};
 /// Mouse uses this id in the touch map so one gesture path serves
 /// both. Real touch ids never reach u64::MAX.
 const MOUSE: u64 = u64::MAX;
-/// A press that moves less than this and ends quickly is a tap.
-const TAP_SLOP_PX: f64 = 14.0;
+/// A press whose farthest excursion stays under this and ends
+/// quickly is a tap. Excursion, not end displacement: an orbit
+/// drag that returns near its start point is still a drag and
+/// must never end as a tap-deselect.
+const TAP_SLOP_PX: f64 = 18.0;
+const TAP_MAX_MS: u128 = 350;
+/// Frame pacing cap. The viewport target is 60 FPS; rendering
+/// faster only heats the phone (Mailbox would happily present
+/// every frame it gets), so frames are paced to this interval.
+/// Slightly under 1/60 to absorb sleep overshoot on Android.
+const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_200);
+
+/// Clean-tap classification for tap-to-select/deselect: small
+/// maximum excursion from the press point and short duration.
+/// Factored out so the orbit-drag-ending case is unit-tested.
+fn is_clean_tap(max_moved_px: f64, duration_ms: u128) -> bool {
+    max_moved_px <= TAP_SLOP_PX && duration_ms < TAP_MAX_MS
+}
 
 #[derive(Clone, Copy)]
 struct Press {
     start: (f64, f64),
     last: (f64, f64),
+    /// Farthest distance from `start` reached during the press.
+    max_moved: f64,
     started: Instant,
     /// Press began inside the viewport; panel touches never orbit.
     in_viewport: bool,
@@ -109,6 +127,7 @@ impl App {
                     press.dead = false;
                     press.multi_touch = true;
                     press.start = press.last;
+                    press.max_moved = 0.0;
                 }
             }
         }
@@ -136,6 +155,7 @@ impl App {
             Press {
                 start: pos,
                 last: pos,
+                max_moved: 0.0,
                 started: Instant::now(),
                 in_viewport,
                 force_pan,
@@ -154,6 +174,8 @@ impl App {
             return;
         };
         let delta = (pos.0 - press.last.0, pos.1 - press.last.1);
+        let excursion = ((pos.0 - press.start.0).powi(2) + (pos.1 - press.start.1).powi(2)).sqrt();
+        press.max_moved = press.max_moved.max(excursion);
         let was_in_viewport = press.in_viewport;
         let force_pan = press.force_pan;
         let gizmo = press.gizmo;
@@ -180,7 +202,10 @@ impl App {
             // pan below uses this finger's delta scaled by 1/2.
             if let (Some(before), Some(after)) = (self.pinch_distance, self.two_press_distance()) {
                 if before > 1.0 {
-                    self.editor.camera.zoom((after / before) as f32);
+                    let min = self.editor.min_camera_distance();
+                    self.editor
+                        .camera
+                        .zoom_with_min((after / before) as f32, min);
                 }
             }
             self.pinch_distance = self.two_press_distance();
@@ -242,8 +267,8 @@ impl App {
         if cancelled || !press.in_viewport || press.force_pan || press.multi_touch {
             return;
         }
-        let moved = ((pos.0 - press.start.0).powi(2) + (pos.1 - press.start.1).powi(2)).sqrt();
-        let quick = press.started.elapsed().as_millis() < 400;
+        let end_moved = ((pos.0 - press.start.0).powi(2) + (pos.1 - press.start.1).powi(2)).sqrt();
+        let max_moved = press.max_moved.max(end_moved);
         // Tap picks in Select and in transform tools (so the next
         // object can be grabbed without switching tools). Orbit
         // and Pan taps do nothing.
@@ -251,7 +276,7 @@ impl App {
             self.editor.tool,
             Tool::Select | Tool::Move | Tool::Rotate | Tool::Scale
         );
-        if moved <= TAP_SLOP_PX && quick && tap_picks {
+        if is_clean_tap(max_moved, press.started.elapsed().as_millis()) && tap_picks {
             self.pick(pos);
         }
     }
@@ -278,6 +303,13 @@ impl App {
     }
 
     fn render(&mut self) {
+        // Pace to 60 FPS (see FRAME_INTERVAL). Sleeping here, at
+        // the top of the redraw, keeps input handling between
+        // frames responsive; the wait is at most one interval.
+        let elapsed = self.last_frame.elapsed();
+        if elapsed < FRAME_INTERVAL {
+            std::thread::sleep(FRAME_INTERVAL - elapsed);
+        }
         let (Some(window), Some(gpu), Some(egui_state)) = (
             self.window.clone(),
             self.gpu.as_mut(),
@@ -347,6 +379,7 @@ impl App {
             full_output.textures_delta,
             full_output.pixels_per_point,
             viewport_px,
+            self.editor.quality.scale(),
             &self.editor.camera,
             frame_scene,
         );
@@ -470,7 +503,8 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                     };
-                    self.editor.camera.zoom(1.0 + lines * 0.12);
+                    let min = self.editor.min_camera_distance();
+                    self.editor.camera.zoom_with_min(1.0 + lines * 0.12, min);
                 }
             }
             WindowEvent::RedrawRequested if self.gpu.is_some() => {
@@ -483,5 +517,30 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_clean_tap;
+
+    #[test]
+    fn clean_tap_selects() {
+        assert!(is_clean_tap(0.0, 80));
+        assert!(is_clean_tap(12.0, 200));
+        assert!(is_clean_tap(18.0, 349));
+    }
+
+    #[test]
+    fn orbit_drag_ending_never_taps() {
+        // Dragged 120px away and back to near the start: end
+        // displacement is tiny, max excursion is not. This is
+        // the accidental-deselect case from the phone video.
+        assert!(!is_clean_tap(120.0, 250));
+        // Quick flick orbit: short duration, real movement.
+        assert!(!is_clean_tap(40.0, 120));
+        // Long press without moving is not a tap either.
+        assert!(!is_clean_tap(2.0, 600));
+        assert!(!is_clean_tap(18.5, 100));
     }
 }

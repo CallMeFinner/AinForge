@@ -8,8 +8,8 @@
 
 use bytemuck::{Pod, Zeroable};
 use forge_core::mesh::{primitive_mesh, wireframe_edges};
-use forge_core::OrbitCamera;
-use glam::{Mat4, Vec3};
+use forge_core::{world_aabb_from_model, OrbitCamera};
+use glam::{Mat4, Vec2, Vec3};
 
 pub use forge_core::PrimitiveKind;
 
@@ -52,6 +52,10 @@ struct Vertex {
     position: [f32; 3],
     normal: [f32; 3],
     color: [f32; 3],
+    /// Grid line kind in x (0 = not grid, 1 = minor, 2 = major,
+    /// 3 = axis); y unused. The fragment shader fades minor
+    /// lines first so the floor does not alias at the horizon.
+    data: [f32; 2],
 }
 
 #[repr(C)]
@@ -84,10 +88,12 @@ const MAX_SLOTS: usize = 4096;
 /// instead of keeping its own copy, so the two cannot drift.
 pub const MAX_RENDERABLE_OBJECTS: usize = MAX_SLOTS - 2;
 
-/// Solid face color: light gray, so the black theme reads from the
-/// objects themselves. Edge lines are a touch brighter.
-const FACE_COLOR: [f32; 3] = [0.68, 0.70, 0.73];
-const EDGE_COLOR: [f32; 3] = [0.78, 0.80, 0.83];
+/// Solid face color: mid gray. The surface format is sRGB, so
+/// shader values are linear and display brighter than written;
+/// the old 0.68 face with a 0.81 peak shade displayed near-white
+/// on the top face. These values keep the top face clearly gray.
+const FACE_COLOR: [f32; 3] = [0.60, 0.62, 0.65];
+const EDGE_COLOR: [f32; 3] = [0.62, 0.64, 0.67];
 
 /// GPU buffers for one primitive kind, built once at startup.
 struct PrimitiveBuffers {
@@ -104,6 +110,16 @@ pub struct Renderer {
     /// which must read from both sides.
     solid_double_sided_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
+    /// Selection outline: depth-tested (hidden edges stay hidden)
+    /// but never writes depth, and the shader pulls it a hair
+    /// toward the camera so it cannot z-fight the solid face.
+    outline_pipeline: wgpu::RenderPipeline,
+    /// Blob contact shadow: alpha-blended, depth-tested, never
+    /// writes depth (it is a stain on the floor, not geometry).
+    shadow_pipeline: wgpu::RenderPipeline,
+    /// Reused per-frame staging so drawing allocates nothing.
+    staging: Vec<u8>,
+    assignments: Vec<(u32, u32, u32)>,
     bind_group: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
     /// Indexed by `kind_index`: Cube, Sphere, Cylinder, Cone,
@@ -124,7 +140,7 @@ impl Renderer {
             label: Some("ainforge uniforms layout"),
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
                     has_dynamic_offset: true,
@@ -161,50 +177,55 @@ impl Renderer {
         let vertex_layout = Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Vertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3],
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2
+            ],
         });
-        let make_pipeline =
-            |topology: wgpu::PrimitiveTopology, cull_back_faces: bool, label: &str| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(&pipeline_layout),
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs_main"),
-                        compilation_options: Default::default(),
-                        buffers: std::slice::from_ref(&vertex_layout),
+        let make_pipeline = |topology: wgpu::PrimitiveTopology,
+                             cull_back_faces: bool,
+                             depth_write: bool,
+                             depth_compare: wgpu::CompareFunction,
+                             label: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: std::slice::from_ref(&vertex_layout),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology,
+                    cull_mode: if cull_back_faces {
+                        Some(wgpu::Face::Back)
+                    } else {
+                        None
                     },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_main"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState {
-                            format: surface_format,
-                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })],
-                    }),
-                    primitive: wgpu::PrimitiveState {
-                        topology,
-                        cull_mode: if cull_back_faces {
-                            Some(wgpu::Face::Back)
-                        } else {
-                            None
-                        },
-                        ..Default::default()
-                    },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH_FORMAT,
-                        depth_write_enabled: Some(true),
-                        depth_compare: Some(wgpu::CompareFunction::Less),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: Default::default(),
-                    multiview_mask: None,
-                    cache: None,
-                })
-            };
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(depth_write),
+                    depth_compare: Some(depth_compare),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let primitives = PrimitiveKind::ALL.map(|kind| primitive_buffers(device, kind));
 
@@ -214,18 +235,43 @@ impl Renderer {
             solid_pipeline: make_pipeline(
                 wgpu::PrimitiveTopology::TriangleList,
                 true,
+                true,
+                wgpu::CompareFunction::Less,
                 "ainforge solid",
             ),
             solid_double_sided_pipeline: make_pipeline(
                 wgpu::PrimitiveTopology::TriangleList,
                 false,
+                true,
+                wgpu::CompareFunction::Less,
                 "ainforge solid double-sided",
             ),
+            // Lines never write depth: grid and wireframe are
+            // overlays, and a 1px line writing depth only causes
+            // the next line along the same edge to fight it.
             line_pipeline: make_pipeline(
                 wgpu::PrimitiveTopology::LineList,
                 false,
+                false,
+                wgpu::CompareFunction::Less,
                 "ainforge lines",
             ),
+            outline_pipeline: make_pipeline(
+                wgpu::PrimitiveTopology::LineList,
+                false,
+                false,
+                wgpu::CompareFunction::LessEqual,
+                "ainforge selection outline",
+            ),
+            shadow_pipeline: make_pipeline(
+                wgpu::PrimitiveTopology::TriangleList,
+                false,
+                false,
+                wgpu::CompareFunction::Less,
+                "ainforge blob shadow",
+            ),
+            staging: Vec::with_capacity(4 * SLOT as usize),
+            assignments: Vec::new(),
             bind_group,
             uniforms,
             primitives,
@@ -238,7 +284,7 @@ impl Renderer {
     /// scissor to the center rect first, so nothing draws under the
     /// panels.
     pub fn draw(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
         camera: &OrbitCamera,
@@ -252,7 +298,8 @@ impl Renderer {
         // Stage every uniform slot, then upload once. Per-object
         // write_buffer calls were a measurable frame cost on the
         // phone; one batched upload of a few hundred bytes is not.
-        let mut staging: Vec<u8> = Vec::with_capacity(4 * SLOT as usize);
+        let mut staging = std::mem::take(&mut self.staging);
+        staging.clear();
         let push_slot = |staging: &mut Vec<u8>, model: Mat4, tint: [f32; 4], light: [f32; 4]| {
             let uniforms = Uniforms {
                 view_proj,
@@ -279,7 +326,8 @@ impl Renderer {
         // Assign slots: object, optional outline, optional
         // contact shadow. Objects past the cap are skipped.
         // (object slot, outline slot, shadow slot); u32::MAX = none.
-        let mut assignments: Vec<(u32, u32, u32)> = Vec::with_capacity(scene.objects.len());
+        let mut assignments = std::mem::take(&mut self.assignments);
+        assignments.clear();
         let mut next_slot = 1usize;
         for object in &scene.objects {
             if next_slot >= MAX_SLOTS {
@@ -303,46 +351,44 @@ impl Renderer {
             if object.selected && next_slot < MAX_SLOTS {
                 outline_slot = next_slot as u32;
                 next_slot += 1;
-                // Outline is the feature edges scaled a hair about
-                // the object origin. Forge orange #FF8A3D.
-                let outline_model = object.model * Mat4::from_scale(Vec3::splat(1.02));
+                // Outline is the feature edges at the exact model
+                // transform. The old 1.02 scale about the origin
+                // offset thin or off-center shapes and still
+                // z-fought at grazing angles, which read as dashed
+                // orange. Mode 2 in light.w makes the shader pull
+                // the line toward the camera instead (see
+                // shader.wgsl), so visible edges stay solid while
+                // hidden edges remain occluded. Forge orange.
                 push_slot(
                     &mut staging,
-                    outline_model,
+                    object.model,
                     [1.0, 0.541, 0.239, 1.0],
-                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 2.0],
                 );
             }
 
-            // Blob contact shadow: a dark quad on the floor under
-            // the object, fading as it lifts. Cheap grounding so
-            // objects do not look like they float; real shadow
-            // maps arrive with lights in Phase 3.
+            // Blob contact shadow: soft radial stain on the floor
+            // under the object, sized from its world AABB footprint
+            // (see blob_shadow). Cheap grounding so objects do not
+            // look like they float; real shadow maps arrive with
+            // lights in Phase 3.
             let mut shadow_slot = u32::MAX;
             if scene.shading == Shading::Solid && next_slot < MAX_SLOTS {
-                let center = object.model.transform_point3(Vec3::ZERO);
-                let half_z = object.model.transform_vector3(Vec3::Z).length();
-                let bottom = center.z - half_z;
-                let alpha = 0.42 * (1.0 - bottom / 4.0).clamp(0.0, 1.0);
-                if alpha > 0.02 {
-                    let radius = object
-                        .model
-                        .transform_vector3(Vec3::X)
-                        .length()
-                        .max(object.model.transform_vector3(Vec3::Y).length())
-                        * 1.25;
+                if let Some(blob) = blob_shadow(object.model, object.kind.half_extents()) {
                     shadow_slot = next_slot as u32;
                     next_slot += 1;
                     let shadow_model = Mat4::from_scale_rotation_translation(
-                        Vec3::new(radius, radius, 1.0),
+                        Vec3::new(blob.half.x, blob.half.y, 1.0),
                         glam::Quat::IDENTITY,
-                        Vec3::new(center.x, center.y, 0.02),
+                        blob.center,
                     );
+                    // light.w = 1 selects the radial falloff in
+                    // the fragment shader; no hard rectangle edge.
                     push_slot(
                         &mut staging,
                         shadow_model,
-                        [0.0, 0.0, 0.0, alpha],
-                        [0.0, 1.0, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, blob.alpha],
+                        [0.0, 1.0, 0.0, 1.0],
                     );
                 }
             }
@@ -359,7 +405,7 @@ impl Renderer {
         let plane = &self.primitives[kind_index(PrimitiveKind::Plane)];
         for &(_, _, shadow_slot) in &assignments {
             if shadow_slot != u32::MAX {
-                pass.set_pipeline(&self.solid_double_sided_pipeline);
+                pass.set_pipeline(&self.shadow_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[shadow_slot * SLOT as u32]);
                 pass.set_vertex_buffer(0, plane.vertices.slice(..));
                 pass.set_index_buffer(plane.indices.slice(..), wgpu::IndexFormat::Uint32);
@@ -390,13 +436,64 @@ impl Renderer {
                 }
             }
             if outline_slot != u32::MAX {
-                pass.set_pipeline(&self.line_pipeline);
+                pass.set_pipeline(&self.outline_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[outline_slot * SLOT as u32]);
                 pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
                 pass.draw(0..buffers.edge_vertex_count, 0..1);
             }
         }
+        self.staging = staging;
+        self.assignments = assignments;
     }
+}
+
+/// One blob contact shadow: center on the floor, footprint half
+/// extents, and peak alpha (the shader applies radial falloff).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlobShadow {
+    pub center: Vec3,
+    pub half: Vec2,
+    pub alpha: f32,
+}
+
+/// Footprint cap per axis. A plank scaled to 20 units long gets
+/// a capped, lighter stain instead of a giant dark plane; the
+/// rectangular AABB footprint already keeps it plank-shaped.
+const BLOB_MAX_HALF: f32 = 4.0;
+const BLOB_PEAK_ALPHA: f32 = 0.38;
+
+/// Blob shadow for an object, or None when it has lifted too far
+/// for a contact stain to read. The footprint is the object's
+/// world AABB projected on the floor, so rotated and
+/// non-uniformly scaled objects shadow their real outline (the
+/// old code used a square of the largest axis, which turned a
+/// scaled plank into a huge dark square). Height above the floor
+/// fades the stain and spreads it slightly, like a soft shadow.
+pub fn blob_shadow(model: Mat4, half_extents: Vec3) -> Option<BlobShadow> {
+    let (center, half_world) = world_aabb_from_model(model, half_extents);
+    if !center.is_finite() || !half_world.is_finite() {
+        return None;
+    }
+    let height = (center.z - half_world.z).max(0.0);
+    let fade = (1.0 - height / 4.0).clamp(0.0, 1.0);
+    if fade <= 0.0 {
+        return None;
+    }
+    let spread = 1.0 + height * 0.10;
+    let raw_half = Vec2::new(half_world.x, half_world.y) * (1.08 * spread) + Vec2::splat(0.06);
+    let half = raw_half.min(Vec2::splat(BLOB_MAX_HALF));
+    // Capping the size also caps the darkness: the missing area
+    // comes out of the alpha instead of a hard clipped edge.
+    let area_ratio = ((half.x * half.y) / (raw_half.x * raw_half.y).max(1e-6)).clamp(0.0, 1.0);
+    let alpha = BLOB_PEAK_ALPHA * fade * area_ratio.sqrt();
+    if alpha <= 0.02 {
+        return None;
+    }
+    Some(BlobShadow {
+        center: Vec3::new(center.x, center.y, 0.02),
+        half,
+        alpha,
+    })
 }
 
 /// Slot in `Renderer::primitives` for each kind. Must stay in the
@@ -424,6 +521,7 @@ fn primitive_buffers(device: &wgpu::Device, kind: PrimitiveKind) -> PrimitiveBuf
             position: position.to_array(),
             normal: normal.to_array(),
             color: FACE_COLOR,
+            data: [0.0, 0.0],
         })
         .collect();
 
@@ -434,6 +532,7 @@ fn primitive_buffers(device: &wgpu::Device, kind: PrimitiveKind) -> PrimitiveBuf
                 position: p.to_array(),
                 normal: [0.0, 0.0, 1.0],
                 color: EDGE_COLOR,
+                data: [0.0, 0.0],
             });
         }
     }
@@ -475,33 +574,142 @@ fn index_buffer(device: &wgpu::Device, indices: &[u32]) -> wgpu::Buffer {
 /// green so orientation is readable at a glance.
 fn grid_lines() -> Vec<Vertex> {
     const HALF: i32 = 10;
-    let gray = [0.15, 0.17, 0.20];
+    // Minor lines every unit, major lines every 5 brighter, axes
+    // colored. The kind rides in vertex data so the fragment
+    // shader can fade minor lines by distance and screen density
+    // before they alias, while major lines and axes stay longer.
+    let minor = [0.10, 0.11, 0.13];
+    let major = [0.20, 0.22, 0.26];
     let mut verts = Vec::new();
-    let mut push = |a: Vec3, b: Vec3, color: [f32; 3]| {
+    let mut push = |a: Vec3, b: Vec3, color: [f32; 3], kind: f32| {
         for p in [a, b] {
             verts.push(Vertex {
                 position: p.to_array(),
                 normal: [0.0, 0.0, 1.0],
                 color,
+                data: [kind, 0.0],
             });
         }
     };
     for i in -HALF..=HALF {
         let f = i as f32;
-        let x_color = if i == 0 { [0.28, 0.60, 0.28] } else { gray };
-        let y_color = if i == 0 { [0.68, 0.26, 0.26] } else { gray };
+        let (base, kind) = if i == 0 {
+            (minor, 3.0)
+        } else if i % 5 == 0 {
+            (major, 2.0)
+        } else {
+            (minor, 1.0)
+        };
+        let x_color = if i == 0 { [0.28, 0.60, 0.28] } else { base };
+        let y_color = if i == 0 { [0.68, 0.26, 0.26] } else { base };
         // Line along Y at x=i (the i=0 line is the Y axis, green).
         push(
             Vec3::new(f, -HALF as f32, 0.0),
             Vec3::new(f, HALF as f32, 0.0),
             x_color,
+            kind,
         );
         // Line along X at y=i (the i=0 line is the X axis, red).
         push(
             Vec3::new(-HALF as f32, f, 0.0),
             Vec3::new(HALF as f32, f, 0.0),
             y_color,
+            kind,
         );
     }
     verts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Quat;
+
+    fn model(location: Vec3, rotation_deg: Vec3, scale: Vec3) -> Mat4 {
+        let r = rotation_deg * (std::f32::consts::PI / 180.0);
+        Mat4::from_scale_rotation_translation(
+            scale,
+            Quat::from_euler(glam::EulerRot::XYZ, r.x, r.y, r.z),
+            location,
+        )
+    }
+
+    #[test]
+    fn blob_footprint_matches_resting_cube() {
+        let blob = blob_shadow(
+            model(Vec3::new(0.0, 0.0, 1.0), Vec3::ZERO, Vec3::ONE),
+            Vec3::ONE,
+        )
+        .expect("resting cube shadows");
+        assert!((blob.half.x - 1.14).abs() < 1e-5, "half {:?}", blob.half);
+        assert!((blob.half.y - 1.14).abs() < 1e-5);
+        assert!((blob.alpha - BLOB_PEAK_ALPHA).abs() < 1e-6);
+        assert_eq!(blob.center.z, 0.02);
+    }
+
+    #[test]
+    fn blob_footprint_is_rectangular_for_a_plank() {
+        // Plank scale x=5: footprint is long in X, narrow in Y,
+        // not the old square of the largest axis.
+        let blob = blob_shadow(
+            model(
+                Vec3::new(0.0, 0.0, 0.25),
+                Vec3::ZERO,
+                Vec3::new(5.0, 1.0, 0.25),
+            ),
+            Vec3::ONE,
+        )
+        .expect("plank shadows");
+        assert!(blob.half.x > 3.0 * blob.half.y, "half {:?}", blob.half);
+        // Rotated 90 degrees the long axis moves to Y.
+        let blob = blob_shadow(
+            model(
+                Vec3::new(0.0, 0.0, 0.25),
+                Vec3::new(0.0, 0.0, 90.0),
+                Vec3::new(5.0, 1.0, 0.25),
+            ),
+            Vec3::ONE,
+        )
+        .expect("rotated plank shadows");
+        assert!(blob.half.y > 3.0 * blob.half.x, "half {:?}", blob.half);
+    }
+
+    #[test]
+    fn blob_caps_size_and_alpha_for_huge_objects() {
+        let blob = blob_shadow(
+            model(
+                Vec3::new(0.0, 0.0, 0.25),
+                Vec3::ZERO,
+                Vec3::new(20.0, 20.0, 0.25),
+            ),
+            Vec3::ONE,
+        )
+        .expect("huge slab still shadows, capped");
+        assert_eq!(blob.half, Vec2::splat(BLOB_MAX_HALF));
+        assert!(blob.alpha < BLOB_PEAK_ALPHA * 0.5, "alpha {}", blob.alpha);
+    }
+
+    #[test]
+    fn blob_fades_and_spreads_with_height() {
+        let resting = blob_shadow(
+            model(Vec3::new(0.0, 0.0, 1.0), Vec3::ZERO, Vec3::ONE),
+            Vec3::ONE,
+        )
+        .unwrap();
+        let lifted = blob_shadow(
+            model(Vec3::new(0.0, 0.0, 3.0), Vec3::ZERO, Vec3::ONE),
+            Vec3::ONE,
+        )
+        .unwrap();
+        assert!(lifted.alpha < resting.alpha);
+        assert!(lifted.half.x > resting.half.x);
+        // Bottom 4+ above the floor: no stain at all.
+        assert_eq!(
+            blob_shadow(
+                model(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::ONE),
+                Vec3::ONE
+            ),
+            None
+        );
+    }
 }

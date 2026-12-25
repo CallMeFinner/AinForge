@@ -12,6 +12,9 @@
 
     <!-- GLES 3.0 is our fallback renderer; Vulkan is used when the
          driver is healthy. Neither is required to install. -->
+    <!-- Cloud projects and Discord sign-in (Phase 1B). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <uses-feature
         android:glEsVersion="0x00030000"
         android:required="false" />
