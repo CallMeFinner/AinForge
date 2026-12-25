@@ -24,7 +24,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
+      # This repo uses SHA-256 object IDs; checkout by branch name,
+      # fetching by commit SHA fails on the runner.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -56,7 +60,11 @@ jobs:
           - { variant: arm64,     targets: "-t arm64-v8a" }
           - { variant: armv7,     targets: "-t armeabi-v7a" }
     steps:
+      # This repo uses SHA-256 object IDs; checkout by branch name,
+      # fetching by commit SHA fails on the runner.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-java@v4
         with:
