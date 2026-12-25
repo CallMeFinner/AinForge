@@ -13,6 +13,29 @@ pub(crate) const MIN_DISTANCE: f32 = 1.2;
 pub(crate) const MAX_DISTANCE: f32 = 60.0;
 /// Pitch stops just short of the poles so the view never flips.
 pub(crate) const MAX_PITCH: f32 = 1.45;
+/// Vertical field of view in radians. Fixed: panel/resize swaps
+/// change aspect only, never the FOV, so framing cannot jump.
+pub(crate) const FOV_Y: f32 = 0.8;
+/// Largest zoom factor one touch/wheel event may queue. Real
+/// pinch events at 90 Hz change finger distance by a few
+/// percent; anything larger is touch noise (a finger centroid
+/// jump) and applying it raw made zoom step instead of glide.
+pub(crate) const MAX_ZOOM_FACTOR_PER_EVENT: f32 = 1.22;
+/// Zoom settle rate (1/s) for the damped approach to the goal
+/// distance: ~95% settled in 170 ms, fast enough to track a
+/// pinch, slow enough to absorb per-event noise.
+const ZOOM_DAMP_RATE: f32 = 18.0;
+/// Release-inertia decay time constant. Short on purpose:
+/// inertia-lite is a glide-stop, not a spin.
+const INERTIA_TAU: f32 = 0.085;
+/// Fraction of release velocity kept as inertia, and the speed
+/// window it applies in (px/s). Below the floor the finger was
+/// basically stopped; the cap stops a flick from throwing the
+/// camera across the scene.
+const INERTIA_SCALE: f32 = 0.35;
+const INERTIA_MIN_SPEED: f32 = 140.0;
+const INERTIA_MAX_SPEED: f32 = 850.0;
+const INERTIA_CUTOFF_SPEED: f32 = 25.0;
 
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
@@ -69,7 +92,7 @@ impl OrbitCamera {
         // what wgpu expects on every backend. The vulkan variant is
         // Y-down and renders the scene upside down.
         let proj = glam::camera::rh::proj::directx::perspective(
-            0.8,
+            FOV_Y,
             aspect.max(0.1),
             self.near_plane(),
             200.0,
@@ -89,8 +112,7 @@ impl OrbitCamera {
     /// tracks the finger at any zoom.
     pub fn pan(&mut self, dx_px: f32, dy_px: f32, viewport_height_px: f32) {
         let (right, up, _) = self.basis();
-        let world_per_px =
-            2.0 * self.distance * (0.8_f32 / 2.0).tan() / viewport_height_px.max(1.0);
+        let world_per_px = 2.0 * self.distance * (FOV_Y / 2.0).tan() / viewport_height_px.max(1.0);
         self.target += (-right * dx_px + up * dy_px) * world_per_px;
     }
 
@@ -111,11 +133,50 @@ impl OrbitCamera {
             let min = min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
             let desired = self.distance / factor;
             self.distance = if desired < self.distance {
-                desired.max(min)
+                // Already inside the minimum (pan, or a bigger
+                // object got selected): zooming in must hold
+                // position, never jump back out to the minimum.
+                desired.max(min.min(self.distance))
             } else {
                 desired
             }
             .min(MAX_DISTANCE);
+        }
+    }
+
+    /// Zoom keeping the world point under a screen position
+    /// fixed on screen: `ndc` is the pinch midpoint (or cursor)
+    /// in -1..1, Y up. The target shifts by the anchor offset
+    /// scaled with the distance change, so the scene grows
+    /// around the fingers instead of around the screen center.
+    /// When the distance clamp stops the zoom, the target does
+    /// not move either — no drift while pinching against the
+    /// minimum.
+    pub fn zoom_toward(
+        &mut self,
+        factor: f32,
+        min_distance: f32,
+        ndc_x: f32,
+        ndc_y: f32,
+        aspect: f32,
+    ) {
+        if !(factor > 0.0 && factor.is_finite()) {
+            return;
+        }
+        let (right, up, _) = self.basis();
+        let tan_half = (FOV_Y / 2.0).tan();
+        // Offset of the anchor ray from the target, per unit of
+        // distance. The anchor point on the target plane is
+        // target + offset * distance; after zooming it must
+        // still sit at the same NDC, i.e. at
+        // new_target + offset * new_distance.
+        let offset = right * (ndc_x.clamp(-1.0, 1.0) * tan_half * aspect.max(0.1))
+            + up * (ndc_y.clamp(-1.0, 1.0) * tan_half);
+        let anchor = self.target + offset * self.distance;
+        let before = self.distance;
+        self.zoom_with_min(factor, min_distance);
+        if self.distance != before {
+            self.target = anchor - offset * self.distance;
         }
     }
 
@@ -149,13 +210,228 @@ impl OrbitCamera {
     /// Ray through a viewport point in NDC (-1..1, Y up).
     pub fn ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Ray {
         let (right, up, forward) = self.basis();
-        let tan_half = (0.8_f32 / 2.0).tan();
+        let tan_half = (FOV_Y / 2.0).tan();
         let dir = (forward + right * ndc_x * tan_half * aspect.max(0.1) + up * ndc_y * tan_half)
             .normalize();
         Ray {
             origin: self.eye(),
             dir,
         }
+    }
+}
+
+/// One event's zoom factor, clamped so a noisy touch sample
+/// cannot step the camera. Invalid factors are a no-op (1.0).
+pub fn clamp_zoom_factor(factor: f32) -> f32 {
+    if factor > 0.0 && factor.is_finite() {
+        factor.clamp(1.0 / MAX_ZOOM_FACTOR_PER_EVENT, MAX_ZOOM_FACTOR_PER_EVENT)
+    } else {
+        1.0
+    }
+}
+
+/// Gesture motion state kept outside [`OrbitCamera`] so the
+/// camera itself stays plain serializable data: a damped zoom
+/// goal plus smoothed drag velocity for release inertia.
+///
+/// Pinch/wheel events only move the goal; [`CameraMotion::step`]
+/// eases the real distance toward it once per frame (log-space
+/// exponential approach — critically damped, no overshoot),
+/// zooming around the latest pinch midpoint. Orbit/pan drags
+/// apply 1:1 while the finger is down and only record a
+/// smoothed velocity; on release a scaled-down, fast-decaying
+/// inertia glides to an exact stop. Any new press cancels it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CameraMotion {
+    zoom_goal: Option<f32>,
+    zoom_anchor_ndc: (f32, f32),
+    zoom_aspect: f32,
+    orbit_velocity: (f32, f32),
+    pan_velocity: (f32, f32),
+    inertia_orbit: (f32, f32),
+    inertia_pan: (f32, f32),
+}
+
+impl CameraMotion {
+    /// Queue one pinch/wheel event. The goal accumulates from
+    /// the previous goal (not the still-settling distance), so
+    /// a fast pinch is not eaten by the damping lag.
+    pub fn queue_zoom(
+        &mut self,
+        camera: &OrbitCamera,
+        factor: f32,
+        min_distance: f32,
+        anchor_ndc: (f32, f32),
+        aspect: f32,
+    ) {
+        let factor = clamp_zoom_factor(factor);
+        let base = self.zoom_goal.unwrap_or(camera.distance);
+        let min = min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
+        let desired = base / factor;
+        let goal = if desired < base {
+            // Same inside-the-minimum guard as zoom_with_min:
+            // pinching in never queues a jump back out.
+            desired.max(min.min(base))
+        } else {
+            desired
+        }
+        .min(MAX_DISTANCE);
+        self.zoom_goal = Some(goal);
+        self.zoom_anchor_ndc = (anchor_ndc.0.clamp(-1.0, 1.0), anchor_ndc.1.clamp(-1.0, 1.0));
+        self.zoom_aspect = aspect.max(0.1);
+    }
+
+    /// Record one orbit drag delta for the velocity estimate.
+    /// Exponential smoothing over ~45 ms rejects single-sample
+    /// touch jitter without lagging the drag itself.
+    pub fn note_orbit(&mut self, dx_px: f32, dy_px: f32, dt: f32) {
+        self.orbit_velocity = smoothed_velocity(self.orbit_velocity, dx_px, dy_px, dt);
+    }
+
+    pub fn note_pan(&mut self, dx_px: f32, dy_px: f32, dt: f32) {
+        self.pan_velocity = smoothed_velocity(self.pan_velocity, dx_px, dy_px, dt);
+    }
+
+    /// Finger lifted. With `allow_inertia` (a real drag that
+    /// was still moving at lift) the smoothed velocity becomes
+    /// a scaled-down glide; otherwise everything stops here.
+    pub fn release(&mut self, allow_inertia: bool) {
+        self.inertia_orbit = if allow_inertia {
+            inertia_from(self.orbit_velocity)
+        } else {
+            (0.0, 0.0)
+        };
+        self.inertia_pan = if allow_inertia {
+            inertia_from(self.pan_velocity)
+        } else {
+            (0.0, 0.0)
+        };
+        self.orbit_velocity = (0.0, 0.0);
+        self.pan_velocity = (0.0, 0.0);
+    }
+
+    /// Stop inertia and forget drag velocity (new press, tool
+    /// or mode switch). A queued zoom goal still settles: it
+    /// is where the fingers already asked to go.
+    pub fn cancel_inertia(&mut self) {
+        self.orbit_velocity = (0.0, 0.0);
+        self.pan_velocity = (0.0, 0.0);
+        self.inertia_orbit = (0.0, 0.0);
+        self.inertia_pan = (0.0, 0.0);
+    }
+
+    /// Stop everything (suspend, project load, view reset):
+    /// stale motion must never pull a swapped-in camera back.
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.zoom_goal.is_some()
+            || self.inertia_orbit != (0.0, 0.0)
+            || self.inertia_pan != (0.0, 0.0)
+    }
+
+    /// Advance one frame. `dt` is clamped so a stall or resume
+    /// cannot teleport the camera; `min_distance` is the
+    /// current selection bound, re-checked here because the
+    /// selection may change while a zoom is still settling.
+    pub fn step(
+        &mut self,
+        camera: &mut OrbitCamera,
+        dt: f32,
+        min_distance: f32,
+        viewport_height_px: f32,
+    ) {
+        let dt = dt.clamp(0.0, 0.05);
+        if dt <= 0.0 {
+            return;
+        }
+        if let Some(goal) = self.zoom_goal {
+            let min = min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
+            // Zooming in stops at the minimum even if the goal
+            // was queued against a smaller one; zooming out
+            // from inside the minimum stays smooth.
+            let goal = if goal < camera.distance {
+                goal.max(min.min(camera.distance))
+            } else {
+                goal
+            };
+            let log_ratio = (goal / camera.distance).ln();
+            if log_ratio.abs() < 0.0008 {
+                // Snap the last fraction so the zoom ends
+                // exactly instead of creeping forever.
+                let factor = camera.distance / goal;
+                camera.zoom_toward(
+                    factor,
+                    min,
+                    self.zoom_anchor_ndc.0,
+                    self.zoom_anchor_ndc.1,
+                    self.zoom_aspect,
+                );
+                self.zoom_goal = None;
+            } else {
+                let approach = 1.0 - (-ZOOM_DAMP_RATE * dt).exp();
+                let next = camera.distance * (log_ratio * approach).exp();
+                let factor = camera.distance / next;
+                camera.zoom_toward(
+                    factor,
+                    min,
+                    self.zoom_anchor_ndc.0,
+                    self.zoom_anchor_ndc.1,
+                    self.zoom_aspect,
+                );
+            }
+        }
+        if self.inertia_orbit != (0.0, 0.0) {
+            camera.orbit(self.inertia_orbit.0 * dt, self.inertia_orbit.1 * dt);
+            self.inertia_orbit = decayed(self.inertia_orbit, dt);
+        }
+        if self.inertia_pan != (0.0, 0.0) {
+            camera.pan(
+                self.inertia_pan.0 * dt,
+                self.inertia_pan.1 * dt,
+                viewport_height_px,
+            );
+            self.inertia_pan = decayed(self.inertia_pan, dt);
+        }
+    }
+}
+
+fn smoothed_velocity(current: (f32, f32), dx_px: f32, dy_px: f32, dt: f32) -> (f32, f32) {
+    let dt = dt.clamp(0.001, 0.1);
+    // Cap the instantaneous estimate: a centroid jump is not
+    // finger speed and must not become release inertia.
+    let instant = (
+        (dx_px / dt).clamp(-3000.0, 3000.0),
+        (dy_px / dt).clamp(-3000.0, 3000.0),
+    );
+    let alpha = 1.0 - (-dt / 0.045).exp();
+    (
+        current.0 + (instant.0 - current.0) * alpha,
+        current.1 + (instant.1 - current.1) * alpha,
+    )
+}
+
+fn inertia_from(velocity: (f32, f32)) -> (f32, f32) {
+    let speed = velocity.0.hypot(velocity.1);
+    if speed < INERTIA_MIN_SPEED {
+        return (0.0, 0.0);
+    }
+    let scale = (INERTIA_SCALE).min(INERTIA_MAX_SPEED / speed);
+    (velocity.0 * scale, velocity.1 * scale)
+}
+
+fn decayed(velocity: (f32, f32), dt: f32) -> (f32, f32) {
+    let next = (
+        velocity.0 * (-dt / INERTIA_TAU).exp(),
+        velocity.1 * (-dt / INERTIA_TAU).exp(),
+    );
+    // Exact stop below the cutoff: no endless sub-pixel drift.
+    if next.0.hypot(next.1) < INERTIA_CUTOFF_SPEED {
+        (0.0, 0.0)
+    } else {
+        next
     }
 }
 
@@ -426,5 +702,180 @@ mod tests {
         assert!((projected_axis_factor(right * 5.0, right, up) - 1.0).abs() < 1e-6);
         assert_eq!(projected_axis_factor(Vec3::ZERO, right, up), 0.0);
         assert_eq!(projected_axis_factor(Vec3::splat(f32::NAN), right, up), 0.0);
+    }
+
+    #[test]
+    fn zoom_factor_clamps_per_event() {
+        assert_eq!(clamp_zoom_factor(1.05), 1.05);
+        assert_eq!(clamp_zoom_factor(4.0), MAX_ZOOM_FACTOR_PER_EVENT);
+        assert_eq!(clamp_zoom_factor(0.1), 1.0 / MAX_ZOOM_FACTOR_PER_EVENT);
+        // Invalid factors are a no-op, never a jump.
+        assert_eq!(clamp_zoom_factor(0.0), 1.0);
+        assert_eq!(clamp_zoom_factor(-2.0), 1.0);
+        assert_eq!(clamp_zoom_factor(f32::NAN), 1.0);
+        assert_eq!(clamp_zoom_factor(f32::INFINITY), 1.0);
+    }
+
+    #[test]
+    fn zoom_toward_keeps_midpoint_point_fixed() {
+        let aspect = 16.0 / 9.0;
+        let (ndc_x, ndc_y) = (0.5, -0.3);
+        let mut cam = OrbitCamera::starter();
+        // World point on the target plane under the midpoint.
+        let (right, up, _) = cam.basis();
+        let tan_half = (FOV_Y / 2.0).tan();
+        let anchor = cam.target
+            + (right * (ndc_x * tan_half * aspect) + up * (ndc_y * tan_half)) * cam.distance;
+        let (x0, y0, _) = cam.project(anchor, aspect).expect("in front");
+        assert!((x0 - ndc_x).abs() < 1e-4 && (y0 - ndc_y).abs() < 1e-4);
+
+        cam.zoom_toward(2.0, MIN_DISTANCE, ndc_x, ndc_y, aspect);
+        assert!((cam.distance - 5.5).abs() < 1e-5);
+        let (x1, y1, _) = cam.project(anchor, aspect).expect("in front");
+        assert!(
+            (x1 - ndc_x).abs() < 1e-4 && (y1 - ndc_y).abs() < 1e-4,
+            "anchor drifted to ({x1}, {y1})"
+        );
+
+        // Zooming back out around the same midpoint restores
+        // the original framing.
+        cam.zoom_toward(0.5, MIN_DISTANCE, ndc_x, ndc_y, aspect);
+        assert!(close(cam.target, OrbitCamera::starter().target));
+        assert!((cam.distance - 11.0).abs() < 1e-4);
+
+        // Center zoom is plain zoom: target untouched.
+        let mut cam = OrbitCamera::starter();
+        cam.zoom_toward(2.0, MIN_DISTANCE, 0.0, 0.0, aspect);
+        assert!(close(cam.target, OrbitCamera::starter().target));
+    }
+
+    #[test]
+    fn zoom_in_from_inside_minimum_never_jumps_out() {
+        // Selected-object minimum 2.08, camera already at 1.5
+        // after a pan: pinching in holds, pinching out leaves
+        // smoothly. Both the instant and queued paths.
+        let min = 2.08;
+        let mut cam = OrbitCamera::starter();
+        cam.distance = 1.5;
+        cam.zoom_with_min(1.1, min);
+        assert_eq!(cam.distance, 1.5);
+        cam.zoom_toward(1.1, min, 0.4, 0.2, 1.8);
+        assert_eq!(cam.distance, 1.5);
+        assert!(close(cam.target, OrbitCamera::starter().target));
+
+        let mut motion = CameraMotion::default();
+        motion.queue_zoom(&cam, 1.1, min, (0.0, 0.0), 1.8);
+        for _ in 0..60 {
+            motion.step(&mut cam, 1.0 / 60.0, min, 720.0);
+        }
+        assert_eq!(cam.distance, 1.5);
+        assert!(!motion.is_animating());
+    }
+
+    #[test]
+    fn damped_zoom_converges_without_overshoot() {
+        let aspect = 16.0 / 9.0;
+        let mut cam = OrbitCamera::starter();
+        let mut motion = CameraMotion::default();
+        // Four pinch events of 1.2x: goal is 11 / 1.2^4.
+        for _ in 0..4 {
+            motion.queue_zoom(&cam, 1.2, MIN_DISTANCE, (0.5, -0.3), aspect);
+        }
+        let goal = 11.0 / 1.2_f32.powi(4);
+        let mut previous = cam.distance;
+        let mut frames = 0;
+        while motion.is_animating() && frames < 120 {
+            motion.step(&mut cam, 1.0 / 60.0, MIN_DISTANCE, 720.0);
+            // Monotonic approach, never past the goal.
+            assert!(cam.distance < previous, "distance rose mid-settle");
+            assert!(cam.distance >= goal - 1e-4, "overshot the goal");
+            previous = cam.distance;
+            frames += 1;
+        }
+        assert!(!motion.is_animating(), "zoom never settled");
+        assert!(frames <= 36, "settled in {frames} frames, want < 0.6 s");
+        assert!((cam.distance - goal).abs() / goal < 0.001);
+        // Settled means settled: further steps change nothing.
+        let settled = cam;
+        motion.step(&mut cam, 1.0 / 60.0, MIN_DISTANCE, 720.0);
+        assert_eq!(cam.distance, settled.distance);
+        assert!(close(cam.target, settled.target));
+    }
+
+    #[test]
+    fn damped_zoom_stops_at_selection_minimum() {
+        let mut cam = OrbitCamera::starter();
+        let mut motion = CameraMotion::default();
+        // Pinch in hard against a selected object's minimum.
+        for _ in 0..40 {
+            motion.queue_zoom(&cam, 1.22, 3.0, (0.3, 0.1), 1.8);
+        }
+        for _ in 0..120 {
+            motion.step(&mut cam, 1.0 / 60.0, 3.0, 720.0);
+            assert!(cam.distance >= 3.0 - 1e-5, "entered the object");
+        }
+        assert!((cam.distance - 3.0).abs() < 1e-3);
+        assert!(!motion.is_animating());
+    }
+
+    #[test]
+    fn zoom_step_dt_clamp_prevents_teleport() {
+        let mut cam = OrbitCamera::starter();
+        let mut motion = CameraMotion::default();
+        motion.queue_zoom(&cam, 1.22, MIN_DISTANCE, (0.0, 0.0), 1.8);
+        // A 10 s stall (resume) moves at most one clamped step.
+        motion.step(&mut cam, 10.0, MIN_DISTANCE, 720.0);
+        assert!(cam.distance > 11.0 / 1.22, "teleported to the goal");
+        assert!(cam.distance < 11.0);
+    }
+
+    #[test]
+    fn release_inertia_glides_then_stops_exactly() {
+        let mut cam = OrbitCamera::starter();
+        let mut motion = CameraMotion::default();
+        // Fast drag: 12 px per 90 Hz event for a while.
+        for _ in 0..20 {
+            cam.orbit(12.0, 0.0);
+            motion.note_orbit(12.0, 0.0, 1.0 / 90.0);
+        }
+        let yaw_at_release = cam.yaw;
+        motion.release(true);
+        assert!(motion.is_animating());
+        let mut frames = 0;
+        while motion.is_animating() && frames < 120 {
+            motion.step(&mut cam, 1.0 / 60.0, MIN_DISTANCE, 720.0);
+            frames += 1;
+        }
+        assert!(!motion.is_animating(), "inertia never stopped");
+        assert!(frames <= 30, "glide lasted {frames} frames");
+        // Same direction as the drag, but a glide-stop: well
+        // under the drag's own 240 px of travel.
+        let glide_px = (yaw_at_release - cam.yaw).abs() / 0.007;
+        assert!(glide_px > 1.0 && glide_px < 60.0, "glide {glide_px} px");
+        let stopped = cam.yaw;
+        motion.step(&mut cam, 1.0 / 60.0, MIN_DISTANCE, 720.0);
+        assert_eq!(cam.yaw, stopped, "drift after stop");
+    }
+
+    #[test]
+    fn slow_or_cancelled_release_has_no_inertia() {
+        let mut cam = OrbitCamera::starter();
+        let mut motion = CameraMotion::default();
+        // Slow drag, then lift: no glide.
+        for _ in 0..20 {
+            motion.note_orbit(0.5, 0.0, 1.0 / 90.0);
+        }
+        motion.release(true);
+        assert!(!motion.is_animating());
+        // Fast drag cancelled by a new press: no glide either.
+        for _ in 0..20 {
+            motion.note_orbit(12.0, 0.0, 1.0 / 90.0);
+        }
+        motion.cancel_inertia();
+        motion.release(true);
+        assert!(!motion.is_animating());
+        let yaw = cam.yaw;
+        motion.step(&mut cam, 1.0 / 60.0, MIN_DISTANCE, 720.0);
+        assert_eq!(cam.yaw, yaw);
     }
 }

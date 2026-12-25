@@ -48,7 +48,13 @@ impl Quality {
     }
 
     /// Shadow map edge size. Two maps at High is 32 MiB of
-    /// depth; Balanced 8 MiB; Performance 2 MiB.
+    /// depth; Balanced 8 MiB; Performance 2 MiB. The size also
+    /// selects the renderer's PCF kernel (forge-render derives
+    /// it from this value, so no second setting can drift):
+    /// High 2048 keeps a 3x3 kernel, Balanced/Performance use a
+    /// cheaper 4-tap rotated grid. Shadow maps re-render only
+    /// when the scene or light changes, never on camera orbit,
+    /// at every tier.
     pub fn shadow_map_size(self) -> u32 {
         match self {
             Self::High => 2048,

@@ -44,6 +44,28 @@ pub const LINE: Color32 = Color32::from_rgb(0x34, 0x39, 0x45);
 pub const TEXT: Color32 = Color32::from_rgb(0xE5, 0xE7, 0xEB);
 pub const MUTED: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
 pub const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x3D);
+/// Raised fill for the active tile/row (orange edge marks it).
+const PANEL_2: Color32 = Color32::from_rgb(0x26, 0x2A, 0x33);
+/// Hover fill for tiles, rows, and buttons.
+const HOVER: Color32 = Color32::from_rgb(0x2B, 0x30, 0x3B);
+/// Pressed fill, one step lighter than hover.
+const ACTIVE_BG: Color32 = Color32::from_rgb(0x33, 0x39, 0x46);
+
+// Fixed Thumb Forge slots. These never change with mode or
+// panel, so the viewport only resizes when a right panel opens
+// or closes, never while switching tools, modes, or panels.
+const TOP_BAR_H: f32 = 62.0;
+const BOTTOM_STRIP_H: f32 = 64.0;
+const LEFT_RAIL_W: f32 = 92.0;
+const RIGHT_RAIL_W: f32 = 68.0;
+/// Every right panel shares this slot width and padding.
+const RIGHT_PANEL_W: f32 = 224.0;
+const PANEL_PAD: f32 = 14.0;
+/// Hamburger dropdown total width (content + frame padding).
+const MENU_W: f32 = 280.0;
+/// One corner radius for floating panels, one for controls.
+const RADIUS_PANEL: u8 = 14;
+const RADIUS_CONTROL: u8 = 10;
 const AXIS_COLORS: [Color32; 3] = [
     Color32::from_rgb(0xE0, 0x52, 0x52),
     Color32::from_rgb(0x60, 0xC4, 0x60),
@@ -4784,7 +4806,7 @@ impl Editor {
                 drag.start_scene,
             );
             self.status = format!("{verb} {} done", self.select_mode.label());
-            if matches!(drag.tool, Tool::Rotate | Tool::Move) {
+            if matches!(drag.tool, Tool::Rotate | Tool::Move | Tool::Scale) {
                 if let Some(mesh) = self.scene.get(drag.id).and_then(|o| o.base_mesh()) {
                     let focus: Vec<u32> = (0..mesh.faces.len() as u32).collect();
                     if mesh.faces_intersect(&focus) {
@@ -4882,14 +4904,14 @@ fn apply_gizmo_value(
 }
 
 /// Scale drag mapping: multiplicative and gentle. Dragging one
-/// full gizmo-axis length scales by e^0.55 ≈ 1.73x (the old
+/// full gizmo-axis length scales by e^0.4 ≈ 1.49x (the old
 /// linear mapping doubled, and dragging back one axis length
 /// hit zero — the 0.01 sliver in kaizen's phone video). The
 /// factor is clamped so the resulting scale stays in
 /// 0.05..=20 whatever the start scale was.
 fn scale_drag_factor(delta_along_axis_pt: f32, axis_screen_len_pt: f32, start_scale: f32) -> f32 {
     let ratio = delta_along_axis_pt / axis_screen_len_pt.max(1.0);
-    let factor = (0.55 * ratio).exp();
+    let factor = (0.4 * ratio).exp();
     let start = start_scale.abs().max(0.05);
     factor.clamp(0.05 / start, 20.0 / start)
 }
@@ -5004,8 +5026,8 @@ fn apply_theme(ctx: &egui::Context) {
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(0x3A, 0x41, 0x50);
     style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     style.visuals.slider_trailing_fill = true;
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2B, 0x30, 0x3B);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(0x33, 0x39, 0x46);
+    style.visuals.widgets.hovered.bg_fill = HOVER;
+    style.visuals.widgets.active.bg_fill = ACTIVE_BG;
     style.visuals.selection.bg_fill = ORANGE;
     style.visuals.selection.stroke = Stroke::new(1.0, Color32::BLACK);
     style.spacing.item_spacing = vec2(8.0, 8.0);
@@ -5013,6 +5035,14 @@ fn apply_theme(ctx: &egui::Context) {
     // including built-in widgets (checkbox, DragValue, slider).
     style.spacing.interact_size = vec2(48.0, 48.0);
     style.spacing.slider_rail_height = 8.0;
+    // Scrollbars must read at rest: egui's floating default is
+    // fully transparent until hover, which on a phone (no
+    // hover) made scrollable rails and panels look fixed.
+    style.spacing.scroll.floating_width = 4.0;
+    style.spacing.scroll.foreground_color = true;
+    style.spacing.scroll.dormant_handle_opacity = 0.55;
+    style.spacing.scroll.active_handle_opacity = 0.85;
+    style.spacing.scroll.dormant_background_opacity = 0.25;
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
@@ -5068,7 +5098,7 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
 
 fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
     egui::Panel::top("ainforge_top")
-        .exact_size(62.0)
+        .exact_size(TOP_BAR_H)
         .resizable(false)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
@@ -5079,10 +5109,15 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 ui.add_space(10.0);
                 if icon_button(ui, Icon::Menu, false).clicked() {
                     editor.show_menu = !editor.show_menu;
+                    if editor.show_menu {
+                        // One overlay card at a time.
+                        editor.show_add = false;
+                        editor.show_account = false;
+                    }
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(truncate(&editor.project_name, 24))
+                    egui::RichText::new(truncate(&editor.project_name, 18))
                         .size(17.0)
                         .strong()
                         .color(TEXT),
@@ -5093,11 +5128,14 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 // dims when no mesh is selected (Camera/Sun) but
                 // still answers with why, never a dead button.
                 let (mode_rect, _) = ui.allocate_exact_size(vec2(204.0, 54.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(mode_rect, egui::CornerRadius::same(9), PANEL);
+                ui.painter().rect_filled(
+                    mode_rect,
+                    egui::CornerRadius::same(RADIUS_CONTROL),
+                    PANEL,
+                );
                 ui.painter().rect_stroke(
                     mode_rect,
-                    egui::CornerRadius::same(9),
+                    egui::CornerRadius::same(RADIUS_CONTROL),
                     Stroke::new(1.0, LINE),
                     StrokeKind::Inside,
                 );
@@ -5118,7 +5156,7 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     let enabled = mode == Mode::Object || mesh_selected || active;
                     if active {
                         ui.painter()
-                            .rect_filled(half, egui::CornerRadius::same(7), ORANGE);
+                            .rect_filled(half, egui::CornerRadius::same(8), ORANGE);
                     }
                     ui.painter().text(
                         half.center(),
@@ -5152,6 +5190,8 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 ui.add_space(10.0);
                 if button(ui, "Render", 92.0, true, editor.show_render).clicked() {
                     editor.show_render = !editor.show_render;
+                    editor.show_menu = false;
+                    editor.show_add = false;
                     editor.render_quality = editor.quality;
                 }
 
@@ -5162,8 +5202,8 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     pos2(right, rect.center().y),
                     Align2::RIGHT_CENTER,
                     fps_text,
-                    FontId::proportional(15.5),
-                    TEXT,
+                    FontId::proportional(13.5),
+                    MUTED,
                 );
                 let toggle_w = 166.0;
                 let toggle_rect = Rect::from_min_size(
@@ -5253,16 +5293,18 @@ fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, cente
     let response = ui.interact(rect, ui.scope_id().with("account"), Sense::click());
     ui.painter().rect_filled(
         rect,
-        egui::CornerRadius::same(10),
-        if response.hovered() || response.is_pointer_button_down_on() {
-            Color32::from_rgb(0x2B, 0x30, 0x3B)
+        egui::CornerRadius::same(RADIUS_CONTROL),
+        if response.is_pointer_button_down_on() {
+            ACTIVE_BG
+        } else if response.hovered() {
+            HOVER
         } else {
             PANEL
         },
     );
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(10),
+        egui::CornerRadius::same(RADIUS_CONTROL),
         Stroke::new(
             if editor.show_account { 1.2 } else { 1.0 },
             if editor.show_account { ORANGE } else { LINE },
@@ -5292,10 +5334,10 @@ fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, cente
 
 fn shading_toggle(ui: &mut egui::Ui, rect: Rect, editor: &mut Editor) {
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(9), PANEL);
+        .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), PANEL);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(9),
+        egui::CornerRadius::same(RADIUS_CONTROL),
         Stroke::new(1.0, LINE),
         StrokeKind::Inside,
     );
@@ -5311,7 +5353,7 @@ fn shading_toggle(ui: &mut egui::Ui, rect: Rect, editor: &mut Editor) {
         let active = editor.shading == shading;
         if active {
             ui.painter()
-                .rect_filled(half, egui::CornerRadius::same(7), ORANGE);
+                .rect_filled(half, egui::CornerRadius::same(8), ORANGE);
         }
         ui.painter().text(
             half.center(),
@@ -5332,7 +5374,7 @@ fn shading_toggle(ui: &mut egui::Ui, rect: Rect, editor: &mut Editor) {
 
 fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::bottom("ainforge_bottom")
-        .exact_size(64.0)
+        .exact_size(BOTTOM_STRIP_H)
         .resizable(false)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
@@ -5373,7 +5415,9 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                             "Box select off — drag orbits".to_string()
                         };
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
                     let name = editor
                         .scene
                         .selected_object()
@@ -5393,6 +5437,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                 }
                 if button(ui, "+ Add", 96.0, true, editor.show_add).clicked() {
                     editor.show_add = !editor.show_add;
+                    editor.show_menu = false;
                 }
                 ui.add_space(2.0);
                 let duplicatable = mesh_selected || editor.selected_light().is_some();
@@ -5418,7 +5463,9 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                 if button(ui, "Reset View", 132.0, true, false).clicked() {
                     editor.camera.reset();
                 }
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
                 let selected = editor
                     .scene
                     .selected_object()
@@ -5446,7 +5493,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     pos2(rect.right() - 14.0, top + index as f32 * line_height),
                     Align2::RIGHT_CENTER,
                     line,
-                    FontId::proportional(15.0),
+                    FontId::proportional(14.5),
                     TEXT,
                 );
             }
@@ -5455,251 +5502,315 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
 
 fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::left("ainforge_tools")
-        .exact_size(92.0)
+        .exact_size(LEFT_RAIL_W)
         .resizable(false)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             ui.painter()
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, LINE));
-            if editor.mode == Mode::Edit {
-                // Eleven compact 76x50 tiles with 3pt gaps:
-                // 580pt inside the 594pt center height. Select
-                // and the gizmo tools are persistent; the mesh
-                // operators run on tap and open the redo panel.
-                ui.add_space(6.0);
-                for (tool, label, icon) in [
-                    (EditTool::Select, "Select", Icon::Cursor),
-                    (EditTool::Move, "Move", Icon::Move),
-                    (EditTool::Rotate, "Rotate", Icon::Rotate),
-                    (EditTool::Scale, "Scale", Icon::Scale),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        if edit_tile(ui, label, icon, editor.edit_tool == tool).clicked() {
-                            editor.edit_tool = tool;
-                            if tool != EditTool::Select {
-                                // Box select only owns drags in
-                                // Select; never leave it armed
-                                // behind a gizmo tool.
-                                editor.box_select = false;
-                                editor.box_cancel();
-                            }
-                            if tool != EditTool::Select
-                                && editor.edit_selection.count(editor.select_mode) == 0
-                            {
-                                editor.status = format!(
-                                    "Select {} first, then drag the gizmo",
-                                    editor.select_mode.label()
-                                );
-                            }
-                        }
-                    });
-                    ui.add_space(3.0);
-                }
-                for (op, label, icon) in [
-                    (OpKind::Extrude, "Extrude", Icon::Extrude),
-                    (OpKind::Inset, "Inset", Icon::Inset),
-                    (OpKind::Bevel, "Bevel", Icon::Bevel),
-                    (OpKind::LoopCut, "Loop Cut", Icon::LoopCut),
-                    (OpKind::Merge, "Merge", Icon::Merge),
-                    (OpKind::Fill, "Fill", Icon::Fill),
-                    (OpKind::Delete, "Delete", Icon::Delete),
-                ] {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        if edit_tile(ui, label, icon, false).clicked() {
-                            editor.run_op(op);
-                        }
-                    });
-                    ui.add_space(3.0);
-                }
-                return;
-            }
-            // Six 76x72 tiles with 8pt gaps: 472pt, inside the
-            // 594pt center height of the design space.
-            ui.add_space(12.0);
-            for (tool, label, icon) in [
-                (Tool::Select, "Select", Icon::Cursor),
-                (Tool::Move, "Move", Icon::Move),
-                (Tool::Rotate, "Rotate", Icon::Rotate),
-                (Tool::Scale, "Scale", Icon::Scale),
-                (Tool::Orbit, "Orbit", Icon::Orbit),
-                (Tool::Pan, "Pan", Icon::Pan),
-            ] {
-                ui.horizontal(|ui| {
+            // The rail always scrolls vertically, in both modes:
+            // edit mode has eleven tiles and short landscape
+            // screens cannot fit even the six object tiles at
+            // thumb size. Dragging a tile scrolls (ScrollSource
+            // ::ALL forces drag-to-scroll on, touch or not); a
+            // tap still clicks, egui separates the two by drag
+            // distance. The press starts outside the viewport
+            // rect, so the app never turns it into an orbit.
+            // Each mode keeps its own scroll offset.
+            egui::ScrollArea::vertical()
+                .id_salt(match editor.mode {
+                    Mode::Object => "ainforge_tools_object",
+                    Mode::Edit => "ainforge_tools_edit",
+                })
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                .show(ui, |ui| {
+                    ui.set_width(LEFT_RAIL_W);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(12.0);
+                    rail_section(ui, "Tools");
                     ui.add_space(8.0);
-                    if tool_tile(ui, label, icon, editor.tool == tool).clicked() {
-                        if editor.tool != tool {
-                            // The redo panel belongs to the old
-                            // tool's drag; never leave it stale.
-                            editor.redo_panel = None;
+                    if editor.mode == Mode::Edit {
+                        // Persistent tools first, mesh operators
+                        // under their own heading. Same 76x64
+                        // tile as object mode, so switching
+                        // modes never moves the slot.
+                        for (tool, label, icon) in [
+                            (EditTool::Select, "Select", Icon::Cursor),
+                            (EditTool::Move, "Move", Icon::Move),
+                            (EditTool::Rotate, "Rotate", Icon::Rotate),
+                            (EditTool::Scale, "Scale", Icon::Scale),
+                        ] {
+                            if rail_tile_row(ui, label, icon, editor.edit_tool == tool).clicked() {
+                                editor.edit_tool = tool;
+                                if tool != EditTool::Select {
+                                    // Box select only owns drags in
+                                    // Select; never leave it armed
+                                    // behind a gizmo tool.
+                                    editor.box_select = false;
+                                    editor.box_cancel();
+                                }
+                                if tool != EditTool::Select
+                                    && editor.edit_selection.count(editor.select_mode) == 0
+                                {
+                                    editor.status = format!(
+                                        "Select {} first, then drag the gizmo",
+                                        editor.select_mode.label()
+                                    );
+                                }
+                            }
+                            ui.add_space(8.0);
                         }
-                        editor.tool = tool;
-                        if tool == Tool::Scale && editor.selected_light().is_some() {
-                            editor.status =
-                                "Lights have no scale — Move and Rotate work on them".to_string();
+                        ui.add_space(8.0);
+                        rail_section(ui, "Mesh");
+                        ui.add_space(8.0);
+                        for (op, label, icon) in [
+                            (OpKind::Extrude, "Extrude", Icon::Extrude),
+                            (OpKind::Inset, "Inset", Icon::Inset),
+                            (OpKind::Bevel, "Bevel", Icon::Bevel),
+                            (OpKind::LoopCut, "Loop Cut", Icon::LoopCut),
+                            (OpKind::Merge, "Merge", Icon::Merge),
+                            (OpKind::Fill, "Fill", Icon::Fill),
+                            (OpKind::Delete, "Delete", Icon::Delete),
+                        ] {
+                            if rail_tile_row(ui, label, icon, false).clicked() {
+                                editor.run_op(op);
+                            }
+                            ui.add_space(8.0);
                         }
+                        ui.add_space(4.0);
+                        return;
                     }
+                    for (tool, label, icon) in [
+                        (Tool::Select, "Select", Icon::Cursor),
+                        (Tool::Move, "Move", Icon::Move),
+                        (Tool::Rotate, "Rotate", Icon::Rotate),
+                        (Tool::Scale, "Scale", Icon::Scale),
+                        (Tool::Orbit, "Orbit", Icon::Orbit),
+                        (Tool::Pan, "Pan", Icon::Pan),
+                    ] {
+                        if rail_tile_row(ui, label, icon, editor.tool == tool).clicked() {
+                            if editor.tool != tool {
+                                // The redo panel belongs to the old
+                                // tool's drag; never leave it stale.
+                                editor.redo_panel = None;
+                            }
+                            editor.tool = tool;
+                            if tool == Tool::Scale && editor.selected_light().is_some() {
+                                editor.status =
+                                    "Lights have no scale — Move and Rotate work on them"
+                                        .to_string();
+                            }
+                        }
+                        ui.add_space(8.0);
+                    }
+                    ui.add_space(4.0);
                 });
-                ui.add_space(8.0);
-            }
         });
+}
+
+/// Small centered group heading inside the left rail.
+fn rail_section(ui: &mut egui::Ui, label: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(LEFT_RAIL_W, 20.0), Sense::hover());
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label.to_uppercase(),
+        FontId::proportional(11.0),
+        MUTED,
+    );
+}
+
+/// One left-rail tile, centered in the fixed rail width.
+fn rail_tile_row(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        ui.add_space(8.0);
+        tool_tile(ui, label, icon, active)
+    })
+    .inner
 }
 
 fn right_rail(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::right("ainforge_right_rail")
-        .exact_size(68.0)
+        .exact_size(RIGHT_RAIL_W)
         .resizable(false)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             ui.painter()
                 .vline(rect.left(), rect.y_range(), Stroke::new(1.0, LINE));
-            ui.add_space(12.0);
-            for (panel, label, icon) in [
-                (RightPanel::Tree, "Tree", Icon::Tree),
-                (RightPanel::Props, "Props", Icon::Props),
-                (RightPanel::Mods, "Mods", Icon::Mods),
-                (RightPanel::Mat, "Mat", Icon::Mat),
-                (RightPanel::Files, "Files", Icon::Files),
-                (RightPanel::Gallery, "Gallery", Icon::Gallery),
-            ] {
-                let active = editor.panel == Some(panel);
-                ui.horizontal(|ui| {
+            // Same scroll behaviour as the left rail, so a short
+            // landscape screen can still reach every panel tile.
+            egui::ScrollArea::vertical()
+                .id_salt("ainforge_right_rail_scroll")
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                .show(ui, |ui| {
+                    ui.set_width(RIGHT_RAIL_W);
+                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                    ui.add_space(12.0);
+                    let (head, _) =
+                        ui.allocate_exact_size(vec2(RIGHT_RAIL_W, 20.0), Sense::hover());
+                    ui.painter().text(
+                        head.center(),
+                        Align2::CENTER_CENTER,
+                        "PANELS",
+                        FontId::proportional(11.0),
+                        MUTED,
+                    );
                     ui.add_space(8.0);
-                    if rail_tile(ui, label, icon, active).clicked() {
-                        // Tap again to collapse; viewport gets the space.
-                        editor.set_panel(if active { None } else { Some(panel) });
-                        if editor.panel == Some(RightPanel::Files) {
-                            editor.refresh_files();
-                            editor.save_as_name = editor.project_name.clone();
+                    for (panel, label, icon) in [
+                        (RightPanel::Tree, "Tree", Icon::Tree),
+                        (RightPanel::Props, "Props", Icon::Props),
+                        (RightPanel::Mods, "Mods", Icon::Mods),
+                        (RightPanel::Mat, "Mat", Icon::Mat),
+                        (RightPanel::Files, "Files", Icon::Files),
+                        (RightPanel::Gallery, "Gallery", Icon::Gallery),
+                    ] {
+                        let active = editor.panel == Some(panel);
+                        let clicked = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                ui.add_space(8.0);
+                                rail_tile(ui, label, icon, active).clicked()
+                            })
+                            .inner;
+                        if clicked {
+                            // Tap again to collapse; the right
+                            // panel slot closes and the viewport
+                            // takes the space back. Switching
+                            // between panels never resizes it.
+                            editor.set_panel(if active { None } else { Some(panel) });
+                            if editor.panel == Some(RightPanel::Files) {
+                                editor.refresh_files();
+                                editor.save_as_name = editor.project_name.clone();
+                            }
+                            if editor.panel == Some(RightPanel::Mat) {
+                                editor.refresh_texture_files(false);
+                            }
                         }
-                        if editor.panel == Some(RightPanel::Mat) {
-                            editor.refresh_texture_files(false);
-                        }
+                        ui.add_space(8.0);
                     }
+                    ui.add_space(4.0);
                 });
-                ui.add_space(8.0);
-            }
         });
 }
 
 fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
-    egui::Panel::right("ainforge_tree")
-        .exact_size(224.0)
-        .resizable(false)
-        .frame(Frame::new().fill(BG).inner_margin(14.0))
-        .show(ui, |ui| {
-            panel_title(ui, "Outliner");
-            match editor.cap_warning() {
-                Some(warning) => {
-                    ui.label(egui::RichText::new(warning).size(13.0).color(ORANGE));
-                    ui.add_space(6.0);
-                }
-                None => {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} meshes · {} lights",
-                            editor.mesh_count(),
-                            editor.scene.lights().count()
-                        ))
-                        .size(13.0)
-                        .color(MUTED),
-                    );
-                    ui.add_space(6.0);
-                }
+    right_panel_slot(ui, "ainforge_tree", |ui| {
+        panel_title(ui, "Outliner");
+        match editor.cap_warning() {
+            Some(warning) => {
+                ui.label(egui::RichText::new(warning).size(13.0).color(ORANGE));
+                ui.add_space(6.0);
             }
-            // Display order: depth-first from the roots, so
-            // children sit under their parent whatever order the
-            // scene stores them in.
-            let mut rows: Vec<(ObjectId, usize)> = Vec::new();
-            let mut visited: Vec<ObjectId> = Vec::new();
-            let roots: Vec<ObjectId> = editor
-                .scene
-                .objects()
-                .iter()
-                .filter(|o| o.parent.is_none_or(|p| editor.scene.get(p).is_none()))
-                .map(|o| o.id)
-                .collect();
-            for root in roots {
-                collect_tree_rows(editor, root, 0, &mut rows, &mut visited);
+            None => {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} meshes · {} lights",
+                        editor.mesh_count(),
+                        editor.scene.lights().count()
+                    ))
+                    .size(13.0)
+                    .color(MUTED),
+                );
+                ui.add_space(6.0);
             }
-            // Anything unreachable (should not happen) still shows.
-            for object in editor.scene.objects() {
-                if !visited.contains(&object.id) {
-                    rows.push((object.id, 0));
-                }
+        }
+        // Display order: depth-first from the roots, so
+        // children sit under their parent whatever order the
+        // scene stores them in.
+        let mut rows: Vec<(ObjectId, usize)> = Vec::new();
+        let mut visited: Vec<ObjectId> = Vec::new();
+        let roots: Vec<ObjectId> = editor
+            .scene
+            .objects()
+            .iter()
+            .filter(|o| o.parent.is_none_or(|p| editor.scene.get(p).is_none()))
+            .map(|o| o.id)
+            .collect();
+        for root in roots {
+            collect_tree_rows(editor, root, 0, &mut rows, &mut visited);
+        }
+        // Anything unreachable (should not happen) still shows.
+        for object in editor.scene.objects() {
+            if !visited.contains(&object.id) {
+                rows.push((object.id, 0));
             }
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for (id, depth) in rows {
-                    let Some(object) = editor.scene.get(id) else {
-                        continue;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (id, depth) in rows {
+                let Some(object) = editor.scene.get(id) else {
+                    continue;
+                };
+                let (name, kind, visible) = (object.name.clone(), object.kind, object.visible);
+                let selected = editor.scene.selected == Some(id);
+                let indent = (depth as f32 * 16.0).min(64.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(indent);
+                    // The camera has no eye: hiding it would
+                    // change nothing yet, and dead controls are
+                    // worse than absent ones. Mesh and sun eyes
+                    // are real.
+                    let has_eye = !matches!(kind, ObjectKind::Camera);
+                    let width = if has_eye {
+                        ui.available_width() - 56.0
+                    } else {
+                        ui.available_width()
                     };
-                    let (name, kind, visible) = (object.name.clone(), object.kind, object.visible);
-                    let selected = editor.scene.selected == Some(id);
-                    let indent = (depth as f32 * 16.0).min(64.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(indent);
-                        // The camera has no eye: hiding it would
-                        // change nothing yet, and dead controls are
-                        // worse than absent ones. Mesh and sun eyes
-                        // are real.
-                        let has_eye = !matches!(kind, ObjectKind::Camera);
-                        let width = if has_eye {
-                            ui.available_width() - 56.0
-                        } else {
-                            ui.available_width()
-                        };
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(width.max(48.0), 48.0), Sense::click());
-                        if selected {
-                            ui.painter().rect_filled(
-                                rect,
-                                egui::CornerRadius::same(9),
-                                Color32::from_rgb(0x26, 0x2A, 0x33),
-                            );
-                            ui.painter().rect_stroke(
-                                rect,
-                                egui::CornerRadius::same(9),
-                                Stroke::new(1.0, ORANGE),
-                                StrokeKind::Inside,
-                            );
-                        }
-                        let clip =
-                            Rect::from_min_max(rect.min, pos2(rect.right() - 6.0, rect.bottom()));
-                        ui.painter().with_clip_rect(clip).text(
-                            pos2(rect.left() + 12.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &name,
-                            FontId::proportional(14.5),
-                            if selected {
-                                TEXT
-                            } else if visible {
-                                MUTED
-                            } else {
-                                LINE
-                            },
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(width.max(48.0), 48.0), Sense::click());
+                    if selected {
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(RADIUS_CONTROL),
+                            PANEL_2,
                         );
-                        if response.clicked() {
-                            editor.commit_pending_edits();
-                            if editor.mode == Mode::Edit && editor.scene.selected != Some(id) {
-                                // One object edits at a time;
-                                // picking another leaves edit mode.
-                                editor.exit_edit();
-                            }
-                            editor.scene.selected = Some(id);
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(RADIUS_CONTROL),
+                            Stroke::new(1.0, ORANGE),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    let clip =
+                        Rect::from_min_max(rect.min, pos2(rect.right() - 6.0, rect.bottom()));
+                    ui.painter().with_clip_rect(clip).text(
+                        pos2(rect.left() + 12.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &name,
+                        FontId::proportional(14.5),
+                        if selected {
+                            TEXT
+                        } else if visible {
+                            MUTED
+                        } else {
+                            LINE
+                        },
+                    );
+                    if response.clicked() {
+                        editor.commit_pending_edits();
+                        if editor.mode == Mode::Edit && editor.scene.selected != Some(id) {
+                            // One object edits at a time;
+                            // picking another leaves edit mode.
+                            editor.exit_edit();
                         }
-                        if has_eye {
-                            let icon = if visible { Icon::Eye } else { Icon::EyeOff };
-                            if icon_button(ui, icon, !visible).clicked() {
-                                editor.toggle_visible(id);
-                            }
+                        editor.scene.selected = Some(id);
+                    }
+                    if has_eye {
+                        let icon = if visible { Icon::Eye } else { Icon::EyeOff };
+                        if icon_button(ui, icon, !visible).clicked() {
+                            editor.toggle_visible(id);
                         }
-                    });
-                }
-            });
+                    }
+                });
+            }
         });
+    });
 }
 
 fn collect_tree_rows(
@@ -5727,13 +5838,9 @@ fn collect_tree_rows(
 }
 
 fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
-    egui::Panel::right("ainforge_props")
-        .exact_size(224.0)
-        .resizable(false)
-        .frame(Frame::new().fill(BG).inner_margin(14.0))
-        .show(ui, |ui| {
-            panel_title(ui, "Properties");
-            egui::ScrollArea::vertical().show(ui, |ui| {
+    right_panel_slot(ui, "ainforge_props", |ui| {
+        panel_title(ui, "Properties");
+        egui::ScrollArea::vertical().show(ui, |ui| {
                 let Some(id) = editor.scene.selected else {
                     ui.label(egui::RichText::new("Nothing selected").color(MUTED));
                     return;
@@ -5844,7 +5951,7 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     }
                 }
             });
-        });
+    });
 }
 
 /// Modifier stack panel (right rail Mods): add, reorder,
@@ -5853,437 +5960,416 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
 /// pattern as Properties transforms, and the viewport updates
 /// live through the revision-keyed evaluated cache.
 fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
-    egui::Panel::right("ainforge_mods")
-        .exact_size(224.0)
-        .resizable(false)
-        .frame(Frame::new().fill(BG).inner_margin(14.0))
-        .show(ui, |ui| {
-            panel_title(ui, "Modifiers");
-            let Some(id) = editor.selected_mesh() else {
-                ui.label(
-                    egui::RichText::new(
-                        "Select a mesh object to add modifiers. \\
+    right_panel_slot(ui, "ainforge_mods", |ui| {
+        panel_title(ui, "Modifiers");
+        let Some(id) = editor.selected_mesh() else {
+            ui.label(
+                egui::RichText::new(
+                    "Select a mesh object to add modifiers. \\
                          Camera and Sun have none.",
-                    )
+                )
+                .color(MUTED),
+            );
+            return;
+        };
+        if editor.pending_edit_for.is_some_and(|other| other != id) {
+            editor.commit_pending_edits();
+        }
+        let name = editor
+            .scene
+            .get(id)
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        ui.label(
+            egui::RichText::new(truncate(&name, 26))
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        if editor.mode == Mode::Edit {
+            ui.label(
+                egui::RichText::new(
+                    "Edit mode edits the base mesh; the evaluated result ghosts behind it in teal.",
+                )
+                .size(13.0)
+                .color(MUTED),
+            );
+            if button(
+                ui,
+                if editor.preview_modifiers_edit {
+                    "Preview in Edit: On"
+                } else {
+                    "Preview in Edit: Off"
+                },
+                176.0,
+                true,
+                editor.preview_modifiers_edit,
+            )
+            .clicked()
+            {
+                editor.preview_modifiers_edit = !editor.preview_modifiers_edit;
+                editor.revision += 1;
+            }
+        }
+        if let Some(error) = editor.evaluated_error(id) {
+            ui.label(
+                egui::RichText::new(format!("Does not evaluate: {error}"))
+                    .size(12.5)
+                    .color(ORANGE),
+            );
+        } else if let Some(cached) = editor.eval_cache.get(&id) {
+            if !cached.edit_cage && cached.dynamic {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Evaluated: {} verts · {} faces",
+                        cached.vertex_count, cached.face_count
+                    ))
+                    .size(12.5)
                     .color(MUTED),
                 );
-                return;
-            };
-            if editor.pending_edit_for.is_some_and(|other| other != id) {
-                editor.commit_pending_edits();
             }
-            let name = editor
+        }
+        ui.add_space(10.0);
+
+        // Deferred actions: buttons inside the scroll area
+        // record intent, applied after it so parameter
+        // widgets and stack mutations never borrow-fight.
+        enum ModAction {
+            Add(Modifier),
+            Remove(usize),
+            Move(usize, isize),
+            Toggle(usize),
+            CycleAxis(usize),
+            ToggleMerge(usize),
+            ToggleClip(usize),
+            CycleLevels(usize),
+            Apply,
+        }
+        let mut action: Option<ModAction> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(egui::RichText::new("Add modifier").color(MUTED).size(13.0));
+            ui.add_space(4.0);
+            let at_cap = editor
                 .scene
                 .get(id)
-                .map(|o| o.name.clone())
-                .unwrap_or_default();
-            ui.label(
-                egui::RichText::new(truncate(&name, 26))
-                    .size(15.0)
-                    .strong()
-                    .color(TEXT),
-            );
-            if editor.mode == Mode::Edit {
-                ui.label(
-                    egui::RichText::new(
-                        "Edit mode edits the base mesh; the evaluated result ghosts behind it in teal.",
-                    )
-                    .size(13.0)
-                    .color(MUTED),
-                );
-                if button(
-                    ui,
-                    if editor.preview_modifiers_edit {
-                        "Preview in Edit: On"
-                    } else {
-                        "Preview in Edit: Off"
-                    },
-                    176.0,
-                    true,
-                    editor.preview_modifiers_edit,
-                )
-                .clicked()
-                {
-                    editor.preview_modifiers_edit = !editor.preview_modifiers_edit;
-                    editor.revision += 1;
-                }
+                .is_some_and(|o| o.modifiers.len() >= 16);
+            for row in [
+                [
+                    ("Mirror", Modifier::mirror(Axis::X)),
+                    ("Array", Modifier::array(3, Vec3::new(2.2, 0.0, 0.0))),
+                ],
+                [
+                    ("Subdivide", Modifier::subdivide(1)),
+                    ("Solidify", Modifier::solidify(0.1)),
+                ],
+            ] {
+                ui.horizontal(|ui| {
+                    for (label, modifier) in row {
+                        if button(ui, label, 94.0, !at_cap, false).clicked() && !at_cap {
+                            action = Some(ModAction::Add(modifier));
+                        }
+                    }
+                });
+                ui.add_space(4.0);
             }
-            if let Some(error) = editor.evaluated_error(id) {
+            if at_cap {
                 ui.label(
-                    egui::RichText::new(format!("Does not evaluate: {error}"))
+                    egui::RichText::new("Modifier limit reached (16 per object)")
                         .size(12.5)
                         .color(ORANGE),
                 );
-            } else if let Some(cached) = editor.eval_cache.get(&id) {
-                if !cached.edit_cage && cached.dynamic {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Evaluated: {} verts · {} faces",
-                            cached.vertex_count, cached.face_count
-                        ))
-                        .size(12.5)
-                        .color(MUTED),
-                    );
-                }
             }
-            ui.add_space(10.0);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
 
-            // Deferred actions: buttons inside the scroll area
-            // record intent, applied after it so parameter
-            // widgets and stack mutations never borrow-fight.
-            enum ModAction {
-                Add(Modifier),
-                Remove(usize),
-                Move(usize, isize),
-                Toggle(usize),
-                CycleAxis(usize),
-                ToggleMerge(usize),
-                ToggleClip(usize),
-                CycleLevels(usize),
-                Apply,
-            }
-            let mut action: Option<ModAction> = None;
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(egui::RichText::new("Add modifier").color(MUTED).size(13.0));
-                ui.add_space(4.0);
-                let at_cap = editor
-                    .scene
-                    .get(id)
-                    .is_some_and(|o| o.modifiers.len() >= 16);
-                for row in [
-                    [
-                        ("Mirror", Modifier::mirror(Axis::X)),
-                        ("Array", Modifier::array(3, Vec3::new(2.2, 0.0, 0.0))),
-                    ],
-                    [
-                        ("Subdivide", Modifier::subdivide(1)),
-                        ("Solidify", Modifier::solidify(0.1)),
-                    ],
-                ] {
-                    ui.horizontal(|ui| {
-                        for (label, modifier) in row {
-                            if button(ui, label, 94.0, !at_cap, false).clicked() && !at_cap {
-                                action = Some(ModAction::Add(modifier));
-                            }
-                        }
-                    });
-                    ui.add_space(4.0);
-                }
-                if at_cap {
-                    ui.label(
-                        egui::RichText::new("Modifier limit reached (16 per object)")
-                            .size(12.5)
-                            .color(ORANGE),
-                    );
-                }
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(8.0);
-
-                let stack: Vec<Modifier> = editor
-                    .scene
-                    .get(id)
-                    .map(|o| o.modifiers.clone())
-                    .unwrap_or_default();
-                if stack.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
-                            "No modifiers yet. The base mesh stays \\
+            let stack: Vec<Modifier> = editor
+                .scene
+                .get(id)
+                .map(|o| o.modifiers.clone())
+                .unwrap_or_default();
+            if stack.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No modifiers yet. The base mesh stays \\
                              untouched until you apply the stack.",
-                        )
-                        .color(MUTED),
+                    )
+                    .color(MUTED),
+                );
+            }
+
+            // Snapshot before any parameter widget can mutate
+            // the scene, only while interacting (same rule
+            // as the Properties transform editor).
+            let interacting = ui.input(|input| input.pointer.any_down())
+                || ui.ctx().memory(|memory| memory.focused().is_some());
+            let frame_before = if interacting || editor.pending_edit.is_some() {
+                Some(editor.scene.clone())
+            } else {
+                None
+            };
+            let mut edit_started = false;
+            let mut edit_changed = false;
+            let mut edit_ended = false;
+
+            for (index, modifier) in stack.iter().enumerate() {
+                // Header: kind label + viewport enable toggle.
+                ui.horizontal(|ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(116.0, 48.0), Sense::hover());
+                    ui.painter().text(
+                        pos2(rect.left() + 2.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!("{}. {}", index + 1, modifier.kind.label()),
+                        FontId::proportional(15.0),
+                        if modifier.enabled { TEXT } else { MUTED },
                     );
-                }
+                    if button(
+                        ui,
+                        if modifier.enabled { "On" } else { "Off" },
+                        76.0,
+                        true,
+                        modifier.enabled,
+                    )
+                    .clicked()
+                    {
+                        action = Some(ModAction::Toggle(index));
+                    }
+                });
 
-                // Snapshot before any parameter widget can mutate
-                // the scene, only while interacting (same rule
-                // as the Properties transform editor).
-                let interacting = ui.input(|input| input.pointer.any_down())
-                    || ui.ctx().memory(|memory| memory.focused().is_some());
-                let frame_before = if interacting || editor.pending_edit.is_some() {
-                    Some(editor.scene.clone())
-                } else {
-                    None
-                };
-                let mut edit_started = false;
-                let mut edit_changed = false;
-                let mut edit_ended = false;
-
-                for (index, modifier) in stack.iter().enumerate() {
-                    // Header: kind label + viewport enable toggle.
-                    ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(116.0, 48.0), Sense::hover());
-                        ui.painter().text(
-                            pos2(rect.left() + 2.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("{}. {}", index + 1, modifier.kind.label()),
-                            FontId::proportional(15.0),
-                            if modifier.enabled { TEXT } else { MUTED },
-                        );
-                        if button(
-                            ui,
-                            if modifier.enabled { "On" } else { "Off" },
-                            76.0,
-                            true,
-                            modifier.enabled,
-                        )
-                        .clicked()
-                        {
-                            action = Some(ModAction::Toggle(index));
-                        }
-                    });
-
-                    // Parameters. Cycle/toggle buttons defer to
-                    // recorded actions; numeric DragValues mutate
-                    // live under the pending snapshot.
-                    match modifier.kind {
-                        ModifierKind::Mirror { axis, merge, clip } => {
-                            ui.horizontal(|ui| {
-                                if button(
-                                    ui,
-                                    &format!("Axis: {}", axis.label()),
-                                    94.0,
-                                    true,
-                                    false,
-                                )
+                // Parameters. Cycle/toggle buttons defer to
+                // recorded actions; numeric DragValues mutate
+                // live under the pending snapshot.
+                match modifier.kind {
+                    ModifierKind::Mirror { axis, merge, clip } => {
+                        ui.horizontal(|ui| {
+                            if button(ui, &format!("Axis: {}", axis.label()), 94.0, true, false)
                                 .clicked()
-                                {
-                                    action = Some(ModAction::CycleAxis(index));
-                                }
-                                if button(ui, "Merge", 94.0, true, merge).clicked() {
-                                    action = Some(ModAction::ToggleMerge(index));
-                                }
-                            });
-                            ui.add_space(4.0);
-                            if button(ui, "Clip", 94.0, true, clip).clicked() {
-                                action = Some(ModAction::ToggleClip(index));
+                            {
+                                action = Some(ModAction::CycleAxis(index));
                             }
+                            if button(ui, "Merge", 94.0, true, merge).clicked() {
+                                action = Some(ModAction::ToggleMerge(index));
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if button(ui, "Clip", 94.0, true, clip).clicked() {
+                            action = Some(ModAction::ToggleClip(index));
                         }
-                        ModifierKind::Array { .. } | ModifierKind::Solidify { .. } => {
-                            if let Some(object) = editor.scene.get_mut(id) {
-                                if let Some(live) = object.modifiers.get_mut(index) {
-                                    match &mut live.kind {
-                                        ModifierKind::Array { count, offset } => {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Count")
-                                                        .color(MUTED)
-                                                        .size(13.0),
-                                                );
-                                                let mut shown = *count as i64;
-                                                let response = ui.add_sized(
-                                                    [132.0, 48.0],
-                                                    egui::DragValue::new(&mut shown)
-                                                        .speed(0.1)
-                                                        .range(1..=128),
-                                                );
-                                                if response.changed() {
-                                                    *count = shown.clamp(1, 128) as u32;
-                                                }
-                                                edit_started |= response.drag_started();
-                                                edit_changed |= response.changed();
-                                                edit_ended |= response.drag_stopped()
-                                                    || response.lost_focus();
-                                            });
-                                            for axis in 0..3 {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(AXIS_NAMES[axis])
-                                                            .strong()
-                                                            .color(AXIS_COLORS[axis]),
-                                                    );
-                                                    let range = wide_range(offset[axis], 100.0);
-                                                    let response = ui.add_sized(
-                                                        [140.0, 48.0],
-                                                        egui::DragValue::new(&mut offset[axis])
-                                                            .speed(0.05)
-                                                            .fixed_decimals(2)
-                                                            .range(range),
-                                                    );
-                                                    edit_started |= response.drag_started();
-                                                    edit_changed |= response.changed();
-                                                    edit_ended |= response.drag_stopped()
-                                                        || response.lost_focus();
-                                                });
+                    }
+                    ModifierKind::Array { .. } | ModifierKind::Solidify { .. } => {
+                        if let Some(object) = editor.scene.get_mut(id) {
+                            if let Some(live) = object.modifiers.get_mut(index) {
+                                match &mut live.kind {
+                                    ModifierKind::Array { count, offset } => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Count")
+                                                    .color(MUTED)
+                                                    .size(13.0),
+                                            );
+                                            let mut shown = *count as i64;
+                                            let response = ui.add_sized(
+                                                [132.0, 48.0],
+                                                egui::DragValue::new(&mut shown)
+                                                    .speed(0.1)
+                                                    .range(1..=128),
+                                            );
+                                            if response.changed() {
+                                                *count = shown.clamp(1, 128) as u32;
                                             }
-                                        }
-                                        ModifierKind::Solidify { thickness } => {
+                                            edit_started |= response.drag_started();
+                                            edit_changed |= response.changed();
+                                            edit_ended |=
+                                                response.drag_stopped() || response.lost_focus();
+                                        });
+                                        for axis in 0..3 {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new("Thick")
-                                                        .color(MUTED)
-                                                        .size(13.0),
+                                                    egui::RichText::new(AXIS_NAMES[axis])
+                                                        .strong()
+                                                        .color(AXIS_COLORS[axis]),
                                                 );
-                                                let range = wide_range(*thickness, 2.0);
+                                                let range = wide_range(offset[axis], 100.0);
                                                 let response = ui.add_sized(
-                                                    [132.0, 48.0],
-                                                    egui::DragValue::new(thickness)
-                                                        .speed(0.01)
+                                                    [140.0, 48.0],
+                                                    egui::DragValue::new(&mut offset[axis])
+                                                        .speed(0.05)
                                                         .fixed_decimals(2)
                                                         .range(range),
                                                 );
-                                                if response.changed() && *thickness == 0.0 {
-                                                    // Zero thickness does
-                                                    // not evaluate; nudge
-                                                    // to the smallest step.
-                                                    *thickness = 0.01;
-                                                }
                                                 edit_started |= response.drag_started();
                                                 edit_changed |= response.changed();
                                                 edit_ended |= response.drag_stopped()
                                                     || response.lost_focus();
                                             });
                                         }
-                                        _ => {}
                                     }
+                                    ModifierKind::Solidify { thickness } => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Thick")
+                                                    .color(MUTED)
+                                                    .size(13.0),
+                                            );
+                                            let range = wide_range(*thickness, 2.0);
+                                            let response = ui.add_sized(
+                                                [132.0, 48.0],
+                                                egui::DragValue::new(thickness)
+                                                    .speed(0.01)
+                                                    .fixed_decimals(2)
+                                                    .range(range),
+                                            );
+                                            if response.changed() && *thickness == 0.0 {
+                                                // Zero thickness does
+                                                // not evaluate; nudge
+                                                // to the smallest step.
+                                                *thickness = 0.01;
+                                            }
+                                            edit_started |= response.drag_started();
+                                            edit_changed |= response.changed();
+                                            edit_ended |=
+                                                response.drag_stopped() || response.lost_focus();
+                                        });
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
-                        ModifierKind::Subdivide { levels } => {
-                            if button(ui, &format!("Levels: {levels}"), 140.0, true, false)
-                                .clicked()
-                            {
-                                action = Some(ModAction::CycleLevels(index));
-                            }
-                            ui.label(
-                                egui::RichText::new("Catmull-Clark, 1 or 2 levels")
-                                    .size(12.0)
-                                    .color(MUTED),
-                            );
-                        }
                     }
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        let can_up = index > 0;
-                        let can_down = index + 1 < stack.len();
-                        if button(ui, "Up", 56.0, can_up, false).clicked() && can_up {
-                            action = Some(ModAction::Move(index, -1));
+                    ModifierKind::Subdivide { levels } => {
+                        if button(ui, &format!("Levels: {levels}"), 140.0, true, false).clicked() {
+                            action = Some(ModAction::CycleLevels(index));
                         }
-                        if button(ui, "Down", 64.0, can_down, false).clicked() && can_down {
-                            action = Some(ModAction::Move(index, 1));
-                        }
-                        if button(ui, "Remove", 72.0, true, false).clicked() {
-                            action = Some(ModAction::Remove(index));
-                        }
-                    });
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(10.0);
-                }
-
-                if (edit_started || edit_changed) && editor.pending_edit.is_none() {
-                    editor.pending_edit = frame_before;
-                    editor.pending_edit_for = Some(id);
-                    editor.pending_label = "Edit modifier".to_string();
-                }
-                if edit_changed {
-                    editor.pending_edit_changed = true;
-                    // Live viewport update through the cache.
-                    editor.revision += 1;
-                    editor.status = editor.modifier_status(id, "Edit modifier");
-                }
-                if edit_ended {
-                    if let Some(before) = editor.pending_edit.take() {
-                        if editor.pending_edit_changed {
-                            let label = editor.pending_label.clone();
-                            editor.record(&label, before);
-                        }
+                        ui.label(
+                            egui::RichText::new("Catmull-Clark, 1 or 2 levels")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
                     }
-                    editor.pending_edit_changed = false;
-                    editor.pending_edit_for = None;
                 }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let can_up = index > 0;
+                    let can_down = index + 1 < stack.len();
+                    if button(ui, "Up", 56.0, can_up, false).clicked() && can_up {
+                        action = Some(ModAction::Move(index, -1));
+                    }
+                    if button(ui, "Down", 64.0, can_down, false).clicked() && can_down {
+                        action = Some(ModAction::Move(index, 1));
+                    }
+                    if button(ui, "Remove", 72.0, true, false).clicked() {
+                        action = Some(ModAction::Remove(index));
+                    }
+                });
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+            }
 
-                let has_stack = !stack.is_empty();
-                if button(
-                    ui,
-                    "Apply all modifiers",
-                    176.0,
-                    has_stack,
-                    false,
-                )
-                .clicked()
-                    && has_stack
-                {
-                    action = Some(ModAction::Apply);
+            if (edit_started || edit_changed) && editor.pending_edit.is_none() {
+                editor.pending_edit = frame_before;
+                editor.pending_edit_for = Some(id);
+                editor.pending_label = "Edit modifier".to_string();
+            }
+            if edit_changed {
+                editor.pending_edit_changed = true;
+                // Live viewport update through the cache.
+                editor.revision += 1;
+                editor.status = editor.modifier_status(id, "Edit modifier");
+            }
+            if edit_ended {
+                if let Some(before) = editor.pending_edit.take() {
+                    if editor.pending_edit_changed {
+                        let label = editor.pending_label.clone();
+                        editor.record(&label, before);
+                    }
                 }
-                if has_stack {
-                    ui.label(
-                        egui::RichText::new(
-                            "Apply bakes the stack into the mesh. \\
+                editor.pending_edit_changed = false;
+                editor.pending_edit_for = None;
+            }
+
+            let has_stack = !stack.is_empty();
+            if button(ui, "Apply all modifiers", 176.0, has_stack, false).clicked() && has_stack {
+                action = Some(ModAction::Apply);
+            }
+            if has_stack {
+                ui.label(
+                    egui::RichText::new(
+                        "Apply bakes the stack into the mesh. \\
                              Undo brings the stack back.",
-                        )
-                        .size(12.0)
-                        .color(MUTED),
-                    );
-                }
-            });
-
-            match action {
-                Some(ModAction::Add(modifier)) => editor.add_modifier(modifier),
-                Some(ModAction::Remove(index)) => editor.remove_modifier(index),
-                Some(ModAction::Move(index, delta)) => editor.move_modifier(index, delta),
-                Some(ModAction::Toggle(index)) => editor.toggle_modifier(index),
-                Some(ModAction::Apply) => editor.apply_modifiers(),
-                Some(ModAction::CycleAxis(index)) => {
-                    editor.commit_pending_edits();
-                    editor.mutate("Edit modifier", |scene| {
-                        if let Some(ModifierKind::Mirror { axis, .. }) = scene
-                            .get_mut(id)
-                            .and_then(|o| o.modifiers.get_mut(index))
-                            .map(|m| &mut m.kind)
-                        {
-                            *axis = match axis {
-                                Axis::X => Axis::Y,
-                                Axis::Y => Axis::Z,
-                                Axis::Z => Axis::X,
-                            };
-                        }
-                    });
-                    editor.status = editor.modifier_status(id, "Edit modifier");
-                }
-                Some(ModAction::ToggleMerge(index)) => {
-                    editor.commit_pending_edits();
-                    editor.mutate("Edit modifier", |scene| {
-                        if let Some(ModifierKind::Mirror { merge, .. }) = scene
-                            .get_mut(id)
-                            .and_then(|o| o.modifiers.get_mut(index))
-                            .map(|m| &mut m.kind)
-                        {
-                            *merge = !*merge;
-                        }
-                    });
-                    editor.status = editor.modifier_status(id, "Edit modifier");
-                }
-                Some(ModAction::ToggleClip(index)) => {
-                    editor.commit_pending_edits();
-                    editor.mutate("Edit modifier", |scene| {
-                        if let Some(ModifierKind::Mirror { clip, .. }) = scene
-                            .get_mut(id)
-                            .and_then(|o| o.modifiers.get_mut(index))
-                            .map(|m| &mut m.kind)
-                        {
-                            *clip = !*clip;
-                        }
-                    });
-                    editor.status = editor.modifier_status(id, "Edit modifier");
-                }
-                Some(ModAction::CycleLevels(index)) => {
-                    editor.commit_pending_edits();
-                    editor.mutate("Edit modifier", |scene| {
-                        if let Some(ModifierKind::Subdivide { levels }) = scene
-                            .get_mut(id)
-                            .and_then(|o| o.modifiers.get_mut(index))
-                            .map(|m| &mut m.kind)
-                        {
-                            *levels = if *levels >= 2 { 1 } else { 2 };
-                        }
-                    });
-                    editor.status = editor.modifier_status(id, "Edit modifier");
-                }
-                None => {}
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
             }
         });
+
+        match action {
+            Some(ModAction::Add(modifier)) => editor.add_modifier(modifier),
+            Some(ModAction::Remove(index)) => editor.remove_modifier(index),
+            Some(ModAction::Move(index, delta)) => editor.move_modifier(index, delta),
+            Some(ModAction::Toggle(index)) => editor.toggle_modifier(index),
+            Some(ModAction::Apply) => editor.apply_modifiers(),
+            Some(ModAction::CycleAxis(index)) => {
+                editor.commit_pending_edits();
+                editor.mutate("Edit modifier", |scene| {
+                    if let Some(ModifierKind::Mirror { axis, .. }) = scene
+                        .get_mut(id)
+                        .and_then(|o| o.modifiers.get_mut(index))
+                        .map(|m| &mut m.kind)
+                    {
+                        *axis = match axis {
+                            Axis::X => Axis::Y,
+                            Axis::Y => Axis::Z,
+                            Axis::Z => Axis::X,
+                        };
+                    }
+                });
+                editor.status = editor.modifier_status(id, "Edit modifier");
+            }
+            Some(ModAction::ToggleMerge(index)) => {
+                editor.commit_pending_edits();
+                editor.mutate("Edit modifier", |scene| {
+                    if let Some(ModifierKind::Mirror { merge, .. }) = scene
+                        .get_mut(id)
+                        .and_then(|o| o.modifiers.get_mut(index))
+                        .map(|m| &mut m.kind)
+                    {
+                        *merge = !*merge;
+                    }
+                });
+                editor.status = editor.modifier_status(id, "Edit modifier");
+            }
+            Some(ModAction::ToggleClip(index)) => {
+                editor.commit_pending_edits();
+                editor.mutate("Edit modifier", |scene| {
+                    if let Some(ModifierKind::Mirror { clip, .. }) = scene
+                        .get_mut(id)
+                        .and_then(|o| o.modifiers.get_mut(index))
+                        .map(|m| &mut m.kind)
+                    {
+                        *clip = !*clip;
+                    }
+                });
+                editor.status = editor.modifier_status(id, "Edit modifier");
+            }
+            Some(ModAction::CycleLevels(index)) => {
+                editor.commit_pending_edits();
+                editor.mutate("Edit modifier", |scene| {
+                    if let Some(ModifierKind::Subdivide { levels }) = scene
+                        .get_mut(id)
+                        .and_then(|o| o.modifiers.get_mut(index))
+                        .map(|m| &mut m.kind)
+                    {
+                        *levels = if *levels >= 2 { 1 } else { 2 };
+                    }
+                });
+                editor.status = editor.modifier_status(id, "Edit modifier");
+            }
+            None => {}
+        }
+    });
 }
 
 /// Linear RGBA to a display swatch color.
@@ -6313,385 +6399,377 @@ fn labeled_slider(
 /// Every change is one undo entry; sliders/colors use the
 /// pending-snapshot pattern and commit when interaction ends.
 fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
-    egui::Panel::right("ainforge_mat")
-        .exact_size(224.0)
-        .resizable(false)
-        .frame(Frame::new().fill(BG).inner_margin(14.0))
-        .show(ui, |ui| {
-            panel_title(ui, "Materials");
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                let interacting = ui.input(|input| input.pointer.any_down())
-                    || ui.ctx().memory(|memory| memory.focused().is_some());
-                editor.commit_pending_when_idle(interacting);
-                let frame_before = if interacting || editor.pending_edit.is_some() {
-                    Some(editor.scene.clone())
-                } else {
-                    None
-                };
+    right_panel_slot(ui, "ainforge_mat", |ui| {
+        panel_title(ui, "Materials");
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let interacting = ui.input(|input| input.pointer.any_down())
+                || ui.ctx().memory(|memory| memory.focused().is_some());
+            editor.commit_pending_when_idle(interacting);
+            let frame_before = if interacting || editor.pending_edit.is_some() {
+                Some(editor.scene.clone())
+            } else {
+                None
+            };
 
-                // -- slots on the selected mesh --
-                match editor.selected_mesh() {
-                    Some(mesh_id) => {
-                        let (name, slots) = editor
-                            .scene
-                            .get(mesh_id)
-                            .map(|o| (o.name.clone(), o.material_slots.clone()))
-                            .unwrap_or_default();
-                        ui.label(
-                            egui::RichText::new(format!("Slots · {}", truncate(&name, 18)))
-                                .size(13.0)
-                                .color(MUTED),
-                        );
-                        ui.add_space(4.0);
-                        for (index, material_id) in slots.iter().enumerate() {
-                            let material = editor.scene.material(*material_id);
-                            let (label, color) = match material {
-                                Some(material) => (
-                                    format!("{} · {}", index + 1, truncate(&material.name, 16)),
-                                    swatch_color(material.base_color),
-                                ),
-                                None => (format!("{} · missing", index + 1), LINE),
-                            };
-                            let active = editor.active_slot == index;
-                            let (rect, response) = ui.allocate_exact_size(
-                                vec2(ui.available_width(), 48.0),
-                                Sense::click(),
-                            );
-                            ui.painter()
-                                .rect_filled(rect, egui::CornerRadius::same(9), PANEL);
-                            if active {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    egui::CornerRadius::same(9),
-                                    Stroke::new(1.2, ORANGE),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            let swatch = Rect::from_min_size(
-                                pos2(rect.left() + 8.0, rect.center().y - 11.0),
-                                vec2(22.0, 22.0),
-                            );
-                            ui.painter()
-                                .rect_filled(swatch, egui::CornerRadius::same(5), color);
-                            ui.painter().text(
-                                pos2(rect.left() + 40.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                label,
-                                FontId::proportional(14.0),
-                                if active { TEXT } else { MUTED },
-                            );
-                            if response.clicked() {
-                                editor.active_slot = index;
-                                editor.active_material = Some(*material_id);
-                            }
-                            ui.add_space(4.0);
-                        }
-                        ui.horizontal(|ui| {
-                            if button(ui, "+ Slot", 94.0, true, false).clicked() {
-                                editor.add_slot();
-                            }
-                            if button(ui, "Remove", 94.0, slots.len() > 1, false).clicked() {
-                                editor.remove_active_slot();
-                            }
-                        });
-                        ui.add_space(4.0);
-                        if button(
-                            ui,
-                            "Assign slot to selected faces",
-                            ui.available_width(),
-                            editor.mode == Mode::Edit,
-                            false,
-                        )
-                        .clicked()
-                        {
-                            editor.assign_slot_to_selection();
-                        }
-                        ui.label(
-                            egui::RichText::new(
-                                "Edit mode: select faces, tap Assign. \
-                                 UVs are box-projected.",
-                            )
-                            .size(12.0)
-                            .color(MUTED),
-                        );
-                    }
-                    None => {
-                        ui.label(
-                            egui::RichText::new(
-                                "Select a mesh to see its material slots. \
-                                 The library below still edits.",
-                            )
-                            .size(12.5)
-                            .color(MUTED),
-                        );
-                    }
-                }
-
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new("Library").size(13.0).color(MUTED));
-                ui.add_space(4.0);
-                let active_id = editor.active_material_id();
-                let materials: Vec<(MaterialId, String, [f32; 4], bool, usize)> = editor
-                    .scene
-                    .materials()
-                    .iter()
-                    .map(|material| {
-                        (
-                            material.id,
-                            material.name.clone(),
-                            material.base_color,
-                            material.texture.is_some(),
-                            editor.scene.material_use_count(material.id),
-                        )
-                    })
-                    .collect();
-                for (id, name, base_color, has_texture, uses) in materials {
-                    let active = active_id == Some(id);
-                    let (rect, response) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-                    ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::same(9), PANEL);
-                    if active {
-                        ui.painter().rect_stroke(
-                            rect,
-                            egui::CornerRadius::same(9),
-                            Stroke::new(1.2, ORANGE),
-                            StrokeKind::Inside,
-                        );
-                    }
-                    let swatch = Rect::from_min_size(
-                        pos2(rect.left() + 8.0, rect.center().y - 11.0),
-                        vec2(22.0, 22.0),
-                    );
-                    ui.painter().rect_filled(
-                        swatch,
-                        egui::CornerRadius::same(5),
-                        swatch_color(base_color),
-                    );
-                    ui.painter().text(
-                        pos2(rect.left() + 40.0, rect.center().y),
-                        Align2::LEFT_CENTER,
-                        format!(
-                            "{}{} · {uses} slot{}",
-                            truncate(&name, 13),
-                            if has_texture { " (tex)" } else { "" },
-                            if uses == 1 { "" } else { "s" }
-                        ),
-                        FontId::proportional(13.5),
-                        if active { TEXT } else { MUTED },
-                    );
-                    if response.clicked() {
-                        editor.commit_pending_edits();
-                        editor.active_material = Some(id);
-                    }
-                    ui.add_space(4.0);
-                }
-                ui.horizontal(|ui| {
-                    if button(ui, "+ New", 94.0, true, false).clicked() {
-                        editor.new_material();
-                    }
-                    if button(ui, "Delete", 94.0, true, false).clicked() {
-                        editor.delete_active_material();
-                    }
-                });
-                ui.add_space(4.0);
-                if button(
-                    ui,
-                    "Use in active slot",
-                    ui.available_width(),
-                    editor.selected_mesh().is_some(),
-                    false,
-                )
-                .clicked()
-                {
-                    editor.use_material_in_active_slot();
-                }
-
-                // -- active material fields --
-                let Some(material_id) = editor.active_material_id() else {
-                    return;
-                };
-                let Some(material) = editor.scene.material(material_id).cloned() else {
-                    return;
-                };
-                ui.add_space(12.0);
-                // Name (same commit pattern as object rename).
-                if editor.material_name_for != Some(material_id) {
-                    editor.material_name_edit = material.name.clone();
-                    editor.material_name_for = Some(material_id);
-                }
-                ui.label(egui::RichText::new("Name").color(MUTED).size(13.0));
-                let name_response = ui.add_sized(
-                    [ui.available_width(), 48.0],
-                    egui::TextEdit::singleline(&mut editor.material_name_edit),
-                );
-                if name_response.lost_focus() {
-                    let new_name = editor.material_name_edit.trim().to_string();
-                    if new_name.is_empty() {
-                        editor.status = "Material name cannot be empty".to_string();
-                    } else if new_name != material.name {
-                        editor.commit_pending_edits();
-                        editor.mutate("Rename material", |scene| {
-                            if let Some(material) = scene.material_mut(material_id) {
-                                material.name = new_name;
-                            }
-                        });
-                    }
-                    editor.material_name_edit = editor
+            // -- slots on the selected mesh --
+            match editor.selected_mesh() {
+                Some(mesh_id) => {
+                    let (name, slots) = editor
                         .scene
-                        .material(material_id)
-                        .map(|m| m.name.clone())
+                        .get(mesh_id)
+                        .map(|o| (o.name.clone(), o.material_slots.clone()))
                         .unwrap_or_default();
-                }
-
-                // Local copies; write back on change so the
-                // pending snapshot stays the pre-edit scene.
-                let mut base_color = material.base_color;
-                let mut metallic = material.metallic;
-                let mut roughness = material.roughness;
-                let mut emissive = [
-                    material.emissive[0],
-                    material.emissive[1],
-                    material.emissive[2],
-                    1.0,
-                ];
-                let mut emissive_strength = material.emissive_strength;
-                let mut changed = false;
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Base color").color(MUTED).size(13.0));
-                    changed |= ui
-                        .color_edit_button_rgba_unmultiplied(&mut base_color)
-                        .changed();
-                });
-                changed |= labeled_slider(ui, "Metallic", &mut metallic, 0.0..=1.0);
-                changed |= labeled_slider(ui, "Roughness", &mut roughness, 0.0..=1.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Emissive").color(MUTED).size(13.0));
-                    changed |= ui
-                        .color_edit_button_rgba_unmultiplied(&mut emissive)
-                        .changed();
-                });
-                let strength_max = emissive_strength.max(10.0);
-                changed |= labeled_slider(
-                    ui,
-                    "Emissive strength",
-                    &mut emissive_strength,
-                    0.0..=strength_max,
-                );
-                if changed {
-                    if let Some(material) = editor.scene.material_mut(material_id) {
-                        material.base_color = base_color.map(|v| v.clamp(0.0, 1.0));
-                        material.metallic = metallic.clamp(0.0, 1.0);
-                        material.roughness = roughness.clamp(0.0, 1.0);
-                        material.emissive = [
-                            emissive[0].clamp(0.0, 1.0),
-                            emissive[1].clamp(0.0, 1.0),
-                            emissive[2].clamp(0.0, 1.0),
-                        ];
-                        material.emissive_strength = emissive_strength.clamp(0.0, 100.0);
+                    ui.label(
+                        egui::RichText::new(format!("Slots · {}", truncate(&name, 18)))
+                            .size(13.0)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    for (index, material_id) in slots.iter().enumerate() {
+                        let material = editor.scene.material(*material_id);
+                        let (label, color) = match material {
+                            Some(material) => (
+                                format!("{} · {}", index + 1, truncate(&material.name, 16)),
+                                swatch_color(material.base_color),
+                            ),
+                            None => (format!("{} · missing", index + 1), LINE),
+                        };
+                        let active = editor.active_slot == index;
+                        let (rect, response) = ui
+                            .allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+                        ui.painter().rect_filled(
+                            rect,
+                            egui::CornerRadius::same(RADIUS_CONTROL),
+                            PANEL,
+                        );
+                        if active {
+                            ui.painter().rect_stroke(
+                                rect,
+                                egui::CornerRadius::same(RADIUS_CONTROL),
+                                Stroke::new(1.2, ORANGE),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let swatch = Rect::from_min_size(
+                            pos2(rect.left() + 8.0, rect.center().y - 11.0),
+                            vec2(22.0, 22.0),
+                        );
+                        ui.painter()
+                            .rect_filled(swatch, egui::CornerRadius::same(5), color);
+                        ui.painter().text(
+                            pos2(rect.left() + 40.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(14.0),
+                            if active { TEXT } else { MUTED },
+                        );
+                        if response.clicked() {
+                            editor.active_slot = index;
+                            editor.active_material = Some(*material_id);
+                        }
+                        ui.add_space(4.0);
                     }
-                    editor.note_pending_change("Edit material", &frame_before);
-                }
-
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("Presets").color(MUTED).size(13.0));
-                ui.add_space(4.0);
-                let short_labels = ["Plastic", "Metal", "Gold", "Glass", "Neon", "Clay"];
-                for (row, presets) in MATERIAL_PRESETS.chunks(2).enumerate() {
                     ui.horizontal(|ui| {
-                        for (column, preset) in presets.iter().enumerate() {
-                            if button(ui, short_labels[row * 2 + column], 94.0, true, false)
-                                .clicked()
-                            {
-                                editor.commit_pending_edits();
-                                let preset = *preset;
-                                editor.mutate(&format!("Preset {}", preset.label), |scene| {
-                                    if let Some(material) = scene.material_mut(material_id) {
-                                        material.apply_preset(&preset);
-                                    }
-                                });
-                                editor.status = if preset.label == "Glass" {
-                                    "Glass preset — transparent blend, no refraction".to_string()
-                                } else {
-                                    format!("{} preset applied", preset.label)
-                                };
-                            }
+                        if button(ui, "+ Slot", 94.0, true, false).clicked() {
+                            editor.add_slot();
+                        }
+                        if button(ui, "Remove", 94.0, slots.len() > 1, false).clicked() {
+                            editor.remove_active_slot();
                         }
                     });
                     ui.add_space(4.0);
-                }
-
-                // -- texture --
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Texture").color(MUTED).size(13.0));
-                match &material.texture {
-                    Some(texture) => {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}x{} {} · {} KiB embedded",
-                                texture.width,
-                                texture.height,
-                                texture.format.label(),
-                                texture.encoded.len() / 1024
-                            ))
-                            .size(12.5)
-                            .color(TEXT),
-                        );
-                        if button(ui, "Clear texture", ui.available_width(), true, false).clicked()
-                        {
-                            editor.clear_texture();
-                        }
-                    }
-                    None => {
-                        ui.label(
-                            egui::RichText::new(
-                                "No texture. Copy PNG/JPG into \
-                                 Download/AinForge/textures, then Refresh and tap it. \
-                                 Max 1024px, 1 MiB embedded.",
-                            )
-                            .size(12.0)
-                            .color(MUTED),
-                        );
-                    }
-                }
-                ui.add_space(4.0);
-                if button(ui, "Refresh image list", ui.available_width(), true, false).clicked() {
-                    editor.refresh_texture_files(true);
-                }
-                let files = editor.texture_files.clone();
-                for path in files {
-                    let label = path
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    if button(ui, &truncate(&label, 26), ui.available_width(), true, false)
-                        .clicked()
+                    if button(
+                        ui,
+                        "Assign slot to selected faces",
+                        ui.available_width(),
+                        editor.mode == Mode::Edit,
+                        false,
+                    )
+                    .clicked()
                     {
-                        editor.import_texture(path);
+                        editor.assign_slot_to_selection();
                     }
-                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Edit mode: select faces, tap Assign. \
+                                 UVs are box-projected.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
                 }
-                ui.label(
-                    egui::RichText::new("Or type a file path")
+                None => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Select a mesh to see its material slots. \
+                                 The library below still edits.",
+                        )
                         .size(12.5)
                         .color(MUTED),
+                    );
+                }
+            }
+
+            ui.add_space(12.0);
+            ui.label(egui::RichText::new("Library").size(13.0).color(MUTED));
+            ui.add_space(4.0);
+            let active_id = editor.active_material_id();
+            let materials: Vec<(MaterialId, String, [f32; 4], bool, usize)> = editor
+                .scene
+                .materials()
+                .iter()
+                .map(|material| {
+                    (
+                        material.id,
+                        material.name.clone(),
+                        material.base_color,
+                        material.texture.is_some(),
+                        editor.scene.material_use_count(material.id),
+                    )
+                })
+                .collect();
+            for (id, name, base_color, has_texture, uses) in materials {
+                let active = active_id == Some(id);
+                let (rect, response) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), PANEL);
+                if active {
+                    ui.painter().rect_stroke(
+                        rect,
+                        egui::CornerRadius::same(RADIUS_CONTROL),
+                        Stroke::new(1.2, ORANGE),
+                        StrokeKind::Inside,
+                    );
+                }
+                let swatch = Rect::from_min_size(
+                    pos2(rect.left() + 8.0, rect.center().y - 11.0),
+                    vec2(22.0, 22.0),
                 );
-                ui.add_sized(
-                    [ui.available_width(), 48.0],
-                    egui::TextEdit::singleline(&mut editor.texture_path_edit)
-                        .hint_text("/path/to/image.png"),
+                ui.painter().rect_filled(
+                    swatch,
+                    egui::CornerRadius::same(5),
+                    swatch_color(base_color),
                 );
-                if button(ui, "Load path", ui.available_width(), true, false).clicked() {
-                    let typed = editor.texture_path_edit.trim().to_string();
-                    if typed.is_empty() {
-                        editor.status = "Type an image path first".to_string();
-                    } else {
-                        editor.import_texture(PathBuf::from(typed));
-                    }
+                ui.painter().text(
+                    pos2(rect.left() + 40.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    format!(
+                        "{}{} · {uses} slot{}",
+                        truncate(&name, 13),
+                        if has_texture { " (tex)" } else { "" },
+                        if uses == 1 { "" } else { "s" }
+                    ),
+                    FontId::proportional(13.5),
+                    if active { TEXT } else { MUTED },
+                );
+                if response.clicked() {
+                    editor.commit_pending_edits();
+                    editor.active_material = Some(id);
+                }
+                ui.add_space(4.0);
+            }
+            ui.horizontal(|ui| {
+                if button(ui, "+ New", 94.0, true, false).clicked() {
+                    editor.new_material();
+                }
+                if button(ui, "Delete", 94.0, true, false).clicked() {
+                    editor.delete_active_material();
                 }
             });
+            ui.add_space(4.0);
+            if button(
+                ui,
+                "Use in active slot",
+                ui.available_width(),
+                editor.selected_mesh().is_some(),
+                false,
+            )
+            .clicked()
+            {
+                editor.use_material_in_active_slot();
+            }
+
+            // -- active material fields --
+            let Some(material_id) = editor.active_material_id() else {
+                return;
+            };
+            let Some(material) = editor.scene.material(material_id).cloned() else {
+                return;
+            };
+            ui.add_space(12.0);
+            // Name (same commit pattern as object rename).
+            if editor.material_name_for != Some(material_id) {
+                editor.material_name_edit = material.name.clone();
+                editor.material_name_for = Some(material_id);
+            }
+            ui.label(egui::RichText::new("Name").color(MUTED).size(13.0));
+            let name_response = ui.add_sized(
+                [ui.available_width(), 48.0],
+                egui::TextEdit::singleline(&mut editor.material_name_edit),
+            );
+            if name_response.lost_focus() {
+                let new_name = editor.material_name_edit.trim().to_string();
+                if new_name.is_empty() {
+                    editor.status = "Material name cannot be empty".to_string();
+                } else if new_name != material.name {
+                    editor.commit_pending_edits();
+                    editor.mutate("Rename material", |scene| {
+                        if let Some(material) = scene.material_mut(material_id) {
+                            material.name = new_name;
+                        }
+                    });
+                }
+                editor.material_name_edit = editor
+                    .scene
+                    .material(material_id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default();
+            }
+
+            // Local copies; write back on change so the
+            // pending snapshot stays the pre-edit scene.
+            let mut base_color = material.base_color;
+            let mut metallic = material.metallic;
+            let mut roughness = material.roughness;
+            let mut emissive = [
+                material.emissive[0],
+                material.emissive[1],
+                material.emissive[2],
+                1.0,
+            ];
+            let mut emissive_strength = material.emissive_strength;
+            let mut changed = false;
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Base color").color(MUTED).size(13.0));
+                changed |= ui
+                    .color_edit_button_rgba_unmultiplied(&mut base_color)
+                    .changed();
+            });
+            changed |= labeled_slider(ui, "Metallic", &mut metallic, 0.0..=1.0);
+            changed |= labeled_slider(ui, "Roughness", &mut roughness, 0.0..=1.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Emissive").color(MUTED).size(13.0));
+                changed |= ui
+                    .color_edit_button_rgba_unmultiplied(&mut emissive)
+                    .changed();
+            });
+            let strength_max = emissive_strength.max(10.0);
+            changed |= labeled_slider(
+                ui,
+                "Emissive strength",
+                &mut emissive_strength,
+                0.0..=strength_max,
+            );
+            if changed {
+                if let Some(material) = editor.scene.material_mut(material_id) {
+                    material.base_color = base_color.map(|v| v.clamp(0.0, 1.0));
+                    material.metallic = metallic.clamp(0.0, 1.0);
+                    material.roughness = roughness.clamp(0.0, 1.0);
+                    material.emissive = [
+                        emissive[0].clamp(0.0, 1.0),
+                        emissive[1].clamp(0.0, 1.0),
+                        emissive[2].clamp(0.0, 1.0),
+                    ];
+                    material.emissive_strength = emissive_strength.clamp(0.0, 100.0);
+                }
+                editor.note_pending_change("Edit material", &frame_before);
+            }
+
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("Presets").color(MUTED).size(13.0));
+            ui.add_space(4.0);
+            let short_labels = ["Plastic", "Metal", "Gold", "Glass", "Neon", "Clay"];
+            for (row, presets) in MATERIAL_PRESETS.chunks(2).enumerate() {
+                ui.horizontal(|ui| {
+                    for (column, preset) in presets.iter().enumerate() {
+                        if button(ui, short_labels[row * 2 + column], 94.0, true, false).clicked() {
+                            editor.commit_pending_edits();
+                            let preset = *preset;
+                            editor.mutate(&format!("Preset {}", preset.label), |scene| {
+                                if let Some(material) = scene.material_mut(material_id) {
+                                    material.apply_preset(&preset);
+                                }
+                            });
+                            editor.status = if preset.label == "Glass" {
+                                "Glass preset — transparent blend, no refraction".to_string()
+                            } else {
+                                format!("{} preset applied", preset.label)
+                            };
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            }
+
+            // -- texture --
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Texture").color(MUTED).size(13.0));
+            match &material.texture {
+                Some(texture) => {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}x{} {} · {} KiB embedded",
+                            texture.width,
+                            texture.height,
+                            texture.format.label(),
+                            texture.encoded.len() / 1024
+                        ))
+                        .size(12.5)
+                        .color(TEXT),
+                    );
+                    if button(ui, "Clear texture", ui.available_width(), true, false).clicked() {
+                        editor.clear_texture();
+                    }
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(
+                            "No texture. Copy PNG/JPG into \
+                                 Download/AinForge/textures, then Refresh and tap it. \
+                                 Max 1024px, 1 MiB embedded.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                }
+            }
+            ui.add_space(4.0);
+            if button(ui, "Refresh image list", ui.available_width(), true, false).clicked() {
+                editor.refresh_texture_files(true);
+            }
+            let files = editor.texture_files.clone();
+            for path in files {
+                let label = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                if button(ui, &truncate(&label, 26), ui.available_width(), true, false).clicked() {
+                    editor.import_texture(path);
+                }
+                ui.add_space(4.0);
+            }
+            ui.label(
+                egui::RichText::new("Or type a file path")
+                    .size(12.5)
+                    .color(MUTED),
+            );
+            ui.add_sized(
+                [ui.available_width(), 48.0],
+                egui::TextEdit::singleline(&mut editor.texture_path_edit)
+                    .hint_text("/path/to/image.png"),
+            );
+            if button(ui, "Load path", ui.available_width(), true, false).clicked() {
+                let typed = editor.texture_path_edit.trim().to_string();
+                if typed.is_empty() {
+                    editor.status = "Type an image path first".to_string();
+                } else {
+                    editor.import_texture(PathBuf::from(typed));
+                }
+            }
         });
+    });
 }
 
 /// Light parameter editor for Props. Same pending-snapshot
@@ -7208,73 +7286,69 @@ fn parent_picker(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
 }
 
 fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
-    egui::Panel::right("ainforge_files")
-        .exact_size(224.0)
-        .resizable(false)
-        .frame(Frame::new().fill(BG).inner_margin(14.0))
-        .show(ui, |ui| {
-            panel_title(ui, "Projects");
-            // One scroll area for local + cloud: both lists can
-            // grow past the panel height.
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.label(egui::RichText::new("Save as").color(MUTED).size(13.0));
-                ui.add_sized(
-                    [ui.available_width(), 48.0],
-                    egui::TextEdit::singleline(&mut editor.save_as_name).hint_text("Project name"),
-                );
-                if button(ui, "Save Project", ui.available_width(), true, false).clicked() {
-                    let name = editor.save_as_name.trim().to_string();
-                    if name.is_empty() {
-                        editor.status = "Project name cannot be empty".to_string();
-                    } else {
-                        editor.request_save(name);
+    right_panel_slot(ui, "ainforge_files", |ui| {
+        panel_title(ui, "Projects");
+        // One scroll area for local + cloud: both lists can
+        // grow past the panel height.
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(egui::RichText::new("Save as").color(MUTED).size(13.0));
+            ui.add_sized(
+                [ui.available_width(), 48.0],
+                egui::TextEdit::singleline(&mut editor.save_as_name).hint_text("Project name"),
+            );
+            if button(ui, "Save Project", ui.available_width(), true, false).clicked() {
+                let name = editor.save_as_name.trim().to_string();
+                if name.is_empty() {
+                    editor.status = "Project name cannot be empty".to_string();
+                } else {
+                    editor.request_save(name);
+                }
+            }
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new("Projects save in projects/ · exports go to Downloads")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("Saved projects")
+                    .color(MUTED)
+                    .size(13.0),
+            );
+            if editor.project_files.is_empty() {
+                ui.label(egui::RichText::new("No saved projects yet").color(MUTED));
+            }
+            let files = editor.project_files.clone();
+            for path in &files {
+                let label = path
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                ui.horizontal(|ui| {
+                    let width = ui.available_width() - 92.0;
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(width.max(48.0), 48.0), Sense::hover());
+                    let clip =
+                        Rect::from_min_max(rect.min, pos2(rect.right() - 6.0, rect.bottom()));
+                    ui.painter().with_clip_rect(clip).text(
+                        pos2(rect.left() + 4.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        &label,
+                        FontId::proportional(14.5),
+                        TEXT,
+                    );
+                    if button(ui, "Open", 84.0, true, false).clicked() {
+                        editor.request_open_project(path.clone());
                     }
-                }
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new("Projects save in projects/ · exports go to Downloads")
-                        .size(12.0)
-                        .color(MUTED),
-                );
-                ui.add_space(12.0);
-                ui.label(
-                    egui::RichText::new("Saved projects")
-                        .color(MUTED)
-                        .size(13.0),
-                );
-                if editor.project_files.is_empty() {
-                    ui.label(egui::RichText::new("No saved projects yet").color(MUTED));
-                }
-                let files = editor.project_files.clone();
-                for path in &files {
-                    let label = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    ui.horizontal(|ui| {
-                        let width = ui.available_width() - 92.0;
-                        let (rect, _) =
-                            ui.allocate_exact_size(vec2(width.max(48.0), 48.0), Sense::hover());
-                        let clip =
-                            Rect::from_min_max(rect.min, pos2(rect.right() - 6.0, rect.bottom()));
-                        ui.painter().with_clip_rect(clip).text(
-                            pos2(rect.left() + 4.0, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            &label,
-                            FontId::proportional(14.5),
-                            TEXT,
-                        );
-                        if button(ui, "Open", 84.0, true, false).clicked() {
-                            editor.request_open_project(path.clone());
-                        }
-                    });
-                }
-                ui.add_space(14.0);
-                ui.separator();
-                ui.add_space(10.0);
-                cloud_section(ui, editor);
-            });
+                });
+            }
+            ui.add_space(14.0);
+            ui.separator();
+            ui.add_space(10.0);
+            cloud_section(ui, editor);
         });
+    });
 }
 
 /// Cloud projects under the local list. Signed out it is a
@@ -7509,94 +7583,88 @@ fn gallery_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     if editor.session.is_some() && !editor.admin_checked && !editor.admin_busy {
         editor.fetch_admin_reports();
     }
-    egui::Panel::right("ainforge_gallery")
-        .exact_size(224.0)
-        .resizable(false)
-        .frame(Frame::new().fill(BG).inner_margin(14.0))
-        .show(ui, |ui| {
-            panel_title(ui, "Gallery");
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if editor.selected_gallery_item().is_some() {
-                    gallery_detail(ui, editor);
-                    return;
+    right_panel_slot(ui, "ainforge_gallery", |ui| {
+        panel_title(ui, "Gallery");
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            if editor.selected_gallery_item().is_some() {
+                gallery_detail(ui, editor);
+                return;
+            }
+            ui.label(
+                egui::RichText::new(
+                    "Public models by other creators. No direct messages. \
+                         Report or block from a model's page.",
+                )
+                .size(12.5)
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+            if button(
+                ui,
+                "Publish current project",
+                ui.available_width(),
+                true,
+                false,
+            )
+            .clicked()
+            {
+                editor.open_publish_dialog();
+            }
+            ui.add_space(6.0);
+            let busy = editor.gallery_busy;
+            if button(ui, "Refresh", ui.available_width(), !busy, false).clicked() && !busy {
+                editor.refresh_gallery(false);
+                if editor.session.is_some() {
+                    editor.admin_checked = false;
                 }
+            }
+            if editor.session.is_none() {
+                ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Public models by other creators. No direct messages. \
-                         Report or block from a model's page.",
+                        "Browsing and downloading work signed out. Sign in to \
+                             publish, like, follow, report, or block.",
                     )
                     .size(12.5)
                     .color(MUTED),
                 );
+            }
+            if !editor.gallery_status.is_empty() {
                 ui.add_space(8.0);
-                if button(
-                    ui,
-                    "Publish current project",
-                    ui.available_width(),
-                    true,
-                    false,
-                )
-                .clicked()
-                {
-                    editor.open_publish_dialog();
-                }
-                ui.add_space(6.0);
-                let busy = editor.gallery_busy;
-                if button(ui, "Refresh", ui.available_width(), !busy, false).clicked() && !busy {
-                    editor.refresh_gallery(false);
-                    if editor.session.is_some() {
-                        editor.admin_checked = false;
-                    }
-                }
-                if editor.session.is_none() {
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Browsing and downloading work signed out. Sign in to \
-                             publish, like, follow, report, or block.",
-                        )
-                        .size(12.5)
-                        .color(MUTED),
-                    );
-                }
-                if !editor.gallery_status.is_empty() {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(&editor.gallery_status)
-                            .size(13.0)
-                            .color(TEXT),
-                    );
-                }
-                ui.add_space(10.0);
-                if editor.gallery_loaded && editor.gallery_items.is_empty() {
-                    ui.label(
-                        egui::RichText::new(
-                            "No models published yet. Be the first — Publish \
+                ui.label(
+                    egui::RichText::new(&editor.gallery_status)
+                        .size(13.0)
+                        .color(TEXT),
+                );
+            }
+            ui.add_space(10.0);
+            if editor.gallery_loaded && editor.gallery_items.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No models published yet. Be the first — Publish \
                              current project.",
-                        )
-                        .color(MUTED),
-                    );
+                    )
+                    .color(MUTED),
+                );
+            }
+            let items = editor.gallery_items.clone();
+            for item in &items {
+                gallery_card(ui, editor, item);
+                ui.add_space(12.0);
+            }
+            if (editor.gallery_items.len() as u64) < editor.gallery_total {
+                if button(ui, "Load more", ui.available_width(), !busy, false).clicked() && !busy {
+                    editor.refresh_gallery(true);
                 }
-                let items = editor.gallery_items.clone();
-                for item in &items {
-                    gallery_card(ui, editor, item);
-                    ui.add_space(12.0);
-                }
-                if (editor.gallery_items.len() as u64) < editor.gallery_total {
-                    if button(ui, "Load more", ui.available_width(), !busy, false).clicked()
-                        && !busy
-                    {
-                        editor.refresh_gallery(true);
-                    }
-                    ui.add_space(8.0);
-                }
-                if editor.admin_visible {
-                    ui.separator();
-                    ui.add_space(10.0);
-                    admin_section(ui, editor);
-                }
-            });
+                ui.add_space(8.0);
+            }
+            if editor.admin_visible {
+                ui.separator();
+                ui.add_space(10.0);
+                admin_section(ui, editor);
+            }
         });
+    });
 }
 
 /// Square thumbnail, or an honest placeholder when the image
@@ -7614,7 +7682,7 @@ fn gallery_thumbnail(ui: &mut egui::Ui, editor: &Editor, item: &GalleryItem, siz
         }
         None => {
             ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(9), PANEL);
+                .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), PANEL);
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -7626,7 +7694,7 @@ fn gallery_thumbnail(ui: &mut egui::Ui, editor: &Editor, item: &GalleryItem, siz
     }
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(9),
+        egui::CornerRadius::same(RADIUS_CONTROL),
         Stroke::new(1.0, LINE),
         StrokeKind::Inside,
     );
@@ -8149,103 +8217,130 @@ fn floating_frame() -> Frame {
     Frame::new()
         .fill(PANEL)
         .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(egui::CornerRadius::same(12))
-        .inner_margin(14.0)
+        .corner_radius(egui::CornerRadius::same(RADIUS_PANEL))
+        .inner_margin(PANEL_PAD)
 }
 
+/// Hamburger dropdown: a compact card anchored under the
+/// top-left button, never a full-height sheet. Width is capped
+/// at MENU_W, height hugs the grouped rows and scrolls inside
+/// when the screen is short. An invisible backdrop under it
+/// (Middle order, below the Foreground card) eats the outside
+/// tap that closes it, so that tap cannot also press a rail
+/// tile, a top-bar button, or start an orbit; the full-screen
+/// rect in `floating_rects` tells the app the same. Every row
+/// action closes the menu.
 fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
+    let screen = ctx.content_rect();
+    let backdrop = egui::Area::new(egui::Id::unique("ainforge_menu_backdrop"))
+        .fixed_pos(screen.min)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            ui.allocate_exact_size(screen.size(), Sense::click())
+                .1
+                .clicked()
+        });
+    if backdrop.inner {
+        editor.show_menu = false;
+        return;
+    }
+    // Card top sits 8pt under the top bar, left edge aligned
+    // with the hamburger button; height caps above the bottom
+    // strip so the dropdown never covers the whole left side.
+    let max_height = (screen.height() - TOP_BAR_H - BOTTOM_STRIP_H - 24.0).max(240.0);
     let response = egui::Area::new(egui::Id::unique("ainforge_menu"))
-        .fixed_pos(pos2(10.0, 70.0))
+        .fixed_pos(pos2(10.0, TOP_BAR_H + 8.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
-                ui.set_width(248.0);
-                if menu_button(ui, "New Project").clicked() {
-                    editor.request_new_project();
-                    editor.show_menu = false;
-                }
-                if menu_button(ui, "Save").clicked() {
-                    let name = editor.project_name.clone();
-                    editor.request_save(name);
-                    editor.show_menu = false;
-                }
-                if menu_button(ui, "Projects...").clicked() {
-                    editor.set_panel(Some(RightPanel::Files));
-                    editor.refresh_files();
-                    editor.save_as_name = editor.project_name.clone();
-                    editor.show_menu = false;
-                }
-                if menu_button(ui, "Gallery...").clicked() {
-                    editor.set_panel(Some(RightPanel::Gallery));
-                    editor.show_menu = false;
-                }
-                if menu_button(ui, "Publish to Gallery...").clicked() {
-                    editor.open_publish_dialog();
-                    editor.show_menu = false;
-                }
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                if menu_button(ui, "Export OBJ").clicked() {
-                    editor.export(ExportKind::Obj);
-                    editor.show_menu = false;
-                }
-                if menu_button(ui, "Export GLB").clicked() {
-                    editor.export(ExportKind::Glb);
-                    editor.show_menu = false;
-                }
-                if menu_button(ui, "Export Roblox (.rbxmx)").clicked() {
-                    editor.export(ExportKind::Rbxmx);
-                    editor.show_menu = false;
-                }
-                ui.label(
-                    egui::RichText::new(
-                        "Roblox: cone as cylinder, torus as block, edited mesh as its Part \
-                         with slot 1 color. OBJ: material groups + UVs, no texture file. \
-                         GLB: real shape, PBR materials and textures.",
-                    )
-                    .size(13.0)
-                    .color(MUTED),
-                );
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                // Viewport quality: 3D resolution only, UI stays
-                // native. Labels carry the real scale; the status
-                // line confirms the full tier name on tap.
-                ui.label(
-                    egui::RichText::new(format!("Quality — {}", editor.quality.label()))
-                        .size(13.0)
-                        .color(MUTED),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    for quality in Quality::ALL {
-                        if button(
-                            ui,
-                            quality.short_label(),
-                            68.0,
-                            true,
-                            editor.quality == quality,
-                        )
-                        .clicked()
-                        {
-                            editor.set_quality(quality);
+                ui.set_width(MENU_W - 2.0 * PANEL_PAD);
+                egui::ScrollArea::vertical()
+                    .id_salt("ainforge_menu_scroll")
+                    .max_height(max_height - 2.0 * PANEL_PAD)
+                    .auto_shrink([false, true])
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                        panel_title(ui, "Project");
+                        if menu_button(ui, "New Project").clicked() {
+                            editor.request_new_project();
+                            editor.show_menu = false;
                         }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(6.0);
-                if menu_button(ui, "About").clicked() {
-                    editor.show_about = true;
-                    editor.show_menu = false;
-                }
-                if menu_button(ui, "Close").clicked() {
-                    editor.show_menu = false;
-                }
+                        if menu_button(ui, "Save").clicked() {
+                            let name = editor.project_name.clone();
+                            editor.request_save(name);
+                            editor.show_menu = false;
+                        }
+                        if menu_button(ui, "Projects...").clicked() {
+                            editor.set_panel(Some(RightPanel::Files));
+                            editor.refresh_files();
+                            editor.save_as_name = editor.project_name.clone();
+                            editor.show_menu = false;
+                        }
+                        if menu_button(ui, "Gallery...").clicked() {
+                            editor.set_panel(Some(RightPanel::Gallery));
+                            editor.show_menu = false;
+                        }
+                        if menu_button(ui, "Publish to Gallery...").clicked() {
+                            editor.open_publish_dialog();
+                            editor.show_menu = false;
+                        }
+                        ui.add_space(10.0);
+                        panel_title(ui, "Export");
+                        if menu_button(ui, "Export OBJ").clicked() {
+                            editor.export(ExportKind::Obj);
+                            editor.show_menu = false;
+                        }
+                        if menu_button(ui, "Export GLB").clicked() {
+                            editor.export(ExportKind::Glb);
+                            editor.show_menu = false;
+                        }
+                        if menu_button(ui, "Export Roblox (.rbxmx)").clicked() {
+                            editor.export(ExportKind::Rbxmx);
+                            editor.show_menu = false;
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "GLB keeps shape, PBR materials and textures. \
+                                 OBJ: material groups + UVs. Roblox: simplified Parts.",
+                            )
+                            .size(12.5)
+                            .color(MUTED),
+                        );
+                        ui.add_space(10.0);
+                        panel_title(ui, &format!("Quality — {}", editor.quality.label()));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                            let width = (ui.available_width() - 16.0) / 3.0;
+                            for quality in Quality::ALL {
+                                if button(
+                                    ui,
+                                    quality.short_label(),
+                                    width,
+                                    true,
+                                    editor.quality == quality,
+                                )
+                                .clicked()
+                                {
+                                    editor.set_quality(quality);
+                                    editor.show_menu = false;
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                        panel_title(ui, "Account");
+                        if menu_button(ui, "Discord Account...").clicked() {
+                            editor.show_account = true;
+                            editor.show_menu = false;
+                        }
+                        if menu_button(ui, "About AinForge").clicked() {
+                            editor.show_about = true;
+                            editor.show_menu = false;
+                        }
+                    });
             });
         });
+    editor.floating_rects.push(screen);
     editor.floating_rects.push(response.response.rect);
 }
 
@@ -8253,12 +8348,16 @@ fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     // Compact rows: 48 tall for thumbs, label left-aligned at
     // readable size, no giant empty button bodies.
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-    if response.hovered() || response.is_pointer_button_down_on() {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(9),
-            Color32::from_rgb(0x2B, 0x30, 0x3B),
-        );
+    let fill = if response.is_pointer_button_down_on() {
+        Some(ACTIVE_BG)
+    } else if response.hovered() {
+        Some(HOVER)
+    } else {
+        None
+    };
+    if let Some(fill) = fill {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), fill);
     }
     ui.painter().text(
         pos2(rect.left() + 14.0, rect.center().y),
@@ -8541,7 +8640,7 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
-                ui.set_width(272.0);
+                ui.set_width(292.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("{verb} {}", AXIS_NAMES[axis]))
@@ -8556,15 +8655,17 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
                     }
                 });
                 ui.horizontal(|ui| {
+                    // Readable value at arm's length on the phone.
+                    ui.style_mut().override_font_id = Some(FontId::proportional(16.0));
                     let value_response = ui.add_sized(
-                        [92.0, 48.0],
+                        [96.0, 48.0],
                         egui::DragValue::new(&mut shown)
                             .speed(speed)
                             .fixed_decimals(decimals)
                             .range(range.clone()),
                     );
                     let slider_response = ui.add_sized(
-                        [172.0, 48.0],
+                        [188.0, 48.0],
                         egui::Slider::new(&mut shown, range).show_value(false),
                     );
                     changed = value_response.changed() || slider_response.changed();
@@ -8618,7 +8719,7 @@ fn op_redo_panel(ctx: &egui::Context, editor: &mut Editor) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
-                ui.set_width(272.0);
+                ui.set_width(292.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("{} · {param}", kind.label()))
@@ -8633,15 +8734,17 @@ fn op_redo_panel(ctx: &egui::Context, editor: &mut Editor) {
                     }
                 });
                 ui.horizontal(|ui| {
+                    // Readable value at arm's length on the phone.
+                    ui.style_mut().override_font_id = Some(FontId::proportional(16.0));
                     let value_response = ui.add_sized(
-                        [92.0, 48.0],
+                        [96.0, 48.0],
                         egui::DragValue::new(&mut shown)
                             .speed(speed)
                             .fixed_decimals(decimals)
                             .range(range.clone()),
                     );
                     let slider_response = ui.add_sized(
-                        [172.0, 48.0],
+                        [188.0, 48.0],
                         egui::Slider::new(&mut shown, range).show_value(false),
                     );
                     changed = value_response.changed() || slider_response.changed();
@@ -8859,6 +8962,8 @@ fn about_window(ctx: &egui::Context, editor: &mut Editor) {
     }
 }
 
+/// Group heading shared by right panels, floating cards, and
+/// the hamburger dropdown: muted caps, same size everywhere.
 fn panel_title(ui: &mut egui::Ui, title: &str) {
     ui.label(
         egui::RichText::new(title.to_uppercase())
@@ -8866,7 +8971,24 @@ fn panel_title(ui: &mut egui::Ui, title: &str) {
             .strong()
             .color(MUTED),
     );
-    ui.add_space(10.0);
+    ui.add_space(6.0);
+}
+
+/// The one right-panel slot: every panel (Tree, Props, Mods,
+/// Mat, Files, Gallery) gets the same width, padding, fill,
+/// and left divider, so switching panels never moves the
+/// viewport or restyles the column.
+fn right_panel_slot(ui: &mut egui::Ui, id: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Panel::right(id)
+        .exact_size(RIGHT_PANEL_W)
+        .resizable(false)
+        .frame(Frame::new().fill(BG).inner_margin(PANEL_PAD))
+        .show(ui, |ui| {
+            let outer = ui.max_rect().expand(PANEL_PAD);
+            ui.painter()
+                .vline(outer.left(), outer.y_range(), Stroke::new(1.0, LINE));
+            add_contents(ui);
+        });
 }
 
 /// Flat text button, 48 design points tall. Disabled buttons render dimmed and
@@ -8879,16 +9001,18 @@ fn button(
     active: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
-    let fill = if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
-        Color32::from_rgb(0x2B, 0x30, 0x3B)
+    let fill = if enabled && response.is_pointer_button_down_on() {
+        ACTIVE_BG
+    } else if enabled && response.hovered() {
+        HOVER
     } else {
         PANEL
     };
     ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(9), fill);
+        .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), fill);
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(9),
+        egui::CornerRadius::same(RADIUS_CONTROL),
         Stroke::new(
             if active { 1.2 } else { 1.0 },
             if active { ORANGE } else { LINE },
@@ -8907,42 +9031,10 @@ fn button(
 
 /// Left-rail tool tile: icon over label, well above the 48 design points
 /// minimum so thumbs hit it without looking.
+/// Left-rail tile. Object and edit mode use the exact same
+/// 76x64 tile; the rail scrolls instead of shrinking tiles.
 fn tool_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
-    tile(ui, vec2(76.0, 72.0), label, icon, active)
-}
-
-/// Edit-rail tile: eleven tools share the fixed rail height,
-/// so tiles are 76x50 (still above the 48 minimum) with the
-/// icon over a smaller label.
-fn edit_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(76.0, 50.0), Sense::click());
-    if active {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(10),
-            Color32::from_rgb(0x26, 0x2A, 0x33),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            egui::CornerRadius::same(10),
-            Stroke::new(1.2, ORANGE),
-            StrokeKind::Inside,
-        );
-    }
-    draw_icon(
-        ui.painter(),
-        icon,
-        pos2(rect.center().x, rect.top() + 16.0),
-        if active { ORANGE } else { MUTED },
-    );
-    ui.painter().text(
-        pos2(rect.center().x, rect.bottom() - 9.0),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(12.5),
-        if active { TEXT } else { MUTED },
-    );
-    response
+    tile(ui, vec2(76.0, 64.0), label, icon, active)
 }
 
 fn rail_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
@@ -8957,20 +9049,29 @@ fn tile(
     active: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    if active {
-        ui.painter().rect_filled(
-            rect,
-            egui::CornerRadius::same(12),
-            Color32::from_rgb(0x26, 0x2A, 0x33),
-        );
-        ui.painter().rect_stroke(
-            rect,
-            egui::CornerRadius::same(12),
-            Stroke::new(1.2, ORANGE),
-            StrokeKind::Inside,
-        );
-    }
-    let icon_center = pos2(rect.center().x, rect.top() + 26.0);
+    // Every tile is a filled card with a border, so the rail
+    // reads as one organized grid; orange is active-only.
+    let fill = if response.is_pointer_button_down_on() {
+        ACTIVE_BG
+    } else if active {
+        PANEL_2
+    } else if response.hovered() {
+        HOVER
+    } else {
+        PANEL
+    };
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), fill);
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(RADIUS_CONTROL),
+        Stroke::new(
+            if active { 1.2 } else { 1.0 },
+            if active { ORANGE } else { LINE },
+        ),
+        StrokeKind::Inside,
+    );
+    let icon_center = pos2(rect.center().x, rect.top() + 24.0);
     draw_icon(
         ui.painter(),
         icon,
@@ -8978,7 +9079,7 @@ fn tile(
         if active { ORANGE } else { MUTED },
     );
     ui.painter().text(
-        pos2(rect.center().x, rect.bottom() - 14.0),
+        pos2(rect.center().x, rect.bottom() - 13.0),
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(12.5),
@@ -8991,16 +9092,18 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, dimmed: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
     ui.painter().rect_filled(
         rect,
-        egui::CornerRadius::same(10),
-        if response.hovered() {
-            Color32::from_rgb(0x2B, 0x30, 0x3B)
+        egui::CornerRadius::same(RADIUS_CONTROL),
+        if response.is_pointer_button_down_on() {
+            ACTIVE_BG
+        } else if response.hovered() {
+            HOVER
         } else {
             PANEL
         },
     );
     ui.painter().rect_stroke(
         rect,
-        egui::CornerRadius::same(10),
+        egui::CornerRadius::same(RADIUS_CONTROL),
         Stroke::new(1.0, LINE),
         StrokeKind::Inside,
     );
@@ -9614,8 +9717,8 @@ mod tests {
         // the old linear 2x; back one axis length: ~0.58x, never
         // the zero/0.01 sliver from the phone video.
         assert!((scale_drag_factor(0.0, 110.0, 1.0) - 1.0).abs() < 1e-6);
-        assert!((scale_drag_factor(110.0, 110.0, 1.0) - 1.733).abs() < 0.01);
-        assert!((scale_drag_factor(-110.0, 110.0, 1.0) - 0.577).abs() < 0.01);
+        assert!((scale_drag_factor(110.0, 110.0, 1.0) - 1.492).abs() < 0.01);
+        assert!((scale_drag_factor(-110.0, 110.0, 1.0) - 0.670).abs() < 0.01);
         // Symmetric: out then back by the same amount inverts.
         let out = scale_drag_factor(55.0, 110.0, 1.0);
         let back = scale_drag_factor(-55.0, 110.0, 1.0);

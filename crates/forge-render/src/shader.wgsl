@@ -16,7 +16,10 @@
 // 2 selection outline / edit overlay (pulled toward camera),
 // 3 vertex points (billboard quads expanded along right/up by
 // right.w world units; corner signs ride in the vertex data),
-// 4 edit cage (PBR with backface tint).
+// 4 edit cage (PBR with backface tint),
+// 5 ground (cheap diffuse-only shading, horizon fade to the
+// clear color; no texture fetch, no GGX — the floor covers
+// half the viewport, so it must not pay the object price).
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -52,7 +55,8 @@ struct Lights {
     lights: array<Light, 8>,
     shadow_view_proj: array<mat4x4<f32>, 2>,
     // x light count, y shadow count, z ambient strength,
-    // w shadow map size in texels.
+    // w shadow map size in texels (also selects the PCF kernel:
+    // 2048 = High keeps 3x3, 1024/512 use a 4-tap rotated grid).
     params: vec4<f32>,
 };
 
@@ -83,6 +87,19 @@ struct VertexOut {
     @location(4) normal: vec3<f32>,
     @location(5) uv: vec2<f32>,
 };
+
+// Viewport background in linear space, matching CLEAR_COLOR in
+// lib.rs (near-black graphite, written there as display values).
+// The ground fades to exactly this so its edge never shows as a
+// gray slab against the black theme.
+const BACKGROUND_LINEAR: vec3<f32> = vec3<f32>(0.0027, 0.0031, 0.0039);
+
+// A fully shadowed surface still receives this fraction of the
+// direct light, on top of hemisphere ambient. Without a floor a
+// shadow on the dark ground is pure black — the hard black slab
+// seen on the phone — because the ground's ambient term alone
+// is nearly zero.
+const SHADOW_FLOOR: f32 = 0.32;
 
 // Inverse-transpose direction without a full inverse: the
 // cofactor matrix of the model 3x3, whose columns are cross
@@ -126,10 +143,26 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return out;
 }
 
-// 3x3 PCF shadow factor for one shadow map. Points outside the
-// shadow frustum are lit. `normal_offset` (world units, along
-// the surface normal) plus a small depth bias keep acne off
-// without peter-panning at phone shadow resolutions.
+fn sample_shadow(index: i32, uv: vec2<f32>, depth: f32) -> f32 {
+    if (index == 0) {
+        return textureSampleCompare(shadow_map_0, shadow_sampler, uv, depth);
+    }
+    return textureSampleCompare(shadow_map_1, shadow_sampler, uv, depth);
+}
+
+// PCF shadow factor for one shadow map, in [SHADOW_FLOOR, 1].
+// Points outside the shadow frustum are lit, and the factor
+// fades to lit at the map border so the frustum edge can never
+// cut a straight hard line across the ground. The normal offset
+// grows at grazing angles (where acne lives) and stays small
+// facing the light (where a big offset peter-pans).
+//
+// Kernel by tier, from the map size: High (2048) keeps a 3x3
+// kernel; Balanced/Performance (1024/512) use 4 taps on a
+// rotated grid. The comparison sampler already filters each
+// tap 2x2 in hardware, so 4 taps at +-0.75 texel cover about
+// the same soft footprint as the old 3x3 at +-1 for less than
+// half the texture fetches on the ground's half-screen fill.
 fn shadow_factor(
     index: i32,
     world: vec3<f32>,
@@ -137,7 +170,8 @@ fn shadow_factor(
     texel_world: f32,
     n_dot_l: f32,
 ) -> f32 {
-    let pos = world + normal * texel_world * 1.5;
+    let normal_offset = texel_world * (0.75 + 2.25 * (1.0 - n_dot_l));
+    let pos = world + normal * normal_offset;
     let clip = scene_lights.shadow_view_proj[index] * vec4<f32>(pos, 1.0);
     if (clip.w <= 0.0) {
         return 1.0;
@@ -147,23 +181,71 @@ fn shadow_factor(
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    let bias = max(0.0015 * (1.0 - n_dot_l), 0.0004);
+    let bias = max(0.002 * (1.0 - n_dot_l), 0.0005);
     let depth = ndc.z - bias;
     let texel = 1.0 / max(scene_lights.params.w, 1.0);
-    var sum = 0.0;
-    for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-            let offset = vec2<f32>(f32(dx), f32(dy)) * texel;
-            if (index == 0) {
-                sum += textureSampleCompare(
-                    shadow_map_0, shadow_sampler, uv + offset, depth);
-            } else {
-                sum += textureSampleCompare(
-                    shadow_map_1, shadow_sampler, uv + offset, depth);
+    var pcf = 0.0;
+    if (scene_lights.params.w >= 2048.0) {
+        // High: 3x3, taps spaced 1.5 texels for a softer edge.
+        for (var dy = -1; dy <= 1; dy++) {
+            for (var dx = -1; dx <= 1; dx++) {
+                let offset = vec2<f32>(f32(dx), f32(dy)) * texel * 1.5;
+                pcf += sample_shadow(index, uv + offset, depth);
             }
         }
+        pcf /= 9.0;
+    } else {
+        // Balanced/Performance: 4-tap rotated grid.
+        let r = texel * 0.75;
+        pcf = sample_shadow(index, uv + vec2<f32>(-r, -r), depth)
+            + sample_shadow(index, uv + vec2<f32>(r, -r), depth)
+            + sample_shadow(index, uv + vec2<f32>(-r, r), depth)
+            + sample_shadow(index, uv + vec2<f32>(r, r), depth);
+        pcf *= 0.25;
     }
-    return sum / 9.0;
+    let shadowed = mix(SHADOW_FLOOR, 1.0, pcf);
+    // Fade to fully lit near the map border (8% of the map):
+    // a shadow that runs off the fitted frustum dissolves
+    // instead of ending on the frustum's straight edge.
+    let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_fade = smoothstep(0.0, 0.08, edge);
+    return mix(1.0, shadowed, edge_fade);
+}
+
+// Exposure + soft highlight rolloff. Material base colors are
+// authored as display-ish values but shaded as linear, so a
+// default-gray top face under the 1.15 sun summed past 0.65
+// linear and displayed blown white. The 0.9 exposure plus the
+// Reinhard-style shoulder caps highlights (0.65 -> ~0.42
+// linear, clearly gray) while barely touching the dark ground
+// and shadow sides, and emissive still pushes past 1.
+fn tonemap(color: vec3<f32>) -> vec3<f32> {
+    let exposed = max(color, vec3<f32>(0.0)) * 0.9;
+    return exposed / (vec3<f32>(1.0) + exposed * 0.65);
+}
+
+// Direction to one light plus its attenuation, shared by the
+// object and ground paths. Returns l in xyz, attenuation in w
+// (0 = light does not reach this fragment).
+fn light_vector(light: Light, world: vec3<f32>) -> vec4<f32> {
+    let kind = light.position_type.w;
+    if (kind < 0.5) {
+        // Sun: direction only, no falloff.
+        return vec4<f32>(normalize(-light.direction_range.xyz), 1.0);
+    }
+    let to_light = light.position_type.xyz - world;
+    let distance = length(to_light);
+    let l = to_light / max(distance, 0.0001);
+    let radius = max(light.direction_range.w, 0.01);
+    let falloff = clamp(1.0 - distance / radius, 0.0, 1.0);
+    var attenuation = falloff * falloff;
+    if (kind > 1.5) {
+        // Spot cone: smooth edge between inner and outer cosines.
+        let cos_angle = dot(-l, normalize(light.direction_range.xyz));
+        attenuation *= smoothstep(
+            light.spot_shadow.y, light.spot_shadow.x, cos_angle);
+    }
+    return vec4<f32>(l, attenuation);
 }
 
 // GGX-lite specular: Trowbridge-Reitz distribution, Schlick
@@ -218,35 +300,15 @@ fn shade_pbr(in: VertexOut, front: bool) -> vec4<f32> {
     var color = base.rgb * (1.0 - metallic) * hemi
         + f0 * hemi * 0.35;
 
+    // Bounded by the actual light count: a one-sun scene runs
+    // one iteration, not eight with a break check.
     let count = i32(scene_lights.params.x);
-    for (var i = 0; i < 8; i++) {
-        if (i >= count) {
-            break;
-        }
+    for (var i = 0; i < count; i++) {
         let light = scene_lights.lights[i];
-        let kind = light.position_type.w;
-        var l: vec3<f32>;
-        var attenuation = 1.0;
-        if (kind < 0.5) {
-            // Sun: direction only, no falloff.
-            l = normalize(-light.direction_range.xyz);
-        } else {
-            let to_light = light.position_type.xyz - in.world;
-            let distance = length(to_light);
-            l = to_light / max(distance, 0.0001);
-            let radius = max(light.direction_range.w, 0.01);
-            let falloff = clamp(1.0 - distance / radius, 0.0, 1.0);
-            attenuation = falloff * falloff;
-            if (kind > 1.5) {
-                // Spot cone: smooth edge between inner and
-                // outer cosines.
-                let cos_angle = dot(-l, normalize(light.direction_range.xyz));
-                attenuation *= smoothstep(
-                    light.spot_shadow.y, light.spot_shadow.x, cos_angle);
-            }
-        }
+        let lv = light_vector(light, in.world);
+        let l = lv.xyz;
         let n_dot_l = max(dot(n, l), 0.0);
-        if (n_dot_l <= 0.0 || attenuation <= 0.0) {
+        if (n_dot_l <= 0.0 || lv.w <= 0.0) {
             continue;
         }
         var shadow = 1.0;
@@ -256,19 +318,59 @@ fn shade_pbr(in: VertexOut, front: bool) -> vec4<f32> {
                 shadow_index, in.world, n, light.spot_shadow.w, n_dot_l);
         }
         let radiance = light.color_strength.rgb
-            * light.color_strength.w * attenuation * shadow;
+            * light.color_strength.w * lv.w * shadow;
         let diffuse = base.rgb * (1.0 - metallic) * n_dot_l;
         let specular = specular_ggx(n, v, l, roughness, f0) * n_dot_l;
         color += radiance * (diffuse + specular);
     }
 
     color += u.emissive.rgb * u.material_params.z;
-    return vec4<f32>(color, base.a);
+    return vec4<f32>(tonemap(color), base.a);
+}
+
+// Ground (mode 5): diffuse + ambient + shadow only. No texture
+// fetch and no GGX — at roughness 0.95 the specular was a broad
+// sheen nobody could see on a near-black floor, paid on every
+// ground pixel. Fades to the background color by radius from
+// the origin, well inside the 40x40 plane edge, so the horizon
+// is the black theme itself and the shadow fades with the
+// ground it lands on.
+fn shade_ground(in: VertexOut, front: bool) -> vec4<f32> {
+    var n = normalize(in.normal);
+    if (!front) {
+        n = -n;
+    }
+    let base = u.material.rgb;
+    let hemi = mix(0.16, 0.40, n.z * 0.5 + 0.5) * scene_lights.params.z;
+    var color = base * hemi;
+    let count = i32(scene_lights.params.x);
+    for (var i = 0; i < count; i++) {
+        let light = scene_lights.lights[i];
+        let lv = light_vector(light, in.world);
+        let n_dot_l = max(dot(n, lv.xyz), 0.0);
+        if (n_dot_l <= 0.0 || lv.w <= 0.0) {
+            continue;
+        }
+        var shadow = 1.0;
+        let shadow_index = i32(light.spot_shadow.z);
+        if (shadow_index >= 0) {
+            shadow = shadow_factor(
+                shadow_index, in.world, n, light.spot_shadow.w, n_dot_l);
+        }
+        color += light.color_strength.rgb * light.color_strength.w
+            * lv.w * shadow * base * n_dot_l;
+    }
+    let radius = length(in.world.xy);
+    let horizon = smoothstep(8.0, 17.0, radius);
+    return vec4<f32>(mix(tonemap(color), BACKGROUND_LINEAR, horizon), 1.0);
 }
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let mode = u.light.w;
+    if (mode > 4.5) {
+        return shade_ground(in, front);
+    }
     if (mode < 0.5 || mode > 3.5) {
         // Solid (0) and edit cage (4) shade with materials and
         // lights. Wireframe shading sets the unlit flag and

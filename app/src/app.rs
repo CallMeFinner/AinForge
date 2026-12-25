@@ -15,6 +15,8 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, Wind
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
+use forge_core::camera::CameraMotion;
+
 use crate::gpu::Gpu;
 use crate::ui::{self, Editor, Mode, Tool};
 
@@ -27,6 +29,18 @@ const MOUSE: u64 = u64::MAX;
 /// must never end as a tap-deselect.
 const TAP_SLOP_PX: f64 = 18.0;
 const TAP_MAX_MS: u128 = 350;
+/// Per-event drag delta cap. A real finger at 90 Hz moves far
+/// less than this per event; a larger step is a touch centroid
+/// jump and applying it raw snapped the camera.
+const MAX_DRAG_DELTA_PX: f64 = 160.0;
+/// Below this finger separation the pinch ratio is mostly
+/// noise (a 2 px wobble at 8 px apart reads as 25% zoom), so
+/// only the centroid pan applies until fingers spread out.
+const MIN_PINCH_DISTANCE_PX: f64 = 16.0;
+/// Release inertia only when the finger was still moving this
+/// recently before lift. A drag that stopped, then lifted,
+/// must stay stopped — no drift after lift.
+const INERTIA_RECENCY_MS: u128 = 80;
 /// Frame pacing cap. The viewport target is 60 FPS; rendering
 /// faster only heats the phone (Mailbox would happily present
 /// every frame it gets), so frames are paced to this interval.
@@ -65,6 +79,12 @@ struct Press {
     /// positions), otherwise the camera jumps the moment the
     /// pinch ends.
     dead: bool,
+    /// Last move event, for drag velocity and for telling a
+    /// moving lift (inertia) from a stopped lift (no drift).
+    last_move: Instant,
+    /// This press orbited/panned the camera (not gizmo, box,
+    /// or pinch), so its release may glide.
+    camera_drag: bool,
 }
 
 pub struct App {
@@ -74,7 +94,21 @@ pub struct App {
     egui_state: Option<egui_winit::State>,
     editor: Editor,
     presses: HashMap<u64, Press>,
+    /// Damped zoom goal + drag velocity/inertia. Stepped once
+    /// per frame in `render`; gestures only queue into it.
+    motion: CameraMotion,
+    /// The two presses forming the current pinch, by id. A
+    /// fixed pair (not "any two presses") so a third finger
+    /// cannot swap the measured pair mid-pinch and jump zoom.
+    pinch_pair: Option<(u64, u64)>,
     pinch_distance: Option<f64>,
+    pinch_centroid: Option<(f64, f64)>,
+    /// Selected-object zoom minimum, refreshed once per frame
+    /// in `render` so pinch events never walk the scene.
+    cached_min_distance: f32,
+    /// Last frame's mode/tool: a switch cancels inertia so the
+    /// camera cannot glide under a freshly swapped tool.
+    prev_mode_tool: (Mode, Tool),
     cursor: (f64, f64),
     fps: f32,
     last_frame: Instant,
@@ -89,7 +123,12 @@ impl App {
             egui_state: None,
             editor: Editor::new(data_dir),
             presses: HashMap::new(),
+            motion: CameraMotion::default(),
+            pinch_pair: None,
             pinch_distance: None,
+            pinch_centroid: None,
+            cached_min_distance: 1.2,
+            prev_mode_tool: (Mode::Object, Tool::Select),
             cursor: (0.0, 0.0),
             fps: 0.0,
             last_frame: Instant::now(),
@@ -106,6 +145,32 @@ impl App {
         pos.0 >= x as f64 && pos.1 >= y as f64 && pos.0 <= (x + w) as f64 && pos.1 <= (y + h) as f64
     }
 
+    /// True when a press at `pos` belongs to the viewport
+    /// gesture path: inside the viewport rect and not over a
+    /// floating egui panel/menu/overlay. Positional rects from
+    /// last frame's layout are the gate — deliberately not
+    /// `egui_ctx.is_pointer_over_egui()`, which answers for
+    /// last frame's pointer position: after a touch ends on a
+    /// panel, the next viewport touch read as "over egui" and
+    /// the viewport went dead for one press (and the reverse
+    /// let a menu press orbit). Any overlay the UI draws over
+    /// the viewport must register its rect in
+    /// `editor.floating_rects` (or shrink the viewport rect)
+    /// and this gate covers it without hardcoded areas.
+    fn viewport_gesture_at(&self, pos: (f64, f64)) -> bool {
+        self.in_viewport(pos) && !self.editor.over_floating_panel(self.to_points(pos))
+    }
+
+    /// Viewport position to NDC (-1..1, Y up), for zoom
+    /// anchoring and picking.
+    fn ndc_of(&self, pos: (f64, f64)) -> (f32, f32) {
+        let (x, y, w, h) = self.viewport_px();
+        (
+            ((pos.0 - x as f64) / w as f64) as f32 * 2.0 - 1.0,
+            1.0 - ((pos.1 - y as f64) / h as f64) as f32 * 2.0,
+        )
+    }
+
     /// Physical pixels to egui points (gizmo math lives in points).
     fn to_points(&self, pos: (f64, f64)) -> egui::Pos2 {
         let ppp = self.egui_ctx.pixels_per_point() as f64;
@@ -114,22 +179,23 @@ impl App {
 
     fn press_started(&mut self, id: u64, pos: (f64, f64), force_pan: bool) {
         // A press over floating egui UI (menu, add panel, redo
-        // panel, About) belongs to egui, even though it sits inside
-        // the viewport rect. The rects are from last frame, when
-        // the panels were drawn.
-        let in_viewport = self.in_viewport(pos)
-            && !self.egui_ctx.is_pointer_over_egui()
-            && !self.editor.over_floating_panel(self.to_points(pos));
-        // A fresh finger joining a leftover dead finger resumes
-        // pinch from current positions instead of leaving the
-        // dead finger stuck until it re-presses.
+        // panel, About) belongs to egui, even though it sits
+        // inside the viewport rect. See `viewport_gesture_at`.
+        let in_viewport = self.viewport_gesture_at(pos);
         if in_viewport {
+            // Grabbing the viewport stops any release glide
+            // immediately; the camera is under the finger now.
+            self.motion.cancel_inertia();
+            // A fresh finger joining a leftover dead finger
+            // resumes pinch from current positions instead of
+            // leaving the dead finger stuck until it re-presses.
             for press in self.presses.values_mut() {
                 if press.dead && press.in_viewport {
                     press.dead = false;
                     press.multi_touch = true;
                     press.start = press.last;
                     press.max_moved = 0.0;
+                    press.camera_drag = false;
                 }
             }
         }
@@ -161,31 +227,80 @@ impl App {
             && !force_pan
             && !box_select
             && self.editor.gizmo_press(self.to_points(pos));
+        let now = Instant::now();
         self.presses.insert(
             id,
             Press {
                 start: pos,
                 last: pos,
                 max_moved: 0.0,
-                started: Instant::now(),
+                started: now,
                 in_viewport,
                 force_pan,
                 multi_touch,
                 gizmo,
                 box_select,
                 dead: false,
+                last_move: now,
+                camera_drag: false,
             },
         );
-        if self.presses.len() >= 2 {
-            self.pinch_distance = self.two_press_distance();
+        // Form the pinch pair from this press and one live
+        // viewport press, with the baseline taken from where
+        // the fingers actually are now — joining a pinch never
+        // zooms by itself. Extra fingers never replace the pair.
+        if in_viewport && self.pinch_pair.is_none() {
+            let partner = self
+                .presses
+                .iter()
+                .find(|(other_id, press)| **other_id != id && press.in_viewport && !press.dead)
+                .map(|(other_id, _)| *other_id);
+            if let Some(partner) = partner {
+                self.pinch_pair = Some((partner, id));
+                self.reset_pinch_baseline();
+            }
         }
+    }
+
+    /// Pinch baseline (finger distance + centroid) from the
+    /// pair's current positions.
+    fn reset_pinch_baseline(&mut self) {
+        match self.pinch_positions() {
+            Some((a, b)) => {
+                self.pinch_distance = Some(((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt());
+                self.pinch_centroid = Some(((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5));
+            }
+            None => {
+                self.pinch_distance = None;
+                self.pinch_centroid = None;
+            }
+        }
+    }
+
+    fn pinch_positions(&self) -> Option<((f64, f64), (f64, f64))> {
+        let (a_id, b_id) = self.pinch_pair?;
+        let a = self.presses.get(&a_id)?;
+        let b = self.presses.get(&b_id)?;
+        if a.dead || b.dead {
+            return None;
+        }
+        Some((a.last, b.last))
     }
 
     fn press_moved(&mut self, id: u64, pos: (f64, f64)) {
         let Some(press) = self.presses.get_mut(&id) else {
             return;
         };
-        let delta = (pos.0 - press.last.0, pos.1 - press.last.1);
+        let now = Instant::now();
+        let event_dt = now.duration_since(press.last_move).as_secs_f32();
+        press.last_move = now;
+        // Clamp only the camera's copy of the delta; excursion
+        // (tap classification) and gizmo/box positions use the
+        // true finger position.
+        let delta = (
+            (pos.0 - press.last.0).clamp(-MAX_DRAG_DELTA_PX, MAX_DRAG_DELTA_PX),
+            (pos.1 - press.last.1).clamp(-MAX_DRAG_DELTA_PX, MAX_DRAG_DELTA_PX),
+        );
         let excursion = ((pos.0 - press.start.0).powi(2) + (pos.1 - press.start.1).powi(2)).sqrt();
         press.max_moved = press.max_moved.max(excursion);
         let was_in_viewport = press.in_viewport;
@@ -208,73 +323,126 @@ impl App {
             return;
         }
 
-        let viewport_presses = self
-            .presses
-            .values()
-            .filter(|p| p.in_viewport && !p.dead)
-            .count();
-        if viewport_presses >= 2 {
-            // Two fingers: pinch zooms, centroid movement pans.
-            // Each finger reports half the centroid delta, so the
-            // pan below uses this finger's delta scaled by 1/2.
-            if let (Some(before), Some(after)) = (self.pinch_distance, self.two_press_distance()) {
-                if before > 1.0 {
-                    let min = self.editor.min_camera_distance();
-                    self.editor
-                        .camera
-                        .zoom_with_min((after / before) as f32, min);
-                }
+        if let Some((a_id, b_id)) = self.pinch_pair {
+            if id == a_id || id == b_id {
+                self.pinch_moved();
+                return;
             }
-            self.pinch_distance = self.two_press_distance();
-            let height = self.viewport_px().3;
-            self.editor
-                .camera
-                .pan(delta.0 as f32 * 0.5, delta.1 as f32 * 0.5, height);
+            // Extra finger while a pinch is running: it moves
+            // nothing (and its lift will not end the pinch).
+            return;
+        }
+        // Another live viewport finger exists but no pair
+        // formed (should not happen; pair forms on the second
+        // press). Never orbit under a second finger.
+        if self
+            .presses
+            .iter()
+            .any(|(other_id, press)| *other_id != id && press.in_viewport && !press.dead)
+        {
             return;
         }
 
-        match self.editor.tool {
-            // Pan is an Object-mode tool; edit drags orbit
-            // (box select and the gizmo already returned above).
-            Tool::Pan if self.editor.mode == Mode::Object => {
-                let height = self.viewport_px().3;
-                self.editor
-                    .camera
-                    .pan(delta.0 as f32, delta.1 as f32, height);
+        // Single finger: apply 1:1 so the scene tracks the
+        // finger, and record the smoothed velocity for the
+        // release glide.
+        let pan_drag =
+            force_pan || (self.editor.tool == Tool::Pan && self.editor.mode == Mode::Object);
+        if pan_drag {
+            let height = self.viewport_px().3;
+            self.editor
+                .camera
+                .pan(delta.0 as f32, delta.1 as f32, height);
+            self.motion
+                .note_pan(delta.0 as f32, delta.1 as f32, event_dt);
+        } else {
+            // Select, Orbit, and transform-tool drags that
+            // missed the gizmo all orbit. (Pan is Object-mode
+            // only; edit drags orbit.)
+            self.editor.camera.orbit(delta.0 as f32, delta.1 as f32);
+            self.motion
+                .note_orbit(delta.0 as f32, delta.1 as f32, event_dt);
+        }
+        if let Some(press) = self.presses.get_mut(&id) {
+            press.camera_drag = true;
+        }
+    }
+
+    /// One pinch-pair move event: queue a damped zoom toward
+    /// the finger midpoint and pan by the centroid movement,
+    /// so the point under the midpoint follows the fingers.
+    /// Zoom is queued, not applied — `render` steps it toward
+    /// the goal each frame, absorbing per-event noise.
+    fn pinch_moved(&mut self) {
+        let Some((a, b)) = self.pinch_positions() else {
+            return;
+        };
+        let distance = ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt();
+        let centroid = ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+        if let (Some(before), Some(prev_centroid)) = (self.pinch_distance, self.pinch_centroid) {
+            if before >= MIN_PINCH_DISTANCE_PX {
+                let (_, _, w, h) = self.viewport_px();
+                self.motion.queue_zoom(
+                    &self.editor.camera,
+                    (distance / before) as f32,
+                    self.cached_min_distance,
+                    self.ndc_of(centroid),
+                    w / h,
+                );
             }
-            _ if force_pan => {
+            let pan = (
+                (centroid.0 - prev_centroid.0).clamp(-MAX_DRAG_DELTA_PX, MAX_DRAG_DELTA_PX),
+                (centroid.1 - prev_centroid.1).clamp(-MAX_DRAG_DELTA_PX, MAX_DRAG_DELTA_PX),
+            );
+            if pan != (0.0, 0.0) {
                 let height = self.viewport_px().3;
-                self.editor
-                    .camera
-                    .pan(delta.0 as f32, delta.1 as f32, height);
-            }
-            // Select, Orbit, and transform-tool drags that missed
-            // the gizmo all orbit.
-            _ => {
-                self.editor.camera.orbit(delta.0 as f32, delta.1 as f32);
+                self.editor.camera.pan(pan.0 as f32, pan.1 as f32, height);
             }
         }
+        self.pinch_distance = Some(distance);
+        self.pinch_centroid = Some(centroid);
     }
 
     fn press_ended(&mut self, id: u64, pos: (f64, f64), cancelled: bool) {
         let Some(press) = self.presses.remove(&id) else {
             return;
         };
-        if self.presses.len() < 2 {
+        let was_pinch_member = matches!(self.pinch_pair, Some((a, b)) if id == a || id == b);
+        if was_pinch_member {
+            self.pinch_pair = None;
             self.pinch_distance = None;
+            self.pinch_centroid = None;
         }
-        // Pinch partner lifted: the remaining viewport finger
-        // goes dead until it re-presses (or a new finger joins),
-        // so ending a pinch never turns into an orbit jump.
-        if press.in_viewport {
+        // Pinch partner lifted: the remaining viewport fingers
+        // go dead until they re-press (or a new finger joins),
+        // so ending a pinch never turns into an orbit jump —
+        // and they are multi_touch, so the lift can never end
+        // as a tap-deselect either. An extra finger lifting
+        // while the pair is intact ends nothing.
+        if was_pinch_member || (press.in_viewport && self.pinch_pair.is_none()) {
             for remaining in self.presses.values_mut() {
                 if remaining.in_viewport {
                     remaining.dead = true;
                     remaining.multi_touch = true;
                     remaining.gizmo = false;
                     remaining.box_select = false;
+                    remaining.camera_drag = false;
                 }
             }
+        }
+        // Camera drag released: glide only if it was a real
+        // single-finger drag still moving at lift. Pinch,
+        // gizmo, box, tap, cancelled, and stopped-then-lifted
+        // drags all stop exactly here. A queued pinch zoom
+        // still settles to its goal in `render`.
+        if press.camera_drag {
+            let allow_inertia = !cancelled
+                && id != MOUSE
+                && !press.multi_touch
+                && !press.dead
+                && press.max_moved > TAP_SLOP_PX
+                && press.last_move.elapsed().as_millis() <= INERTIA_RECENCY_MS;
+            self.motion.release(allow_inertia);
         }
         if press.gizmo {
             if cancelled {
@@ -314,17 +482,6 @@ impl App {
         }
     }
 
-    fn two_press_distance(&self) -> Option<f64> {
-        let mut points = self
-            .presses
-            .values()
-            .filter(|p| p.in_viewport && !p.dead)
-            .map(|p| p.last);
-        let a = points.next()?;
-        let b = points.next()?;
-        Some(((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt())
-    }
-
     /// Tap select: ray from the camera through the tap point.
     /// Empty space deselects in Object mode; in Edit mode the
     /// tap toggles the nearest mesh element instead.
@@ -333,9 +490,8 @@ impl App {
             self.editor.edit_tap(self.to_points(pos));
             return;
         }
-        let (x, y, w, h) = self.viewport_px();
-        let ndc_x = ((pos.0 - x as f64) / w as f64) as f32 * 2.0 - 1.0;
-        let ndc_y = 1.0 - ((pos.1 - y as f64) / h as f64) as f32 * 2.0;
+        let (_, _, w, h) = self.viewport_px();
+        let (ndc_x, ndc_y) = self.ndc_of(pos);
         // Light icons first: they are small screen-space
         // targets and a mesh behind one should not steal the tap.
         if let Some(light) = self.editor.pick_light_icon(self.to_points(pos)) {
@@ -354,6 +510,8 @@ impl App {
         if elapsed < FRAME_INTERVAL {
             std::thread::sleep(FRAME_INTERVAL - elapsed);
         }
+        // Before the mutable gpu borrow below.
+        let viewport_height = self.viewport_px().3;
         let (Some(window), Some(gpu), Some(egui_state)) = (
             self.window.clone(),
             self.gpu.as_mut(),
@@ -385,14 +543,51 @@ impl App {
             window.scale_factor() as f32,
         );
 
+        // Mode/tool swap: cancel any release glide so the
+        // camera cannot drift under a freshly swapped tool.
+        // The camera itself is never touched by a swap; panel
+        // and quality swaps likewise only change layout/render
+        // scale, and aspect comes from the viewport rect each
+        // frame with a fixed FOV, so framing cannot jump.
+        let mode_tool = (self.editor.mode, self.editor.tool);
+        if mode_tool != self.prev_mode_tool {
+            self.prev_mode_tool = mode_tool;
+            self.motion.cancel_inertia();
+        }
+        // Zoom minimum once per frame (selection bound), not
+        // per pinch event.
+        self.cached_min_distance = self.editor.min_camera_distance();
+        // Damped zoom + inertia, before layout so gizmo and
+        // overlays draw against this frame's settled camera.
+        // dt is clamped inside `step`: a stall or resume
+        // cannot teleport the camera.
+        self.motion.step(
+            &mut self.editor.camera,
+            dt,
+            self.cached_min_distance,
+            viewport_height,
+        );
+
         self.editor.tick_autosave();
 
         let raw_input = egui_state.take_egui_input(&window);
+        let camera_before_ui = self.editor.camera;
         let editor = &mut self.editor;
         let fps = self.fps;
         let full_output = self.egui_ctx.run_pass(raw_input, |ctx| {
             ui::show(ctx, editor, fps);
         });
+        // The UI swapped the camera itself (project load, Reset
+        // View): drop all queued motion so a stale zoom goal
+        // or glide cannot pull the new framing back.
+        let camera = self.editor.camera;
+        if camera.target != camera_before_ui.target
+            || camera.yaw != camera_before_ui.yaw
+            || camera.pitch != camera_before_ui.pitch
+            || camera.distance != camera_before_ui.distance
+        {
+            self.motion.cancel();
+        }
         egui_state.handle_platform_output(&window, full_output.platform_output);
         // Capture after layout: opening or closing a panel moves
         // the viewport this frame, not one frame late.
@@ -480,6 +675,7 @@ impl ApplicationHandler for App {
                 }
                 // Suspended time must not count as one huge frame.
                 self.last_frame = Instant::now();
+                self.fps = 0.0;
             }
             window.request_redraw();
         }
@@ -503,7 +699,13 @@ impl ApplicationHandler for App {
         // Fingers lifted while suspended never send Ended; stale
         // presses would make one finger look like a pinch.
         self.presses.clear();
+        self.pinch_pair = None;
         self.pinch_distance = None;
+        self.pinch_centroid = None;
+        // The camera itself is kept exactly as-is across
+        // suspend/resume; only queued motion is dropped so
+        // nothing glides or zooms on the first resumed frame.
+        self.motion.cancel();
     }
 
     fn window_event(
@@ -522,6 +724,10 @@ impl ApplicationHandler for App {
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
+                // Surface only: camera target/distance/FOV are
+                // untouched, and aspect is re-derived from the
+                // new viewport rect next frame, so a resize or
+                // rotation keeps the same framing.
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(size.width, size.height);
                 }
@@ -551,13 +757,23 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.in_viewport(self.cursor) {
+                // Same gate as touch: wheel over a panel/menu
+                // scrolls that UI, never zooms the viewport.
+                // Queued damped zoom toward the cursor, like
+                // pinch toward the midpoint.
+                if self.viewport_gesture_at(self.cursor) {
                     let lines = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,
                     };
-                    let min = self.editor.min_camera_distance();
-                    self.editor.camera.zoom_with_min(1.0 + lines * 0.12, min);
+                    let (_, _, w, h) = self.viewport_px();
+                    self.motion.queue_zoom(
+                        &self.editor.camera,
+                        1.0 + lines * 0.12,
+                        self.cached_min_distance,
+                        self.ndc_of(self.cursor),
+                        w / h,
+                    );
                 }
             }
             WindowEvent::RedrawRequested if self.gpu.is_some() => {

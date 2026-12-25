@@ -248,13 +248,13 @@ D1 database `ainforge` (ID in `wrangler.toml`), schema applied.
 Verified live: `POST /auth/code` returns a login code and
 `GET /api/me` without a session returns 401.
 
-One step remains before Discord sign-in works: set the
-`DISCORD_CLIENT_SECRET` Worker secret. **Kaizen enters this himself** —
+The `DISCORD_CLIENT_SECRET` Worker secret was set by kaizen in the
+Cloudflare dashboard and Discord sign-in passed its phone test
+(2026-12-26). To rotate it, kaizen enters the new value himself —
 Cloudflare dashboard → Workers & Pages → ainforge → Settings →
 Variables and Secrets → Add → Secret, name `DISCORD_CLIENT_SECRET`,
 value from the Discord developer portal. Never paste it in chat or
-commit it anywhere. Until it is set, the Discord callback fails and
-sign-in cannot complete; everything else runs.
+commit it anywhere.
 
 The Discord redirect URI is already added in the developer portal for
 application `1017696251510272060`:
@@ -263,21 +263,15 @@ application `1017696251510272060`:
 To redeploy after code changes, from this `server/` folder with
 Wrangler installed and logged in: `wrangler deploy`.
 
-**The gallery (Phase 3B) is not deployed.** The live Worker still runs
-the auth/projects code above. Before deploying the gallery, in order:
-
-1. Set `ADMIN_DISCORD_ID` in `wrangler.toml` to kaizen's Discord user
-   ID (right-click his name in Discord with Developer Mode on → Copy
-   User ID). It ships as the placeholder
-   `REPLACE_WITH_KAIZEN_DISCORD_ID`, which matches no real ID, so
-   moderation stays closed (`403` for everyone) until it is replaced.
-   A Discord user ID is config, not a secret.
-2. Apply the new tables to the live database (safe to re-run; every
-   statement is `IF NOT EXISTS`):
-   `wrangler d1 execute ainforge --remote --file=schema.sql`
-3. `wrangler deploy`, then verify `GET /api/gallery` returns an empty
-   list and `GET /api/admin/reports` with kaizen's session returns the
-   queue.
+**The gallery (Phase 3B) is deployed** (2026-12-26): gallery tables
+applied to the live D1 database, Worker re-uploaded with
+`ADMIN_DISCORD_ID` set to kaizen's Discord user ID and the
+`DISCORD_CLIENT_SECRET` secret binding preserved. Verified live:
+`GET /api/gallery` returns 200 with an empty list,
+`POST /api/gallery` without a session returns 401, `GET /api/me`
+returns 401, and `POST /auth/code` returns 200. Remaining test is on
+the phone: publish a model from the app, see it in the gallery, and
+open the admin moderation queue with kaizen's session.
 
 For local development, copy the secret into a `.dev.vars` file
 (git-ignored) as `DISCORD_CLIENT_SECRET=...` and run `wrangler dev`
