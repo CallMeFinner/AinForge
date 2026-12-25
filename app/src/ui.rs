@@ -249,6 +249,10 @@ struct CachedMesh {
     /// False only for a pristine object whose modifiers fail:
     /// it keeps drawing from the shared primitive buffers.
     dynamic: bool,
+    /// Evaluated-mesh edges for the edit-mode ghost preview;
+    /// empty outside edit mode or with no active modifiers.
+    ghost_edges: Arc<Vec<(Vec3, Vec3)>>,
+    ghost_key: u64,
 }
 
 /// Cached edit-mode selection overlay, rebuilt when the scene
@@ -367,6 +371,9 @@ pub struct Editor {
     /// Box-select toggle in the edit bottom strip. While on,
     /// a viewport drag draws a rectangle instead of orbiting.
     box_select: bool,
+    /// Ghost wireframe of the modifier-evaluated mesh behind
+    /// the edit cage (Mods panel toggle, default on).
+    preview_modifiers_edit: bool,
     /// In-progress box drag corners in egui points.
     box_drag: Option<(Pos2, Pos2)>,
     op_redo: Option<OpRedo>,
@@ -501,6 +508,7 @@ impl Editor {
             edit_selection: EditSelection::default(),
             selection_version: 0,
             box_select: false,
+            preview_modifiers_edit: true,
             box_drag: None,
             op_redo: None,
             revision: 0,
@@ -1668,7 +1676,7 @@ impl Editor {
         self.revision += 1;
         self.status = if has_modifiers {
             format!(
-                "Edit {name} — base mesh shown, modifiers preview in Object Mode. \
+                "Edit {name} — base mesh shown, modifiers ghost in teal. \
                  Tap {} to select, tap again to deselect",
                 self.select_mode.label()
             )
@@ -2036,7 +2044,9 @@ impl Editor {
                     _ => kind.label().to_string(),
                 };
                 self.record(&label, before.clone());
+                let outcome_note = outcome.describe(kind);
                 self.apply_op_outcome(outcome);
+                let intersect = self.intersection_warning(id, kind);
                 if kind.redoable() {
                     self.op_redo = Some(OpRedo {
                         id,
@@ -2049,11 +2059,31 @@ impl Editor {
                         selection: selection_before,
                         select_mode: mode_before,
                     });
-                    self.status = format!("{label} — adjust the number in the redo panel");
+                    self.status = format!("{outcome_note} — adjust the number in the redo panel");
                 } else {
-                    self.status = format!("{label} done");
+                    self.status = outcome_note;
+                }
+                if let Some(warning) = intersect {
+                    self.status = format!("{} · {warning}", self.status);
                 }
             }
+        }
+    }
+
+    /// Bounded self-intersection check after operators that
+    /// move geometry. Warns, never blocks (Blender does not
+    /// block either); the check itself skips large meshes.
+    fn intersection_warning(&self, id: ObjectId, kind: OpKind) -> Option<&'static str> {
+        if !matches!(kind, OpKind::Extrude | OpKind::Inset | OpKind::Bevel) {
+            return None;
+        }
+        let mesh = self.scene.get(id)?.base_mesh()?;
+        // All faces: extrude walls pierce, not the cap itself.
+        let focus: Vec<u32> = (0..mesh.faces.len() as u32).collect();
+        if mesh.faces_intersect(&focus) {
+            Some("Faces intersect — undo if unintended")
+        } else {
+            None
         }
     }
 
@@ -2289,6 +2319,7 @@ impl Editor {
                     local_center: Vec3::ZERO,
                     half_extents: kind.half_extents(),
                     overlay: None,
+                    ghost: None,
                 });
                 continue;
             }
@@ -2311,8 +2342,18 @@ impl Editor {
                 None
             };
             let (local_center, half_extents) = (cached.center, cached.half);
+            let ghost_data = (cached.ghost_key, cached.ghost_edges.clone());
             let overlay = if cage {
                 Some(self.edit_overlay(id))
+            } else {
+                None
+            };
+            let ghost = if cage && !ghost_data.1.is_empty() {
+                Some(DynamicMesh {
+                    key: ghost_data.0,
+                    data: Arc::new(MeshData::default()),
+                    edges: ghost_data.1,
+                })
             } else {
                 None
             };
@@ -2324,6 +2365,7 @@ impl Editor {
                 local_center,
                 half_extents,
                 overlay,
+                ghost,
             });
         }
         FrameScene {
@@ -2337,7 +2379,7 @@ impl Editor {
         let object = self.scene.get(id).expect("visible mesh exists");
         let (mesh, error, dynamic) = if cage {
             // Edit mode draws the base cage selection indices
-            // refer to; modifiers preview in Object mode.
+            // refer to; modifiers ghost behind it (see below).
             (
                 object
                     .base_mesh()
@@ -2373,6 +2415,26 @@ impl Editor {
             .iter()
             .map(|&(a, b)| (mesh.vertices[a as usize], mesh.vertices[b as usize]))
             .collect();
+        // Ghost preview: evaluated edges behind the cage, built
+        // once per revision with the cage, never per frame.
+        let ghost_edges: Vec<(Vec3, Vec3)> =
+            if cage && self.preview_modifiers_edit && object.has_active_modifiers() {
+                match object.evaluated_mesh() {
+                    Some(Ok(evaluated)) => evaluated
+                        .edges()
+                        .iter()
+                        .map(|&(a, b)| {
+                            (
+                                evaluated.vertices[a as usize],
+                                evaluated.vertices[b as usize],
+                            )
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            };
         CachedMesh {
             revision: self.revision,
             edit_cage: cage,
@@ -2385,6 +2447,8 @@ impl Editor {
             face_count: mesh.faces.len(),
             error,
             dynamic,
+            ghost_edges: Arc::new(ghost_edges),
+            ghost_key: self.fresh_buffer_key(),
         }
     }
 
@@ -2808,6 +2872,32 @@ enum OpOutcome {
     Faces(Vec<u32>),
     Vertices(Vec<u32>),
     Cleared,
+}
+
+impl OpOutcome {
+    /// Status line naming what is selected now, so an operator
+    /// never silently swaps the selection (bevel from a face
+    /// selection selects the new bevel faces, Blender-style).
+    fn describe(&self, kind: OpKind) -> String {
+        match (kind, self) {
+            (OpKind::Bevel, OpOutcome::Faces(faces)) => {
+                format!("Bevel: {} new bevel faces selected", faces.len())
+            }
+            (OpKind::Extrude, OpOutcome::Faces(faces)) => {
+                format!("Extrude: {} cap faces selected", faces.len())
+            }
+            (OpKind::Inset, OpOutcome::Faces(faces)) => {
+                format!("Inset: {} inner faces selected", faces.len())
+            }
+            (OpKind::LoopCut, OpOutcome::Vertices(vertices)) => {
+                format!("Loop Cut: {} new vertices selected", vertices.len())
+            }
+            (OpKind::Fill, OpOutcome::Faces(_)) => "Fill: new face selected".to_string(),
+            (OpKind::Merge, _) => "Merge at center done".to_string(),
+            (OpKind::Delete, _) => "Delete done".to_string(),
+            _ => format!("{} done", kind.label()),
+        }
+    }
 }
 
 /// Runs one operator on `mesh` (core clone-commit: unchanged on
@@ -3280,25 +3370,24 @@ impl Editor {
                 drag.axis_screen_len,
                 drag.start_scale,
             ),
-            Tool::Rotate => {
-                let start = drag.start_pos - drag.center;
-                let now = pos - drag.center;
-                // Math orientation (y up) so counter-clockwise on
-                // screen is a positive angle.
-                let a0 = (-start.y).atan2(start.x);
-                let a1 = (-now.y).atan2(now.x);
-                let mut diff = (a1 - a0).to_degrees();
-                while diff > 180.0 {
-                    diff -= 360.0;
-                }
-                while diff < -180.0 {
-                    diff += 360.0;
-                }
-                diff * drag.rotate_sign
-            }
+            Tool::Rotate => rotate_drag_degrees(
+                drag.start_pos,
+                pos,
+                drag.center,
+                GIZMO_LEN_PT,
+                drag.rotate_sign,
+            ),
             _ => drag.value,
         };
         let (id, tool, axis, value) = (drag.id, drag.tool, drag.axis, drag.value);
+        // Live readout so the amount is visible while dragging,
+        // not only in the redo panel after release.
+        self.status = match tool {
+            Tool::Rotate => format!("Rotate {} {value:.1}°", AXIS_NAMES[axis]),
+            Tool::Move => format!("Move {} {value:.2}", AXIS_NAMES[axis]),
+            Tool::Scale => format!("Scale {} {value:.2}x", AXIS_NAMES[axis]),
+            _ => self.status.clone(),
+        };
         let axis_world = drag.axis_world;
         let edit_vertices = drag.edit_vertices.clone();
         let base = drag.start_scene.clone();
@@ -3386,6 +3475,15 @@ impl Editor {
                 drag.start_scene,
             );
             self.status = format!("{verb} {} done", self.select_mode.label());
+            if matches!(drag.tool, Tool::Rotate | Tool::Move) {
+                if let Some(mesh) = self.scene.get(drag.id).and_then(|o| o.base_mesh()) {
+                    let focus: Vec<u32> = (0..mesh.faces.len() as u32).collect();
+                    if mesh.faces_intersect(&focus) {
+                        self.status =
+                            format!("{} · Faces intersect — undo if unintended", self.status);
+                    }
+                }
+            }
         }
     }
 
@@ -3485,6 +3583,74 @@ fn scale_drag_factor(delta_along_axis_pt: f32, axis_screen_len_pt: f32, start_sc
     let factor = (0.55 * ratio).exp();
     let start = start_scale.abs().max(0.05);
     factor.clamp(0.05 / start, 20.0 / start)
+}
+
+/// Rotate drag mapping: tangential finger travel divided by
+/// the ring radius, in degrees. The old atan2-around-center
+/// mapping spun wildly when the finger drifted near the gizmo
+/// center (a few points of movement became 180 degrees and
+/// twisted the selection into a spike in kaizen's video).
+/// Tangential travel is linear and bounded: one full ring
+/// circumference of travel is 360 degrees wherever the finger
+/// is. Snaps to 15-degree steps within 3 degrees so common
+/// angles land exactly without a modifier key on touch.
+fn rotate_drag_degrees(
+    start: Pos2,
+    now: Pos2,
+    center: Pos2,
+    ring_radius_pt: f32,
+    sign: f32,
+) -> f32 {
+    let radial = start - center;
+    let radius = radial.length();
+    if radius < 1.0 {
+        return 0.0;
+    }
+    // Tangent at the grab point, counter-clockwise in math
+    // orientation (screen y is down, so flip y first).
+    let tangent = egui::vec2(radial.y, -radial.x) / radius;
+    let travel = (now - start).dot(tangent);
+    let degrees = travel / ring_radius_pt.max(1.0) * 180.0 / std::f32::consts::PI * sign;
+    snap_degrees(degrees)
+}
+
+/// Snaps to the nearest 15-degree step when within 3 degrees.
+fn snap_degrees(degrees: f32) -> f32 {
+    let step = (degrees / 15.0).round() * 15.0;
+    if (degrees - step).abs() <= 3.0 {
+        step
+    } else {
+        degrees
+    }
+}
+
+/// Word-wraps a status message to at most two lines of
+/// `max_chars`; a longer message ellipsizes the second line
+/// rather than running off the strip.
+fn wrap_status(status: &str, max_chars: usize) -> Vec<String> {
+    if status.chars().count() <= max_chars {
+        return vec![status.to_string()];
+    }
+    let mut first = String::new();
+    let mut rest = String::new();
+    for word in status.split_whitespace() {
+        let joined = first.chars().count() + word.chars().count() + usize::from(!first.is_empty());
+        if rest.is_empty() && joined <= max_chars {
+            if !first.is_empty() {
+                first.push(' ');
+            }
+            first.push_str(word);
+        } else {
+            if !rest.is_empty() {
+                rest.push(' ');
+            }
+            rest.push_str(word);
+        }
+    }
+    if first.is_empty() {
+        return vec![truncate(status, max_chars)];
+    }
+    vec![first, truncate(&rest, max_chars)]
 }
 
 fn segment_distance(a: Pos2, b: Pos2, p: Pos2) -> f32 {
@@ -3933,15 +4099,23 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             });
             // Status: last save / export / autosave message,
             // right-aligned and truncated to the space left.
-            let available = (rect.width() - 760.0).max(80.0);
-            let max_chars = (available / 7.0) as usize;
-            ui.painter().text(
-                pos2(rect.right() - 14.0, rect.center().y),
-                Align2::RIGHT_CENTER,
-                truncate(&editor.status, max_chars.max(10)),
-                FontId::proportional(14.0),
-                TEXT,
-            );
+            // Status wraps to two right-aligned lines instead of
+            // truncating mid-word at the edge; it stays until the
+            // next action replaces it.
+            let available = (rect.width() - 720.0).max(120.0);
+            let max_chars = ((available / 7.5) as usize).max(16);
+            let lines = wrap_status(&editor.status, max_chars);
+            let line_height = 17.0;
+            let top = rect.center().y - line_height * (lines.len() as f32 - 1.0) / 2.0;
+            for (index, line) in lines.iter().enumerate() {
+                ui.painter().text(
+                    pos2(rect.right() - 14.0, top + index as f32 * line_height),
+                    Align2::RIGHT_CENTER,
+                    line,
+                    FontId::proportional(15.0),
+                    TEXT,
+                );
+            }
         });
 }
 
@@ -4070,7 +4244,7 @@ fn right_rail(ui: &mut egui::Ui, editor: &mut Editor) {
 
 fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::right("ainforge_tree")
-        .exact_size(252.0)
+        .exact_size(224.0)
         .resizable(false)
         .frame(Frame::new().fill(BG).inner_margin(14.0))
         .show(ui, |ui| {
@@ -4207,7 +4381,7 @@ fn collect_tree_rows(
 
 fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::right("ainforge_props")
-        .exact_size(252.0)
+        .exact_size(224.0)
         .resizable(false)
         .frame(Frame::new().fill(BG).inner_margin(14.0))
         .show(ui, |ui| {
@@ -4326,7 +4500,7 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
 /// live through the revision-keyed evaluated cache.
 fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::right("ainforge_mods")
-        .exact_size(252.0)
+        .exact_size(224.0)
         .resizable(false)
         .frame(Frame::new().fill(BG).inner_margin(14.0))
         .show(ui, |ui| {
@@ -4358,12 +4532,27 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             if editor.mode == Mode::Edit {
                 ui.label(
                     egui::RichText::new(
-                        "Edit mode shows the base mesh; modifiers \\
-                         preview in Object Mode.",
+                        "Edit mode edits the base mesh; the evaluated result ghosts behind it in teal.",
                     )
-                    .size(12.5)
+                    .size(13.0)
                     .color(MUTED),
                 );
+                if button(
+                    ui,
+                    if editor.preview_modifiers_edit {
+                        "Preview in Edit: On"
+                    } else {
+                        "Preview in Edit: Off"
+                    },
+                    176.0,
+                    true,
+                    editor.preview_modifiers_edit,
+                )
+                .clicked()
+                {
+                    editor.preview_modifiers_edit = !editor.preview_modifiers_edit;
+                    editor.revision += 1;
+                }
             }
             if let Some(error) = editor.evaluated_error(id) {
                 ui.label(
@@ -4420,7 +4609,7 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 ] {
                     ui.horizontal(|ui| {
                         for (label, modifier) in row {
-                            if button(ui, label, 108.0, !at_cap, false).clicked() && !at_cap {
+                            if button(ui, label, 94.0, !at_cap, false).clicked() && !at_cap {
                                 action = Some(ModAction::Add(modifier));
                             }
                         }
@@ -4470,7 +4659,7 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 for (index, modifier) in stack.iter().enumerate() {
                     // Header: kind label + viewport enable toggle.
                     ui.horizontal(|ui| {
-                        let (rect, _) = ui.allocate_exact_size(vec2(140.0, 48.0), Sense::hover());
+                        let (rect, _) = ui.allocate_exact_size(vec2(116.0, 48.0), Sense::hover());
                         ui.painter().text(
                             pos2(rect.left() + 2.0, rect.center().y),
                             Align2::LEFT_CENTER,
@@ -4500,7 +4689,7 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                                 if button(
                                     ui,
                                     &format!("Axis: {}", axis.label()),
-                                    108.0,
+                                    94.0,
                                     true,
                                     false,
                                 )
@@ -4508,12 +4697,12 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                                 {
                                     action = Some(ModAction::CycleAxis(index));
                                 }
-                                if button(ui, "Merge", 108.0, true, merge).clicked() {
+                                if button(ui, "Merge", 94.0, true, merge).clicked() {
                                     action = Some(ModAction::ToggleMerge(index));
                                 }
                             });
                             ui.add_space(4.0);
-                            if button(ui, "Clip", 108.0, true, clip).clicked() {
+                            if button(ui, "Clip", 94.0, true, clip).clicked() {
                                 action = Some(ModAction::ToggleClip(index));
                             }
                         }
@@ -4552,7 +4741,7 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                                                     );
                                                     let range = wide_range(offset[axis], 100.0);
                                                     let response = ui.add_sized(
-                                                        [168.0, 48.0],
+                                                        [140.0, 48.0],
                                                         egui::DragValue::new(&mut offset[axis])
                                                             .speed(0.05)
                                                             .fixed_decimals(2)
@@ -4614,13 +4803,13 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.horizontal(|ui| {
                         let can_up = index > 0;
                         let can_down = index + 1 < stack.len();
-                        if button(ui, "Up", 64.0, can_up, false).clicked() && can_up {
+                        if button(ui, "Up", 56.0, can_up, false).clicked() && can_up {
                             action = Some(ModAction::Move(index, -1));
                         }
                         if button(ui, "Down", 64.0, can_down, false).clicked() && can_down {
                             action = Some(ModAction::Move(index, 1));
                         }
-                        if button(ui, "Remove", 80.0, true, false).clicked() {
+                        if button(ui, "Remove", 72.0, true, false).clicked() {
                             action = Some(ModAction::Remove(index));
                         }
                     });
@@ -4655,7 +4844,7 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 if button(
                     ui,
                     "Apply all modifiers",
-                    ui.available_width(),
+                    176.0,
                     has_stack,
                     false,
                 )
@@ -4993,7 +5182,7 @@ fn parent_picker(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
 
 fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::right("ainforge_files")
-        .exact_size(252.0)
+        .exact_size(224.0)
         .resizable(false)
         .frame(Frame::new().fill(BG).inner_margin(14.0))
         .show(ui, |ui| {
@@ -6131,14 +6320,14 @@ fn edit_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::
     draw_icon(
         ui.painter(),
         icon,
-        pos2(rect.center().x, rect.top() + 17.0),
+        pos2(rect.center().x, rect.top() + 16.0),
         if active { ORANGE } else { MUTED },
     );
     ui.painter().text(
         pos2(rect.center().x, rect.bottom() - 9.0),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(12.5),
         if active { TEXT } else { MUTED },
     );
     response
@@ -6658,6 +6847,34 @@ mod tests {
         let mesh = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
         let top = mesh.vertices.iter().map(|v| v.z).fold(f32::MIN, f32::max);
         assert!((top - 2.25).abs() < 1e-6, "redo keeps amended value");
+    }
+
+    #[test]
+    fn rotate_drag_is_tangential_and_bounded() {
+        // Grab at ring right (center + x), drag up 62pt (half
+        // the 124pt ring radius): ~28.6 degrees, snapped to 30.
+        // The old atan2 mapping gave wild angles near center.
+        let center = pos2(400.0, 300.0);
+        let start = pos2(524.0, 300.0);
+        let deg = rotate_drag_degrees(start, pos2(524.0, 238.0), center, 124.0, 1.0);
+        assert!((deg - 30.0).abs() < 0.01, "got {deg}");
+        // Finger drifting across the center cannot spin: travel
+        // is linear, so 248pt of tangential travel is ~114deg
+        // max, never a 180 flip from a few points of movement.
+        let near = rotate_drag_degrees(pos2(410.0, 300.0), pos2(390.0, 290.0), center, 124.0, 1.0);
+        assert!(near.abs() < 10.0, "near-center drag spun: {near}");
+        // Sign flips direction; snap only within 3 degrees.
+        assert_eq!(snap_degrees(44.0), 45.0);
+        assert_eq!(snap_degrees(40.0), 40.0);
+        assert_eq!(snap_degrees(-88.0), -90.0);
+    }
+
+    #[test]
+    fn wrap_status_two_lines() {
+        assert_eq!(wrap_status("Saved", 20), vec!["Saved"]);
+        let lines = wrap_status("Faces intersect — undo if unintended now", 16);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|l| l.chars().count() < 18));
     }
 
     #[test]

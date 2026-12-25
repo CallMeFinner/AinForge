@@ -85,6 +85,9 @@ pub struct DrawObject {
     pub local_center: Vec3,
     pub half_extents: Vec3,
     pub overlay: Option<EditOverlay>,
+    /// Modifier-evaluated edges ghosted behind the edit cage
+    /// (edit mode only); only `edges` are drawn.
+    pub ghost: Option<DynamicMesh>,
 }
 
 /// What one frame needs to know about the scene.
@@ -182,6 +185,7 @@ struct Slots {
     faces: u32,
     edges: u32,
     points: u32,
+    ghost: u32,
 }
 
 pub struct Renderer {
@@ -400,6 +404,13 @@ impl Renderer {
                     self.dynamic.insert(mesh.key, buffers);
                 }
             }
+            if let Some(ghost) = &object.ghost {
+                seen_meshes.insert(ghost.key);
+                if !self.dynamic.contains_key(&ghost.key) {
+                    let buffers = mesh_buffers(&self.device, &ghost.data, &ghost.edges);
+                    self.dynamic.insert(ghost.key, buffers);
+                }
+            }
             if let Some(overlay) = &object.overlay {
                 seen_overlays.insert(overlay.key);
                 if !self.overlays.contains_key(&overlay.key) {
@@ -498,11 +509,15 @@ impl Renderer {
             } else {
                 0.0
             };
+            // Mode 4 = edit cage: fragment shader tints
+            // backfaces so an open shell's inside reads apart
+            // from its outside.
+            let object_mode = if object.overlay.is_some() { 4.0 } else { 0.0 };
             let mut slots = Slots {
                 object: take_slot!(
                     object.model,
                     [1.0, 1.0, 1.0, 1.0],
-                    [sun, unlit, 0.0, 0.0],
+                    [sun, unlit, 0.0, object_mode],
                     0.0
                 ),
                 outline: u32::MAX,
@@ -511,6 +526,7 @@ impl Renderer {
                 faces: u32::MAX,
                 edges: u32::MAX,
                 points: u32::MAX,
+                ghost: u32::MAX,
             };
 
             // Outline is the feature edges (true edges for a
@@ -575,7 +591,7 @@ impl Renderer {
                     // so the tint sits on the face it marks.
                     slots.faces = take_slot!(
                         object.model,
-                        [1.0, 0.541, 0.239, 0.45],
+                        [1.0, 0.45, 0.15, 0.55],
                         [0.0, 1.0, 0.0, 2.0],
                         0.0
                     );
@@ -583,7 +599,7 @@ impl Renderer {
                 if !overlay.edges.is_empty() {
                     slots.edges = take_slot!(
                         object.model,
-                        [1.0, 0.541, 0.239, 1.0],
+                        [1.0, 0.75, 0.2, 1.0],
                         [0.0, 1.0, 0.0, 2.0],
                         0.0
                     );
@@ -591,12 +607,12 @@ impl Renderer {
                 if !overlay.vertices.is_empty() {
                     // Vertex points: billboard quads expanded in
                     // the shader (mode 3). Half-size in world
-                    // units for a ~20px point at the object's
-                    // depth, so points stay thumb-visible at any
+                    // units for a ~12px point at the object's
+                    // depth, so points stay visible at any
                     // zoom and quality tier.
                     let center = object.model.transform_point3(object.local_center);
                     let distance = (center - eye).length().max(0.1);
-                    let half_size = distance * (0.4_f32).tan() * 10.0 / viewport_height_px.max(1.0);
+                    let half_size = distance * (0.4_f32).tan() * 6.0 / viewport_height_px.max(1.0);
                     slots.points = take_slot!(
                         object.model,
                         [1.0, 0.541, 0.239, 1.0],
@@ -604,6 +620,14 @@ impl Renderer {
                         half_size
                     );
                 }
+            }
+            if object.ghost.is_some() {
+                slots.ghost = take_slot!(
+                    object.model,
+                    [0.25, 0.85, 0.8, 0.4],
+                    [0.0, 1.0, 0.0, 2.0],
+                    0.0
+                );
             }
             assignments.push(slots);
         }
@@ -638,7 +662,7 @@ impl Renderer {
             let offset = slots.object * SLOT as u32;
             match scene.shading {
                 Shading::Solid => {
-                    if matches!(object.kind, PrimitiveKind::Plane) {
+                    if matches!(object.kind, PrimitiveKind::Plane) || object.overlay.is_some() {
                         pass.set_pipeline(&self.solid_double_sided_pipeline);
                     } else {
                         pass.set_pipeline(&self.solid_pipeline);
@@ -666,6 +690,15 @@ impl Renderer {
                 pass.set_bind_group(0, &self.bind_group, &[slots.wire * SLOT as u32]);
                 pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
                 pass.draw(0..buffers.edge_vertex_count, 0..1);
+            }
+            if slots.ghost != u32::MAX {
+                if let Some(ghost) = &object.ghost {
+                    let ghost_buffers = &self.dynamic[&ghost.key];
+                    pass.set_pipeline(&self.outline_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[slots.ghost * SLOT as u32]);
+                    pass.set_vertex_buffer(0, ghost_buffers.edge_vertices.slice(..));
+                    pass.draw(0..ghost_buffers.edge_vertex_count, 0..1);
+                }
             }
             if let Some(overlay) = &object.overlay {
                 let overlay_buffers = &self.overlays[&overlay.key];

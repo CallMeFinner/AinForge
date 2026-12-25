@@ -7,7 +7,7 @@
 // light.z is the grid-fade flag (1 = grid fades to horizon),
 // light.w is the draw mode: 0 normal, 1 blob shadow (radial
 // alpha falloff), 2 selection outline / edit overlay (pulled
-// toward camera), 3 vertex points (billboard quads expanded
+// toward camera), 3 vertex points, 4 edit cage (backface tint), (billboard quads expanded
 // along right/up by right.w world units; the corner signs
 // ride in the vertex data).
 
@@ -52,7 +52,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
         world += (u.right.xyz * in.data.x + u.up.xyz * in.data.y) * u.right.w;
     }
     var clip = u.view_proj * vec4<f32>(world, 1.0);
-    if (u.light.w > 1.5) {
+    if (u.light.w > 1.5 && u.light.w < 3.5) {
         // Selection outline / edit overlay: pull the draw a hair
         // toward the camera in depth so it wins against the
         // solid face it sits on instead of z-fighting into
@@ -79,8 +79,13 @@ fn vs_main(in: VertexIn) -> VertexOut {
 }
 
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var color = in.color;
+    if (u.light.w > 3.5 && !front) {
+        // Edit cage backface: dark red-brown so the inside of
+        // an open shell reads apart from the outside.
+        color = vec4<f32>(color.rgb * vec3<f32>(0.45, 0.18, 0.15), color.a);
+    }
     if (u.light.w > 0.5 && u.light.w < 1.5) {
         // Blob shadow: soft radial falloff over the unit quad,
         // so the stain has no hard rectangular edge. The quad is

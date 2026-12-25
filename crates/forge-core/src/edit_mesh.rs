@@ -346,6 +346,71 @@ impl EditMesh {
         self.newell(&self.faces[face]).length() * 0.5
     }
 
+    /// Bounded self-intersection check: do any `focus` faces
+    /// pass through non-adjacent faces? Used to warn after
+    /// extrude/rotate/move (never to block). Skipped (false)
+    /// above 5000 faces so a big mesh cannot stall the drag
+    /// release; AABB rejection keeps the common case cheap.
+    /// Faces sharing a vertex are adjacent and never counted:
+    /// they meet at edges legitimately.
+    pub fn faces_intersect(&self, focus: &[u32]) -> bool {
+        if self.faces.len() > 5000 || focus.is_empty() {
+            return false;
+        }
+        let tris: Vec<Vec<(u32, u32, u32)>> = self
+            .faces
+            .iter()
+            .map(|face| {
+                (1..face.len().saturating_sub(1))
+                    .map(|i| (face[0], face[i], face[i + 1]))
+                    .collect()
+            })
+            .collect();
+        let bounds: Vec<(Vec3, Vec3)> = self
+            .faces
+            .iter()
+            .map(|face| {
+                let mut lo = Vec3::splat(f32::MAX);
+                let mut hi = Vec3::splat(f32::MIN);
+                for &v in face {
+                    lo = lo.min(self.vertices[v as usize]);
+                    hi = hi.max(self.vertices[v as usize]);
+                }
+                (lo, hi)
+            })
+            .collect();
+        for &f in focus {
+            let f = f as usize;
+            if f >= self.faces.len() {
+                continue;
+            }
+            for (g, face) in self.faces.iter().enumerate() {
+                if g == f || face.iter().any(|v| self.faces[f].contains(v)) {
+                    continue;
+                }
+                let (alo, ahi) = bounds[f];
+                let (blo, bhi) = bounds[g];
+                if alo.x > bhi.x
+                    || blo.x > ahi.x
+                    || alo.y > bhi.y
+                    || blo.y > ahi.y
+                    || alo.z > bhi.z
+                    || blo.z > ahi.z
+                {
+                    continue;
+                }
+                for &ta in &tris[f] {
+                    for &tb in &tris[g] {
+                        if triangles_intersect(self, ta, tb) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn face_centroid(&self, face: usize) -> Vec3 {
         let face = &self.faces[face];
         face.iter()
@@ -1595,6 +1660,48 @@ impl EditMesh {
     }
 }
 
+/// Triangle-triangle intersection via segment-triangle tests:
+/// two triangles intersect only if an edge of one pierces the
+/// other (coplanar overlap is ignored; the warning is a hint,
+/// not a proof).
+fn triangles_intersect(mesh: &EditMesh, a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    let pa = [a.0, a.1, a.2].map(|v| mesh.vertices[v as usize]);
+    let pb = [b.0, b.1, b.2].map(|v| mesh.vertices[v as usize]);
+    let edges = [(0, 1), (1, 2), (2, 0)];
+    edges
+        .iter()
+        .any(|&(i, j)| segment_triangle(pa[i], pa[j], pb))
+        || edges
+            .iter()
+            .any(|&(i, j)| segment_triangle(pb[i], pb[j], pa))
+}
+
+/// Does segment p-q pierce triangle `tri` strictly between its
+/// endpoints? Endpoint touches do not count.
+fn segment_triangle(p: Vec3, q: Vec3, tri: [Vec3; 3]) -> bool {
+    let e1 = tri[1] - tri[0];
+    let e2 = tri[2] - tri[0];
+    let dir = q - p;
+    let h = dir.cross(e2);
+    let det = e1.dot(h);
+    if det.abs() < 1e-9 {
+        return false;
+    }
+    let inv = 1.0 / det;
+    let s = p - tri[0];
+    let u = inv * s.dot(h);
+    if !(0.0..=1.0).contains(&u) {
+        return false;
+    }
+    let r = s.cross(e1);
+    let v = inv * dir.dot(r);
+    if v < 0.0 || u + v > 1.0 {
+        return false;
+    }
+    let t = inv * e2.dot(r);
+    t > 1e-6 && t < 1.0 - 1e-6
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2068,5 +2175,35 @@ mod tests {
         assert_eq!(plane.faces.len(), 5);
         assert_eq!(plane.boundary_edges().len(), 4);
         assert_sane(&plane);
+    }
+
+    #[test]
+    fn faces_intersect_detects_piercing_only() {
+        // Clean cube: no focus face intersects non-adjacent faces.
+        let mesh = cube();
+        assert!(!mesh.faces_intersect(&[0, 1, 2, 3, 4, 5]));
+        // Two crossing quads with no shared vertices.
+        let cross = EditMesh::new(
+            vec![
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+                Vec3::new(0.0, -1.0, -1.0),
+                Vec3::new(0.0, 1.0, -1.0),
+                Vec3::new(0.0, 1.0, 1.0),
+                Vec3::new(0.0, -1.0, 1.0),
+            ],
+            vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]],
+        );
+        assert!(cross.faces_intersect(&[0]));
+        // Extruding a cube face inward through the cube warns.
+        let mut inward = cube();
+        let top = (0..inward.faces.len())
+            .find(|&f| inward.face_centroid(f).z > 0.9)
+            .expect("top face") as u32;
+        inward.extrude_faces(&[top], -3.0).expect("extrude in");
+        let all: Vec<u32> = (0..inward.faces.len() as u32).collect();
+        assert!(inward.faces_intersect(&all));
     }
 }
