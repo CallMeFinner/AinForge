@@ -4,8 +4,9 @@
 //! for a login code, opens the returned Discord login URL in the
 //! system browser, and polls until the server hands back a
 //! session token. The Discord client *secret* lives only on the
-//! server; the app never sees it and never talks to Discord
-//! directly.
+//! server; the app never sees it. The one direct Discord fetch
+//! is the public avatar image from the CDN (see avatar.rs),
+//! which needs no token and carries no account data.
 //!
 //! Everything network-shaped runs on background threads and
 //! reports back through an mpsc channel that the UI drains once
@@ -24,6 +25,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+use crate::avatar::{self, AvatarImage};
 
 /// Cloud API base. All endpoints hang off this origin.
 pub const BASE_URL: &str = "https://ainforge.kaizenkurosakiyt.workers.dev";
@@ -642,6 +645,32 @@ impl Client {
         )?;
         Ok(parse_project(&body).ok())
     }
+
+    /// Downloads the public Discord avatar PNG. No auth header:
+    /// the CDN URL is public, and the session token must never
+    /// leave for a third-party origin. Size-capped like every
+    /// other response; the caller decodes before trusting it.
+    fn download_avatar(&self, url: &str) -> Result<Vec<u8>, CloudError> {
+        let mut response = self
+            .agent
+            .get(url)
+            .call()
+            .map_err(|error| map_network_error(&error))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(map_http_error(status, ""));
+        }
+        let bytes = response
+            .body_mut()
+            .with_config()
+            .limit(avatar::MAX_AVATAR_BYTES as u64)
+            .read_to_vec()
+            .map_err(|error| map_network_error(&error))?;
+        if bytes.len() > avatar::MAX_AVATAR_BYTES {
+            return Err(bad_response("Avatar image is too large."));
+        }
+        Ok(bytes)
+    }
 }
 
 // -- session file ----------------------------------------------------
@@ -730,6 +759,14 @@ pub enum CloudEvent {
     Restored {
         id: String,
         result: Result<Option<DownloadedProject>, CloudError>,
+    },
+    /// Discord avatar image for `key` (see `avatar::avatar_key`),
+    /// from cache or CDN. `None` = unavailable; the UI keeps the
+    /// initial circle. The key lets the UI drop a download that
+    /// belongs to a previous account/avatar.
+    Avatar {
+        key: String,
+        image: Option<AvatarImage>,
     },
 }
 
@@ -983,6 +1020,31 @@ impl CloudService {
             let _ = sender.send(CloudEvent::Deleted { id, result });
         });
     }
+
+    /// Loads the signed-in user's Discord avatar: decoded from
+    /// the on-disk cache when present (relaunch shows it with
+    /// no download), otherwise fetched from the CDN, validated
+    /// by decoding, then cached. Every failure reports `None`
+    /// so the UI settles on the initial circle instead of
+    /// retrying every frame. Spawned under the current account
+    /// epoch, so sign-out/account switch drops a late result.
+    pub fn fetch_avatar(&self, user: User, data_dir: Option<PathBuf>) {
+        let (Some(key), Some(url)) = (avatar::avatar_key(&user), avatar::avatar_url(&user)) else {
+            return;
+        };
+        self.spawn(move |client, sender| {
+            let cache = data_dir.as_deref().map(|dir| avatar::cache_path(dir, &key));
+            let image = cache.as_deref().and_then(avatar::load_cached).or_else(|| {
+                let bytes = client.download_avatar(&url).ok()?;
+                let image = avatar::decode_png(&bytes).ok()?;
+                if let Some(path) = &cache {
+                    avatar::store_cached(path, &bytes);
+                }
+                Some(image)
+            });
+            let _ = sender.send(CloudEvent::Avatar { key, image });
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1150,7 +1212,10 @@ mod tests {
             user: User {
                 id: "42".to_string(),
                 username: "kaizen".to_string(),
-                avatar: None,
+                // The avatar hash persists with the session, so
+                // a relaunch can show the avatar (from cache)
+                // before any network check finishes.
+                avatar: Some("abc123".to_string()),
             },
         };
         save_session(&path, &session).unwrap();

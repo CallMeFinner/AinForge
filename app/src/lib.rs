@@ -2,9 +2,11 @@
 //! over it. `app` owns state and the frame loop, `ui` owns the
 //! layout, `gpu` owns the wgpu surface, `quality` the viewport
 //! resolution tiers, `cloud` owns the optional
-//! account/project sync (guest local editing needs none of it).
+//! account/project sync, `avatar` the Discord avatar image
+//! (guest local editing needs none of it).
 
 mod app;
+mod avatar;
 mod browser;
 mod cloud;
 mod downloads;

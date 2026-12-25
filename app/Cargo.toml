@@ -27,6 +27,8 @@ serde.workspace = true
 serde_json.workspace = true
 ureq.workspace = true
 rustls.workspace = true
+# Discord avatar PNG decode (src/avatar.rs).
+png.workspace = true
 
 # MediaStore export (src/downloads.rs) talks to Java on Android
 # only; the desktop build never links JNI. Version matches

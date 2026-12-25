@@ -45,6 +45,12 @@ log = "0.4"
 # plain JSON with a Bearer token.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Discord avatar PNG decode (app/src/avatar.rs). The png crate
+# directly, not the image crate: Discord serves avatars as PNG,
+# so no other format is needed, and png (pure Rust, already in
+# the lockfile transitively) is the smaller decoder. Builds for
+# arm64 + armv7 with no native toolchain.
+png = "0.18"
 
 [profile.release]
 # Phone builds: size and speed both matter, panic=abort keeps the .so small.

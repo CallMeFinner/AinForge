@@ -59,6 +59,7 @@ dependencies = [
  "glam",
  "jni",
  "log",
+ "png",
  "pollster",
  "rustls",
  "serde",

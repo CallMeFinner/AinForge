@@ -18,6 +18,7 @@ use forge_core::{ObjectId, ObjectKind, OrbitCamera, PrimitiveKind, Scene};
 use forge_render::Shading;
 use glam::{EulerRot, Vec3};
 
+use crate::avatar::avatar_key;
 use crate::cloud::{
     CloudError, CloudEvent, CloudProject, CloudService, DownloadedProject, ProjectVersion, Session,
     MAX_CLOUD_PROJECTS, MAX_CLOUD_PROJECT_BYTES,
@@ -233,6 +234,15 @@ pub struct Editor {
     /// the panel auto-fetching every frame after a failure;
     /// manual Refresh still retries.
     cloud_fetch_attempted: bool,
+    /// Decoded Discord avatar texture and the avatar key it
+    /// belongs to. Both cleared the moment the account/avatar
+    /// changes, so a previous account's face can never render.
+    avatar_texture: Option<egui::TextureHandle>,
+    avatar_key: Option<String>,
+    /// Avatar key a load was already started for (pending or
+    /// finished, success or failure), so `ensure_avatar` spawns
+    /// at most one load per avatar instead of one per frame.
+    avatar_attempted: Option<String>,
 }
 
 impl Default for Editor {
@@ -296,6 +306,9 @@ impl Editor {
             cloud_versions: Vec::new(),
             versions_loaded: false,
             cloud_fetch_attempted: false,
+            avatar_texture: None,
+            avatar_key: None,
+            avatar_attempted: None,
         };
         if let Some(dir) = editor.projects_dir() {
             let _ = std::fs::create_dir_all(&dir);
@@ -761,6 +774,7 @@ impl Editor {
     /// guest mode is the same editor.
     fn sign_out_locally(&mut self, message: String) {
         self.session = None;
+        self.clear_avatar();
         // Any cloud result still in flight belongs to the old
         // account; drop it when it lands.
         self.cloud.invalidate_pending();
@@ -981,10 +995,49 @@ impl Editor {
             .restore_version(session.token.clone(), id, version);
     }
 
+    /// Drops the avatar texture and load state. The cached
+    /// file stays on disk (keyed by user id + hash, so it can
+    /// only ever be shown for that same avatar again).
+    fn clear_avatar(&mut self) {
+        self.avatar_texture = None;
+        self.avatar_key = None;
+        self.avatar_attempted = None;
+    }
+
+    /// Starts loading the signed-in user's Discord avatar when
+    /// it is not already loaded/loading. Called every frame
+    /// after `poll_cloud`, which makes every entry path work
+    /// the same: relaunch with a restored session (cache hit,
+    /// no download), fresh sign-in, and a changed avatar hash
+    /// arriving via `/api/me`. A changed key clears the old
+    /// texture first — the initial circle shows while the new
+    /// image loads, never the previous account's face.
+    fn ensure_avatar(&mut self) {
+        let Some(desired) = self
+            .session
+            .as_ref()
+            .and_then(|session| avatar_key(&session.user))
+        else {
+            self.clear_avatar();
+            return;
+        };
+        if self.avatar_attempted.as_deref() == Some(desired.as_str()) {
+            return;
+        }
+        self.avatar_texture = None;
+        self.avatar_key = None;
+        self.avatar_attempted = Some(desired);
+        if let Some(session) = &self.session {
+            self.cloud
+                .fetch_avatar(session.user.clone(), self.data_dir.clone());
+        }
+    }
+
     /// Drains finished background cloud work. Called once per
     /// frame from `show`; every branch updates honest status
-    /// text, nothing blocks.
-    fn poll_cloud(&mut self) {
+    /// text, nothing blocks. `ctx` is for uploading the avatar
+    /// texture the moment its pixels arrive.
+    fn poll_cloud(&mut self, ctx: &egui::Context) {
         while let Some(event) = self.cloud.poll_event() {
             match event {
                 CloudEvent::LoginUrl {
@@ -1228,6 +1281,32 @@ impl Editor {
                             self.refresh_cloud_projects();
                         }
                         Err(error) => self.handle_cloud_error(&error),
+                    }
+                }
+                CloudEvent::Avatar { key, image } => {
+                    // Only the avatar the current session wants
+                    // may land; a download for a previous
+                    // account/hash is dropped here (the epoch
+                    // guard in CloudService already drops the
+                    // sign-out case). Failure keeps the initial
+                    // circle and `avatar_attempted` stops retries
+                    // until the account/avatar changes.
+                    let wanted = self
+                        .session
+                        .as_ref()
+                        .and_then(|session| avatar_key(&session.user));
+                    if wanted.as_deref() == Some(key.as_str()) {
+                        if let Some(image) = image {
+                            self.avatar_texture = Some(ctx.load_texture(
+                                "discord-avatar",
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [image.width as usize, image.height as usize],
+                                    &image.rgba,
+                                ),
+                                egui::TextureOptions::LINEAR,
+                            ));
+                            self.avatar_key = Some(key);
+                        }
                     }
                 }
             }
@@ -1918,7 +1997,8 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     apply_theme(ctx);
     // Finished background cloud work lands before layout, so
     // panels never draw one frame of stale account state.
-    editor.poll_cloud();
+    editor.poll_cloud(ctx);
+    editor.ensure_avatar();
     editor.floating_rects.clear();
     ctx.root_ui(|ui| {
         top_bar(ui, editor, fps);
@@ -2033,9 +2113,66 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
 }
 
 /// Top-bar account entry, right-aligned ending at `right_edge`:
-/// an initial avatar circle + username when signed in, a plain
-/// "Sign in" button as guest. Either way it opens the account
-/// panel; 48 tall like every other target.
+/// the Discord avatar (initial circle while it loads or if it
+/// fails) + username when signed in, a plain "Sign in" button
+/// as guest. Either way it opens the account panel; 48 tall
+/// like every other target.
+/// Avatar circle at `center`: the Discord image clipped to a
+/// circle when its texture has landed for the *current*
+/// session's avatar key, otherwise the orange initial circle.
+/// The key re-check here is the last line of defence against
+/// showing another account's face.
+fn draw_avatar(
+    ui: &egui::Ui,
+    editor: &Editor,
+    center: Pos2,
+    radius: f32,
+    initial: &str,
+    font_size: f32,
+) {
+    let current_key = editor
+        .session
+        .as_ref()
+        .and_then(|session| avatar_key(&session.user));
+    if let (Some(texture), Some(key)) = (&editor.avatar_texture, &editor.avatar_key) {
+        if current_key.as_deref() == Some(key.as_str()) {
+            // Triangle fan with UVs on the inscribed circle:
+            // a true circular clip, no square corners.
+            const SEGMENTS: usize = 40;
+            let mut mesh = egui::Mesh::with_texture(texture.id());
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: center,
+                uv: pos2(0.5, 0.5),
+                color: Color32::WHITE,
+            });
+            for i in 0..=SEGMENTS {
+                let angle = i as f32 / SEGMENTS as f32 * std::f32::consts::TAU;
+                let (sin, cos) = angle.sin_cos();
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: pos2(center.x + radius * cos, center.y + radius * sin),
+                    uv: pos2(0.5 + 0.5 * cos, 0.5 + 0.5 * sin),
+                    color: Color32::WHITE,
+                });
+                if i > 0 {
+                    mesh.indices.extend_from_slice(&[0, i as u32, i as u32 + 1]);
+                }
+            }
+            ui.painter().add(egui::Shape::mesh(mesh));
+            ui.painter()
+                .circle_stroke(center, radius, Stroke::new(1.0, LINE));
+            return;
+        }
+    }
+    ui.painter().circle_filled(center, radius, ORANGE);
+    ui.painter().text(
+        center,
+        Align2::CENTER_CENTER,
+        initial,
+        FontId::proportional(font_size),
+        Color32::from_rgb(0x1C, 0x12, 0x06),
+    );
+}
+
 fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, center_y: f32) {
     let (label, initial) = match &editor.session {
         Some(session) => (
@@ -2071,14 +2208,7 @@ fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, cente
     let text_x = match &initial {
         Some(initial) => {
             let center = pos2(rect.left() + 28.0, rect.center().y);
-            ui.painter().circle_filled(center, 17.0, ORANGE);
-            ui.painter().text(
-                center,
-                Align2::CENTER_CENTER,
-                initial,
-                FontId::proportional(16.0),
-                Color32::from_rgb(0x1C, 0x12, 0x06),
-            );
+            draw_avatar(ui, editor, center, 17.0, initial, 16.0);
             rect.left() + 54.0
         }
         None => rect.left() + 18.0,
@@ -3252,13 +3382,13 @@ fn account_panel(ctx: &egui::Context, editor: &mut Editor) {
                 if let Some(session) = editor.session.clone() {
                     ui.horizontal(|ui| {
                         let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
-                        ui.painter().circle_filled(rect.center(), 22.0, ORANGE);
-                        ui.painter().text(
+                        draw_avatar(
+                            ui,
+                            editor,
                             rect.center(),
-                            Align2::CENTER_CENTER,
-                            session.user.initial(),
-                            FontId::proportional(20.0),
-                            Color32::from_rgb(0x1C, 0x12, 0x06),
+                            22.0,
+                            &session.user.initial(),
+                            20.0,
                         );
                         ui.vertical(|ui| {
                             ui.label(
