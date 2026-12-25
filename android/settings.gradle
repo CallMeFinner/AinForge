@@ -1,0 +1,17 @@
+// Packaging shell only: this Gradle project bundles the Rust
+// library into the APK.
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = "AinForge"
+include ":app"

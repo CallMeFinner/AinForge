@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AinForge: a Rust app. NativeActivity is built into Android and
+     loads our Rust .so directly. There is no Java/Kotlin code. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Package/namespace is declared in android/app/build.gradle;
+         the manifest package attribute is ignored by modern AGP. -->
+    <!-- Android 9 (API 28) and up, 32-bit and 64-bit. -->
+    <uses-sdk
+        android:minSdkVersion="28"
+        android:targetSdkVersion="35" />
+
+    <!-- GLES 3.0 is our fallback renderer; Vulkan is used when the
+         driver is healthy. Neither is required to install. -->
+    <uses-feature
+        android:glEsVersion="0x00030000"
+        android:required="false" />
+
+    <application
+        android:label="AinForge"
+        android:icon="@mipmap/ic_launcher"
+        android:hasCode="false">
+
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
+            android:launchMode="singleTask">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="ainforge" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

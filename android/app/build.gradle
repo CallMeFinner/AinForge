@@ -1,0 +1,79 @@
+// The whole app is the Rust library (libainforge.so) loaded by
+// Android's built-in NativeActivity. This file only tells Android
+// how to package that library: name, versions, ABIs.
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.ainsoft.forge"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.ainsoft.forge"
+        minSdk 28          // Android 9 and up
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+
+        // APK variants: universal (default, both ABIs), or one ABI
+        // with -Pabi=arm64 / -Pabi=armv7 (used by CI build matrix).
+        ndk {
+            if (project.hasProperty("abi") && project.abi == "arm64") {
+                abiFilters "arm64-v8a"
+            } else if (project.hasProperty("abi") && project.abi == "armv7") {
+                abiFilters "armeabi-v7a"
+            } else {
+                abiFilters "arm64-v8a", "armeabi-v7a"
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // Extract the .so on install so NativeActivity can load
+            // it the classic way on every device.
+            useLegacyPackaging = true
+        }
+    }
+}
+
+// Build the Rust library into jniLibs, where the packaging above
+// picks it up. Needs cargo + cargo-ndk + NDK on PATH (see
+// BUILDING.md). -P 28 pins the Android platform level to minSdk so
+// native symbols never reference newer APIs. The ABI list follows
+// -Pabi so a single-ABI build does not compile the other library.
+def rustTargets = []
+if (project.hasProperty("abi") && project.abi == "arm64") {
+    rustTargets = ["-t", "arm64-v8a"]
+} else if (project.hasProperty("abi") && project.abi == "armv7") {
+    rustTargets = ["-t", "armeabi-v7a"]
+} else {
+    rustTargets = ["-t", "arm64-v8a", "-t", "armeabi-v7a"]
+}
+tasks.register("buildRustLibs", Exec) {
+    workingDir = file("../..")
+    commandLine(["cargo", "ndk"] + rustTargets +
+            ["-P", "28",
+             "-o", "android/app/src/main/jniLibs",
+             "build", "-p", "ainforge", "--release"])
+}
+
+// Hooked into preBuild so `gradle assembleDebug` alone can never
+// package an APK without the .so. CI builds the Rust library in
+// its own step (per-variant matrix) and passes -PskipRustBuild so
+// the library is not compiled twice.
+tasks.named("preBuild") {
+    if (!project.hasProperty("skipRustBuild")) {
+        dependsOn "buildRustLibs"
+    }
+}

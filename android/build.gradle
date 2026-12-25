@@ -1,0 +1,5 @@
+// Android Gradle Plugin version pinned; bump deliberately, with
+// the Gradle wrapper version checked against it.
+plugins {
+    id "com.android.application" version "8.9.1" apply false
+}

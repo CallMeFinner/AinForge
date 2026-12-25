@@ -1,0 +1,5 @@
+[toolchain]
+# Pinned so local, CI, and phone builds use the same compiler.
+channel = "1.100.1"
+targets = ["aarch64-linux-android", "armv7-linux-androideabi"]
+components = ["rustfmt", "clippy"]

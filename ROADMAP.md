@@ -1,6 +1,6 @@
 # Roadmap
 
-Build order for AinoForge 3D. Each phase ends with a test on a real phone (OPPO A3x, Adreno 610). The next phase starts after that test passes, not before.
+Build order for AinForge. Each phase ends with a test on a real phone (OPPO A3x, Adreno 610). The next phase starts after that test passes, not before.
 
 Dates are not promised. Order is the commitment.
 

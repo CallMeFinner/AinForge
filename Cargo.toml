@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/forge-core",
+    "crates/forge-render",
+    "app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license-file = "LICENSE"
+repository = "https://github.com/CallMeFinner/AinForge"
+
+# One place for dependency versions so crates cannot drift apart.
+# Pins match AinsoftStudio-Engine, where this stack already runs on
+# the test phone (OPPO A3x, Adreno 610).
+[workspace.dependencies]
+forge-core = { path = "crates/forge-core" }
+forge-render = { path = "crates/forge-render" }
+
+# egui-wgpu 0.38.1 requires wgpu ^30, so wgpu is pinned to the 30 line
+# until egui moves. Bump both together, in their own commit.
+wgpu = "30.0.2"
+winit = { version = "0.30.13", features = ["android-native-activity"] }
+# default_fonts is opt-in in egui (its default feature set is
+# empty); without it every glyph renders as a tofu box.
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = "0.38.1"
+egui-winit = { version = "0.38.1", features = ["android-native-activity"] }
+# No direct android-activity dependency: winit re-exports it, and the
+# versions must match exactly or linking fails.
+glam = "0.34"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1.0"
+log = "0.4"
+
+[profile.release]
+# Phone builds: size and speed both matter, panic=abort keeps the .so small.
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

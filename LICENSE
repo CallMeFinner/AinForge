@@ -1,40 +1,40 @@
-AinoForge 3D License v1.0
+AinForge License v1.0
 
 Copyright (c) 2026 kaizen (CallMeFinner)
 
-AinoForge 3D is part of the Ainsoft family. This license follows the same
+AinForge is part of the Ainsoft family. This license follows the same
 rules as the AinsoftStudio-Engine License v1.0, adapted for a 3D creation
 app, with one stricter rule: modification is not allowed in this repo.
 
 You may
 
-- Use AinoForge 3D to create your own 3D models, scenes, animations, and
+- Use AinForge to create your own 3D models, scenes, animations, and
   renders.
 - Distribute unmodified copies only, provided this license and the copyright
-  notice stay included and the AinoForge 3D / Ainsoft name and logo stay
+  notice stay included and the AinForge / Ainsoft name and logo stay
   unchanged. Distribution is the only sharing allowed.
 
 Your artwork
 
-Models, scenes, animations, and renders you create with AinoForge 3D are
+Models, scenes, animations, and renders you create with AinForge are
 your own work. This license covers the app, not your artwork.
 
 You may not
 
-- Modify AinoForge 3D. Modification is not allowed in this repository: no
+- Modify AinForge. Modification is not allowed in this repository: no
   changed source code, no derivative versions, no modified builds, private
   or public.
-- Release AinoForge 3D as an official public release. Official releases are
+- Release AinForge as an official public release. Official releases are
   reserved to kaizen.
-- Rename, rebrand, or remove the AinoForge 3D / Ainsoft name or logo, or
-  claim authorship of AinoForge 3D.
-- Sell AinoForge 3D itself, or charge for access to it, without kaizen's
+- Rename, rebrand, or remove the AinForge / Ainsoft name or logo, or
+  claim authorship of AinForge.
+- Sell AinForge itself, or charge for access to it, without kaizen's
   written permission.
-- Present any copy as an official AinoForge 3D release.
+- Present any copy as an official AinForge release.
 
 No warranty
 
-AinoForge 3D is provided "as is", without warranty of any kind. The author
+AinForge is provided "as is", without warranty of any kind. The author
 is not liable for damages arising from its use.
 
 Third-party libraries keep their own licenses.

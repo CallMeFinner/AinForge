@@ -1,0 +1,24 @@
+[package]
+name = "ainforge"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "AinForge editor app (pure Rust, Android + desktop)"
+
+# cdylib is what Android loads through NativeActivity; rlib lets the
+# desktop binary reuse the same code.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+forge-core.workspace = true
+forge-render.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+pollster.workspace = true
+log.workspace = true

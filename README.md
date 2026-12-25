@@ -1,16 +1,16 @@
-# AinoForge 3D
+# AinForge
 
 Model, sculpt, and animate in 3D on an Android phone.
 
-AinoForge is a 3D creation app built for phones first. It is online: you sign in with Discord, your projects save to the cloud, and finished work can be published to a gallery for other creators to see and download.
+AinForge is a 3D creation app built for phones first. It is online: you sign in with Discord, your projects save to the cloud, and finished work can be published to a gallery for other creators to see and download.
 
-Blender is the reference for what tools creators expect. AinoForge uses the same kinds of systems, written from scratch in Rust and sized for a phone GPU. It is not a Blender port and it does not copy Blender code.
+Blender is the reference for what tools creators expect. AinForge uses the same kinds of systems, written from scratch in Rust and sized for a phone GPU. It is not a Blender port and it does not copy Blender code.
 
 ## Status
 
-Planning stage. There is no app code in this repo yet and no APK to download.
+Phase 0 code is in: landscape editor shell, default cube on a grid, touch orbit, two-finger pan, pinch zoom, tap to select, solid and wireframe shading, FPS counter. It has not passed its phone test yet, and there is no official APK to download.
 
-The build order is in [ROADMAP.md](ROADMAP.md). How the app is put together is in [ARCHITECTURE.md](ARCHITECTURE.md). Each phase ends with a test on a real phone (OPPO A3x, Adreno 610) before the next phase starts.
+The build order is in [ROADMAP.md](ROADMAP.md). How the app is put together is in [ARCHITECTURE.md](ARCHITECTURE.md). How to build it is in [BUILDING.md](BUILDING.md). Each phase ends with a test on a real phone (OPPO A3x, Adreno 610) before the next phase starts.
 
 ## What it will do
 
@@ -23,6 +23,13 @@ The build order is in [ROADMAP.md](ROADMAP.md). How the app is put together is i
 - Export: OBJ and glTF (.glb), so models work in game engines and other 3D tools.
 - Online: Discord sign-in, cloud projects, public gallery, downloadable community assets.
 
+## What it will not do
+
+Path tracing, fluid and volume simulation, and full Geometry Nodes are out. A phone GPU cannot run them well, and pretending otherwise would make the app slow for everyone. Lighting is faked and baked where needed, the same trade mobile games make.
+
+## Tech
+
+Rust core, wgpu for Vulkan and GLES rendering, winit and android-activity for window and touch input, egui for the editor interface. C++ only if a library has no Rust equivalent or a measured bottleneck needs it.
 
 Package name: `com.ainsoft.forge`. Target: arm64 and armv7 Android phones, landscape editor layout.
 
