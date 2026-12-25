@@ -10,14 +10,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use forge_render::{DrawObject, FrameScene};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId};
 
 use crate::gpu::Gpu;
-use crate::ui::{self, Editor, Tool};
+use crate::ui::{self, Editor, Mode, Tool};
 
 /// Mouse uses this id in the touch map so one gesture path serves
 /// both. Real touch ids never reach u64::MAX.
@@ -57,6 +56,9 @@ struct Press {
     multi_touch: bool,
     /// This press grabbed a gizmo axis; moves drag the gizmo.
     gizmo: bool,
+    /// This press is drawing a box-select rectangle (edit mode
+    /// with the Box toggle on); moves resize it, release picks.
+    box_select: bool,
     /// Leftover finger after its pinch partner lifted. It must
     /// not orbit/pan until it lifts and presses again (or a
     /// new finger joins and pinch resumes from fresh
@@ -138,10 +140,18 @@ impl App {
             if self.editor.gizmo_active() {
                 self.editor.gizmo_cancel();
             }
+            self.editor.box_cancel();
             for press in self.presses.values_mut() {
                 press.multi_touch = true;
                 press.gizmo = false;
+                press.box_select = false;
             }
+        }
+        // Box select owns the drag while its toggle is on.
+        let box_select =
+            in_viewport && !multi_touch && !force_pan && self.editor.box_select_active();
+        if box_select {
+            self.editor.box_begin(self.to_points(pos));
         }
         // Transform tools grab a gizmo axis first; a press that
         // misses every axis falls through to orbiting, so the
@@ -149,6 +159,7 @@ impl App {
         let gizmo = in_viewport
             && !multi_touch
             && !force_pan
+            && !box_select
             && self.editor.gizmo_press(self.to_points(pos));
         self.presses.insert(
             id,
@@ -161,6 +172,7 @@ impl App {
                 force_pan,
                 multi_touch,
                 gizmo,
+                box_select,
                 dead: false,
             },
         );
@@ -179,6 +191,7 @@ impl App {
         let was_in_viewport = press.in_viewport;
         let force_pan = press.force_pan;
         let gizmo = press.gizmo;
+        let box_select = press.box_select;
         let dead = press.dead;
         press.last = pos;
         if !was_in_viewport || dead {
@@ -188,6 +201,10 @@ impl App {
         }
         if gizmo {
             self.editor.gizmo_drag_to(self.to_points(pos));
+            return;
+        }
+        if box_select {
+            self.editor.box_drag_to(self.to_points(pos));
             return;
         }
 
@@ -217,7 +234,9 @@ impl App {
         }
 
         match self.editor.tool {
-            Tool::Pan => {
+            // Pan is an Object-mode tool; edit drags orbit
+            // (box select and the gizmo already returned above).
+            Tool::Pan if self.editor.mode == Mode::Object => {
                 let height = self.viewport_px().3;
                 self.editor
                     .camera
@@ -253,6 +272,7 @@ impl App {
                     remaining.dead = true;
                     remaining.multi_touch = true;
                     remaining.gizmo = false;
+                    remaining.box_select = false;
                 }
             }
         }
@@ -264,19 +284,32 @@ impl App {
             }
             return;
         }
+        if press.box_select {
+            // A clean tap with Box on is still a tap: toggle
+            // the element instead of replacing the selection
+            // with a pin-sized rectangle.
+            let end_moved =
+                ((pos.0 - press.start.0).powi(2) + (pos.1 - press.start.1).powi(2)).sqrt();
+            let max_moved = press.max_moved.max(end_moved);
+            if cancelled {
+                self.editor.box_cancel();
+            } else if is_clean_tap(max_moved, press.started.elapsed().as_millis()) {
+                self.editor.box_cancel();
+                self.editor.edit_tap(self.to_points(pos));
+            } else {
+                self.editor.box_end(self.to_points(pos));
+            }
+            return;
+        }
         if cancelled || !press.in_viewport || press.force_pan || press.multi_touch {
             return;
         }
         let end_moved = ((pos.0 - press.start.0).powi(2) + (pos.1 - press.start.1).powi(2)).sqrt();
         let max_moved = press.max_moved.max(end_moved);
         // Tap picks in Select and in transform tools (so the next
-        // object can be grabbed without switching tools). Orbit
-        // and Pan taps do nothing.
-        let tap_picks = matches!(
-            self.editor.tool,
-            Tool::Select | Tool::Move | Tool::Rotate | Tool::Scale
-        );
-        if is_clean_tap(max_moved, press.started.elapsed().as_millis()) && tap_picks {
+        // object can be grabbed without switching tools), and
+        // always in edit mode. Orbit and Pan taps do nothing.
+        if is_clean_tap(max_moved, press.started.elapsed().as_millis()) && self.editor.tap_picks() {
             self.pick(pos);
         }
     }
@@ -293,8 +326,13 @@ impl App {
     }
 
     /// Tap select: ray from the camera through the tap point.
-    /// Empty space deselects.
+    /// Empty space deselects in Object mode; in Edit mode the
+    /// tap toggles the nearest mesh element instead.
     fn pick(&mut self, pos: (f64, f64)) {
+        if self.editor.mode == Mode::Edit {
+            self.editor.edit_tap(self.to_points(pos));
+            return;
+        }
         let (x, y, w, h) = self.viewport_px();
         let ndc_x = ((pos.0 - x as f64) / w as f64) as f32 * 2.0 - 1.0;
         let ndc_y = 1.0 - ((pos.1 - y as f64) / h as f64) as f32 * 2.0;
@@ -355,23 +393,10 @@ impl App {
         let viewport_px = viewport_px(self.editor.viewport_rect, full_output.pixels_per_point);
 
         // Only effectively-visible meshes draw: hiding a parent
-        // hides its children too.
-        let scene = &self.editor.scene;
-        let frame_scene = FrameScene {
-            // One tree walk for visibility + world matrices;
-            // per-object chain walks were a frame cost.
-            objects: scene
-                .visible_mesh_world_matrices()
-                .into_iter()
-                .map(|(id, kind, model)| DrawObject {
-                    kind,
-                    model,
-                    selected: scene.selected == Some(id),
-                })
-                .collect(),
-            sun_visible: scene.sun_visible(),
-            shading: self.editor.shading,
-        };
+        // hides its children too. The editor builds the list so
+        // edited/modified objects come from its revision-keyed
+        // evaluated-mesh cache.
+        let frame_scene = self.editor.frame_scene();
         gpu.draw(
             &window,
             &self.egui_ctx,

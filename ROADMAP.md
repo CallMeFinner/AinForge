@@ -30,10 +30,12 @@ Phase 1B (Discord sign-in and cloud sync) code is built local; backend deploy an
 
 ## Phase 2: Edit mode
 
-- [ ] Vertex, edge, and face selection, tap and box select
-- [ ] Extrude, inset, bevel, loop cut, merge, fill, delete
-- [ ] Redo panel: change the numbers of the last extrude or bevel after doing it
-- [ ] Modifiers: mirror, array, subdivide, solidify, with apply and remove
+Phase 2 code is built local and awaiting its phone test.
+
+- [x] Vertex, edge, and face selection, tap and box select
+- [x] Extrude, inset, bevel, loop cut, merge, fill, delete
+- [x] Redo panel: change the numbers of the last extrude, inset, bevel, or loop cut after doing it
+- [x] Modifiers: mirror, array, subdivide, solidify, with apply and remove
 - [ ] Phone test: model a low-poly house with extrude and mirror, export it clean
 
 ## Phase 3: Materials, lights, render, gallery

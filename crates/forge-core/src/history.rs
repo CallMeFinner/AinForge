@@ -1,10 +1,14 @@
 //! Undo/redo history.
 //!
-//! Snapshot-based on purpose: a [`Scene`] clone is only small
-//! object records (name, kind, transform) because mesh geometry is
-//! shared per primitive kind and never stored per object. That
-//! makes whole-scene before/after snapshots cheaper and far less
-//! error-prone than inverse commands for every edit type.
+//! Snapshot-based on purpose: a [`Scene`] clone is small object
+//! records (name, kind, transform) plus, for objects edited in
+//! edit mode, their edited mesh and modifier stack. Pristine
+//! primitives store no geometry (it is shared per kind), so
+//! snapshots stay cheap until the user actually edits a mesh —
+//! and then the snapshot is exactly what makes undo restore the
+//! precise pre-edit mesh. Whole-scene before/after snapshots are
+//! far less error-prone than inverse commands for every edit
+//! type.
 
 use std::collections::VecDeque;
 
@@ -92,7 +96,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene::PrimitiveKind;
+    use crate::scene::{ObjectId, PrimitiveKind};
 
     #[test]
     fn undo_redo_round_trip_add() {
@@ -201,5 +205,40 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), scene.objects().len(), "IDs stay unique");
+    }
+    #[test]
+    fn undo_restores_exact_edited_mesh_and_modifiers() {
+        use crate::modifiers::Modifier;
+        let mut scene = Scene::starter();
+        let mut history = History::new();
+
+        let before = scene.clone();
+        scene
+            .ensure_editable(ObjectId(0))
+            .expect("editable")
+            .extrude_faces(&[0], 1.5)
+            .expect("extrude");
+        scene
+            .get_mut(ObjectId(0))
+            .unwrap()
+            .modifiers
+            .push(Modifier::array(2, glam::Vec3::new(3.0, 0.0, 0.0)));
+        let edited = scene
+            .get(ObjectId(0))
+            .unwrap()
+            .edited_mesh
+            .clone()
+            .expect("edited");
+        history.record("Extrude", before, scene.clone());
+
+        history.undo(&mut scene);
+        let object = scene.get(ObjectId(0)).unwrap();
+        assert!(!object.is_edited(), "undo back to pristine");
+        assert!(object.modifiers.is_empty());
+
+        history.redo(&mut scene);
+        let object = scene.get(ObjectId(0)).unwrap();
+        assert_eq!(object.edited_mesh.as_ref(), Some(&edited), "exact mesh");
+        assert_eq!(object.modifiers.len(), 1);
     }
 }

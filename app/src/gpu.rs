@@ -253,7 +253,7 @@ impl Gpu {
                 pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, target.width, target.height);
                 self.renderer
-                    .draw(&self.queue, &mut pass, camera, vw / vh, &scene);
+                    .draw(&self.queue, &mut pass, camera, vw / vh, th, &scene);
             }
         }
 
@@ -302,7 +302,7 @@ impl Gpu {
                 pass.draw(0..3, 0..1);
             } else {
                 self.renderer
-                    .draw(&self.queue, &mut pass, camera, vw / vh, &scene);
+                    .draw(&self.queue, &mut pass, camera, vw / vh, vh, &scene);
             }
 
             // egui over the full surface again, native resolution.

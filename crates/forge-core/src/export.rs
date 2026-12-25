@@ -12,17 +12,32 @@
 //! export APIs return bytes, not `Result`, and a corrupt file is
 //! worse than a collapsed object.
 //!
+//! Edited and modified objects export their evaluated mesh
+//! (edited geometry with the modifier stack applied, flat-shaded)
+//! to OBJ and GLB; pristine primitives export exactly as before.
+//! An object whose evaluated mesh has no faces (every face
+//! deleted in edit mode) is skipped by GLB and writes only its
+//! name line to OBJ. If modifier evaluation fails (invalid
+//! parameters can only arrive by bypassing project validation),
+//! export falls back to the unmodified base mesh rather than
+//! failing, matching the sanitize-don't-fail rule above.
+//!
 //! RBXMX approximations, also surfaced in the export UI: Roblox
 //! has no cone or torus part, so Cone exports as a Cylinder with
 //! the base diameter and Torus as a flat Block placeholder. Plane
 //! exports as a Block with 0.2-stud thickness (Roblox parts cannot
 //! be paper-thin). Sphere exports as a Ball with per-axis size;
-//! Roblox may equalize the axes in Studio.
+//! Roblox may equalize the axes in Studio. Edited or modified
+//! objects likewise export as the Part for their primitive kind:
+//! edit-mode shape does not survive into RBXMX until a MeshPart
+//! path exists, so an extruded cube still arrives as a Block of
+//! the object's transform size. OBJ/GLB carry the real shape.
 
 use std::collections::{HashMap, HashSet};
 
 use glam::{Mat3, Mat4, Vec3};
 
+use crate::edit_mesh::EditMesh;
 use crate::mesh::primitive_mesh;
 use crate::scene::{ObjectId, PrimitiveKind, Scene};
 
@@ -32,6 +47,10 @@ struct ExportObject {
     kind: PrimitiveKind,
     parent: Option<ObjectId>,
     world: Mat4,
+    /// Evaluated edit-mode mesh for edited/modified objects.
+    /// `None` keeps the pristine primitive path (shared geometry,
+    /// smooth normals, double-sided plane triangles in OBJ).
+    evaluated: Option<EditMesh>,
 }
 
 fn exported_objects(scene: &Scene) -> Vec<ExportObject> {
@@ -43,12 +62,24 @@ fn exported_objects(scene: &Scene) -> Vec<ExportObject> {
             if !scene.effectively_visible(object.id) {
                 return None;
             }
+            // Edited/modified objects bake their evaluated mesh;
+            // evaluation failure falls back to the base mesh (see
+            // module docs), never to a failed export.
+            let evaluated = if object.is_edited() || object.has_active_modifiers() {
+                match object.evaluated_mesh() {
+                    Some(Ok(mesh)) => Some(mesh),
+                    _ => object.base_mesh(),
+                }
+            } else {
+                None
+            };
             Some(ExportObject {
                 id: object.id,
                 name: object.name.clone(),
                 kind,
                 parent: object.parent,
                 world: scene.world_matrix(object.id),
+                evaluated,
             })
         })
         .collect()
@@ -77,7 +108,10 @@ fn sanitize(v: Vec3) -> Vec3 {
 
 /// World-space, Y-up positions and normals for one object.
 fn baked_geometry(object: &ExportObject) -> (Vec<Vec3>, Vec<Vec3>, Vec<u32>) {
-    let mesh = primitive_mesh(object.kind);
+    let mesh = match &object.evaluated {
+        Some(evaluated) => evaluated.to_mesh_data(),
+        None => primitive_mesh(object.kind),
+    };
     let linear = Mat3::from_mat4(object.world);
     let determinant = linear.determinant();
     // Inverse-transpose keeps normals correct under non-uniform
@@ -160,7 +194,10 @@ pub fn export_obj(scene: &Scene) -> String {
             // so — emit the reverse winding too, or the plane
             // vanishes from below in other tools. GLB needs no
             // extra triangles: its material is doubleSided.
-            if object.kind == PrimitiveKind::Plane {
+            // Only the pristine plane gets reverse triangles: an
+            // edited plane exports its authored winding, like any
+            // other edited mesh.
+            if object.kind == PrimitiveKind::Plane && object.evaluated.is_none() {
                 out.push_str(&format!("f {a}//{a} {c}//{c} {b}//{b}\n"));
             }
         }
@@ -213,6 +250,11 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
 
     for object in &objects {
         let (positions, normals, indices) = baked_geometry(object);
+        if indices.is_empty() {
+            // No faces (all deleted in edit mode): a zero-count
+            // accessor is invalid glTF, so the object is skipped.
+            continue;
+        }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
         for p in &positions {
@@ -319,6 +361,13 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
 
 /// Roblox part data for one object: (position, rotation, size,
 /// Shape token). PartType tokens: Ball=0, Block=1, Cylinder=2.
+///
+/// Approximation: this reads only the primitive kind and world
+/// transform, so an edited or modified object exports as the
+/// Part its primitive would have been — the edit-mode shape is
+/// not represented. That keeps the model native and editable in
+/// Studio without uploaded mesh assets; OBJ/GLB are the formats
+/// that carry the real edited shape.
 fn rbx_part(object: &ExportObject) -> (Vec3, Mat3, Vec3, u32) {
     let world = object.world;
     let columns = [
@@ -887,5 +936,103 @@ mod tests {
             // but never NaN/inf for small indices.
             assert!(value.is_finite(), "non-finite float in BIN chunk");
         }
+    }
+    #[test]
+    fn edited_cube_exports_evaluated_geometry() {
+        let mut scene = Scene::starter();
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .extrude_faces(&[0], 1.0)
+            .expect("extrude");
+        // 10 quad faces, flat-shaded: 40 vertices, 20 triangles.
+        let obj = export_obj(&scene);
+        assert_eq!(obj.lines().filter(|l| l.starts_with("v ")).count(), 40);
+        assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 20);
+        assert_obj_faces_outward(&obj);
+        // Extruded top reaches local z=2, cube at z=1: Y-up y=3.
+        assert!(obj.contains("v -1.000000 3.000000 1.000000"), "{obj}");
+
+        let glb = export_glb(&scene);
+        let read_u32 = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap());
+        let json_len = read_u32(12) as usize;
+        let json: serde_json::Value =
+            serde_json::from_slice(&glb[20..20 + json_len]).expect("JSON chunk parses");
+        assert_eq!(json["accessors"][0]["count"], 40, "position count");
+        assert_eq!(json["accessors"][2]["count"], 60, "index count");
+    }
+
+    #[test]
+    fn mirrored_object_exports_evaluated_geometry() {
+        use crate::modifiers::{Axis, Modifier};
+        let mut scene = Scene::starter();
+        // Half cube against the YZ plane, mirrored on X.
+        let mesh = scene.ensure_editable(ObjectId(0)).unwrap();
+        let all: Vec<u32> = (0..mesh.vertices.len() as u32).collect();
+        mesh.move_vertices(&all, Vec3::X).expect("shift half");
+        scene
+            .get_mut(ObjectId(0))
+            .unwrap()
+            .modifiers
+            .push(Modifier::mirror(Axis::X));
+        // Evaluated: 10 quad faces -> 40 flat vertices.
+        let obj = export_obj(&scene);
+        assert_eq!(obj.lines().filter(|l| l.starts_with("v ")).count(), 40);
+        assert_obj_faces_outward(&obj);
+        // Both halves present: x reaches -2 and +2.
+        assert!(obj.contains("v -2.000000"), "{obj}");
+        assert!(obj.contains("v 2.000000"), "{obj}");
+
+        // Modifier on a pristine primitive evaluates too (no
+        // edit-mode conversion needed first).
+        let mut scene = Scene::starter();
+        scene
+            .get_mut(ObjectId(0))
+            .unwrap()
+            .modifiers
+            .push(Modifier::array(3, Vec3::new(2.5, 0.0, 0.0)));
+        let obj = export_obj(&scene);
+        assert_eq!(
+            obj.lines().filter(|l| l.starts_with("v ")).count(),
+            72,
+            "3 copies x 6 faces x 4 flat vertices"
+        );
+    }
+
+    #[test]
+    fn rbxmx_edited_object_keeps_part_placeholder() {
+        let mut scene = Scene::starter();
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .extrude_faces(&[0], 3.0)
+            .expect("extrude");
+        // Documented approximation: still one Block Part sized by
+        // the object transform, edit shape not represented.
+        let xml = export_rbxmx(&scene, "Model");
+        assert_tag_balanced(&xml);
+        assert_eq!(xml.matches("class=\"Part\"").count(), 1);
+        assert!(xml.contains("<token name=\"Shape\">1</token>"), "Block");
+        let size = xml.split("<Vector3 name=\"Size\">").nth(1).unwrap();
+        assert!(size.contains("<X>2</X>") && size.contains("<Y>2</Y>"));
+    }
+
+    #[test]
+    fn empty_edited_mesh_exports_safely() {
+        let mut scene = Scene::starter();
+        let mesh = scene.ensure_editable(ObjectId(0)).unwrap();
+        let all: Vec<u32> = (0..mesh.faces.len() as u32).collect();
+        mesh.delete_faces(&all).expect("delete every face");
+        let obj = export_obj(&scene);
+        assert!(obj.contains("o Cube"));
+        assert_eq!(obj.lines().filter(|l| l.starts_with("v ")).count(), 0);
+        // GLB skips the object: valid empty glTF, no zero-count
+        // accessors.
+        let glb = export_glb(&scene);
+        let read_u32 = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap());
+        let json_len = read_u32(12) as usize;
+        let json: serde_json::Value =
+            serde_json::from_slice(&glb[20..20 + json_len]).expect("JSON chunk parses");
+        assert!(json.get("meshes").is_none());
     }
 }

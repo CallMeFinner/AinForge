@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
 use crate::camera::{ray_aabb, Ray};
+use crate::edit_mesh::{EditError, EditMesh};
+use crate::modifiers::{evaluate, Modifier};
 
 /// Stable handle to a scene object. IDs are never reused within a
 /// scene, so undo snapshots and save files can refer to them.
@@ -132,6 +134,15 @@ pub struct SceneObject {
     pub transform: Transform,
     pub visible: bool,
     pub parent: Option<ObjectId>,
+    /// Edit-mode geometry. `None` is a pristine primitive: the
+    /// shape is fully described by `kind`, which is what keeps
+    /// RBXMX native-Part export and shared render buffers
+    /// possible. Entering edit mode converts the primitive into
+    /// an [`EditMesh`] here (see `Scene::ensure_editable`).
+    pub edited_mesh: Option<EditMesh>,
+    /// Non-destructive modifier stack, evaluated over the base
+    /// mesh (edited mesh if present, else the primitive).
+    pub modifiers: Vec<Modifier>,
 }
 
 impl SceneObject {
@@ -144,6 +155,54 @@ impl SceneObject {
             ObjectKind::Mesh(kind) => Some(kind),
             _ => None,
         }
+    }
+
+    /// True once edit mode has converted this object: its shape
+    /// no longer matches the pristine primitive.
+    pub fn is_edited(&self) -> bool {
+        self.edited_mesh.is_some()
+    }
+
+    /// True when an enabled modifier changes the evaluated shape.
+    pub fn has_active_modifiers(&self) -> bool {
+        self.modifiers.iter().any(|m| m.enabled)
+    }
+
+    /// The mesh modifiers evaluate over: the edited mesh, or the
+    /// primitive converted. `None` for fixtures.
+    pub fn base_mesh(&self) -> Option<EditMesh> {
+        let kind = self.primitive()?;
+        Some(match &self.edited_mesh {
+            Some(mesh) => mesh.clone(),
+            None => EditMesh::from_primitive(kind),
+        })
+    }
+
+    /// Base mesh with the modifier stack evaluated. `None` for
+    /// fixtures; an error means a modifier parameter is invalid
+    /// or the stack evaluates past the vertex cap.
+    pub fn evaluated_mesh(&self) -> Option<Result<EditMesh, EditError>> {
+        let base = self.base_mesh()?;
+        Some(evaluate(&base, &self.modifiers))
+    }
+
+    /// Local `(center, half_extents)` for bounds and picking.
+    /// Pristine primitives use their fixed half extents; edited
+    /// or modified objects measure the evaluated mesh, so an
+    /// extruded or arrayed object bounds where it actually is.
+    /// Falls back to the primitive bounds if evaluation fails.
+    pub fn local_bounds(&self) -> Option<(Vec3, Vec3)> {
+        let kind = self.primitive()?;
+        if self.is_edited() || self.has_active_modifiers() {
+            if let Some(Ok(mesh)) = self.evaluated_mesh() {
+                if let Some((center, half)) = mesh.center_half_extents() {
+                    // A flat edited plane still needs pickable
+                    // thickness, same as the primitive bound.
+                    return Some((center, half.max(Vec3::splat(0.01))));
+                }
+            }
+        }
+        Some((Vec3::ZERO, kind.half_extents()))
     }
 }
 
@@ -222,6 +281,8 @@ impl Scene {
                 transform: Transform::at(Vec3::new(0.0, 0.0, 1.0)),
                 visible: true,
                 parent: None,
+                edited_mesh: None,
+                modifiers: Vec::new(),
             },
             SceneObject {
                 id: ObjectId(1),
@@ -230,6 +291,8 @@ impl Scene {
                 transform: Transform::at(Vec3::new(7.0, -7.0, 5.0)),
                 visible: true,
                 parent: None,
+                edited_mesh: None,
+                modifiers: Vec::new(),
             },
             SceneObject {
                 id: ObjectId(2),
@@ -238,6 +301,8 @@ impl Scene {
                 transform: Transform::at(Vec3::new(4.0, -3.0, 8.0)),
                 visible: true,
                 parent: None,
+                edited_mesh: None,
+                modifiers: Vec::new(),
             },
         ];
         Self {
@@ -345,6 +410,8 @@ impl Scene {
             transform: Transform::at(Vec3::new(0.0, 0.0, kind.half_extents().z)),
             visible: true,
             parent: None,
+            edited_mesh: None,
+            modifiers: Vec::new(),
         });
         self.selected = Some(id);
         id
@@ -471,11 +538,74 @@ impl Scene {
     /// mesh object, correct under rotation and non-uniform scale.
     /// None for fixtures and missing objects.
     pub fn world_aabb(&self, id: ObjectId) -> Option<(Vec3, Vec3)> {
-        let kind = self.get(id)?.primitive()?;
-        Some(world_aabb_from_model(
-            self.world_matrix(id),
-            kind.half_extents(),
-        ))
+        let (center, half) = self.get(id)?.local_bounds()?;
+        let model = self.world_matrix(id);
+        let (_, world_half) = world_aabb_from_model(model, half);
+        Some((model.transform_point3(center), world_half))
+    }
+
+    /// Convert a mesh object to an editable mesh (first entry
+    /// into edit mode) and return it for editing. A pristine
+    /// primitive becomes its [`EditMesh`] form; an already
+    /// edited object returns its mesh unchanged. `None` for
+    /// fixtures and missing objects. Converting is a scene
+    /// change the caller records in history like any edit.
+    pub fn ensure_editable(&mut self, id: ObjectId) -> Option<&mut EditMesh> {
+        let object = self.get_mut(id)?;
+        let kind = object.primitive()?;
+        Some(
+            object
+                .edited_mesh
+                .get_or_insert_with(|| EditMesh::from_primitive(kind)),
+        )
+    }
+
+    /// Replace an object's edited mesh, validating it first. A
+    /// rejected mesh leaves the object unchanged.
+    pub fn set_edited_mesh(&mut self, id: ObjectId, mesh: EditMesh) -> Result<(), EditError> {
+        mesh.validate()?;
+        match self.get_mut(id) {
+            Some(object) if object.is_mesh() => {
+                object.edited_mesh = Some(mesh);
+                Ok(())
+            }
+            _ => Err(EditError::Unsupported(
+                "only mesh objects can hold an edited mesh".to_string(),
+            )),
+        }
+    }
+
+    /// Drop the edited mesh, returning the object to its pristine
+    /// primitive. The modifier stack is kept and now evaluates
+    /// over the primitive. False for fixtures/missing objects.
+    pub fn clear_edited_mesh(&mut self, id: ObjectId) -> bool {
+        match self.get_mut(id) {
+            Some(object) if object.is_mesh() => {
+                object.edited_mesh = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Bake the modifier stack into the edited mesh and clear
+    /// the stack. Returns false when there was nothing to apply
+    /// (no modifiers, fixture, missing object); an evaluation
+    /// error leaves the object unchanged.
+    pub fn apply_modifiers(&mut self, id: ObjectId) -> Result<bool, EditError> {
+        let Some(object) = self.get(id) else {
+            return Ok(false);
+        };
+        if !object.is_mesh() || object.modifiers.is_empty() {
+            return Ok(false);
+        }
+        let evaluated = object
+            .evaluated_mesh()
+            .expect("mesh object has a base mesh")?;
+        let object = self.get_mut(id).expect("object still exists");
+        object.edited_mesh = Some(evaluated);
+        object.modifiers.clear();
+        Ok(true)
     }
 
     /// Visible and every ancestor visible. Hidden parents hide
@@ -622,7 +752,7 @@ impl Scene {
     pub fn pick(&self, ray: Ray) -> Option<ObjectId> {
         let mut best: Option<(f32, ObjectId)> = None;
         for object in &self.objects {
-            let Some(kind) = object.primitive() else {
+            let Some((center, half)) = object.local_bounds() else {
                 continue;
             };
             if !self.effectively_visible(object.id) {
@@ -637,7 +767,7 @@ impl Scene {
                 origin: inverse.transform_point3(ray.origin),
                 dir: inverse.transform_vector3(ray.dir),
             };
-            if let Some(t) = ray_aabb(local_ray, Vec3::ZERO, kind.half_extents()) {
+            if let Some(t) = ray_aabb(local_ray, center, half) {
                 if best.is_none_or(|(best_t, _)| t < best_t) {
                     best = Some((t, object.id));
                 }
@@ -976,5 +1106,120 @@ mod tests {
         assert!(scene.get(added).is_none());
         let readded = scene.add_primitive(PrimitiveKind::Cone);
         assert_eq!(readded, ObjectId(4), "undone ID is not reused");
+    }
+    #[test]
+    fn ensure_editable_converts_once_and_fixtures_refuse() {
+        let mut scene = Scene::starter();
+        assert!(!scene.get(ObjectId(0)).unwrap().is_edited());
+        let mesh = scene.ensure_editable(ObjectId(0)).expect("cube editable");
+        assert_eq!(mesh.vertices.len(), 8);
+        assert_eq!(mesh.faces.len(), 6);
+        mesh.extrude_faces(&[0], 1.0).expect("extrude");
+        // Second entry returns the same edited mesh, not a fresh cube.
+        let mesh = scene.ensure_editable(ObjectId(0)).expect("still editable");
+        assert_eq!(mesh.faces.len(), 10);
+        assert!(scene.get(ObjectId(0)).unwrap().is_edited());
+        assert!(scene.ensure_editable(ObjectId(1)).is_none(), "camera");
+        assert!(scene.ensure_editable(ObjectId(99)).is_none(), "missing");
+    }
+
+    #[test]
+    fn apply_modifiers_bakes_and_clears_stack() {
+        use crate::modifiers::{Axis, Modifier};
+        let mut scene = Scene::starter();
+        // Nothing to apply on a pristine object.
+        assert_eq!(scene.apply_modifiers(ObjectId(0)), Ok(false));
+        assert_eq!(scene.apply_modifiers(ObjectId(1)), Ok(false));
+
+        scene
+            .get_mut(ObjectId(0))
+            .unwrap()
+            .modifiers
+            .push(Modifier::array(3, Vec3::new(2.5, 0.0, 0.0)));
+        assert!(scene.get(ObjectId(0)).unwrap().has_active_modifiers());
+        assert_eq!(scene.apply_modifiers(ObjectId(0)), Ok(true));
+        let object = scene.get(ObjectId(0)).unwrap();
+        assert!(object.modifiers.is_empty());
+        let mesh = object.edited_mesh.as_ref().expect("baked mesh");
+        assert_eq!(mesh.faces.len(), 18);
+
+        // Invalid modifier: error, object unchanged.
+        let mut scene = Scene::starter();
+        scene
+            .get_mut(ObjectId(0))
+            .unwrap()
+            .modifiers
+            .push(Modifier::mirror(Axis::X));
+        scene
+            .get_mut(ObjectId(0))
+            .unwrap()
+            .modifiers
+            .push(Modifier::subdivide(9));
+        assert!(scene.apply_modifiers(ObjectId(0)).is_err());
+        let object = scene.get(ObjectId(0)).unwrap();
+        assert_eq!(object.modifiers.len(), 2);
+        assert!(!object.is_edited());
+    }
+
+    #[test]
+    fn duplicate_copies_edited_mesh_and_modifiers() {
+        use crate::modifiers::Modifier;
+        let mut scene = Scene::starter();
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .extrude_faces(&[0], 1.0)
+            .expect("extrude");
+        scene
+            .get_mut(ObjectId(0))
+            .unwrap()
+            .modifiers
+            .push(Modifier::solidify(0.1));
+        let copy = scene.duplicate(ObjectId(0)).expect("duplicate");
+        let copied = scene.get(copy).unwrap();
+        assert_eq!(copied.edited_mesh.as_ref().unwrap().faces.len(), 10);
+        assert_eq!(copied.modifiers.len(), 1);
+        // Editing the copy does not touch the original.
+        scene
+            .ensure_editable(copy)
+            .unwrap()
+            .delete_faces(&[0])
+            .expect("delete");
+        assert_eq!(
+            scene
+                .get(ObjectId(0))
+                .unwrap()
+                .edited_mesh
+                .as_ref()
+                .unwrap()
+                .faces
+                .len(),
+            10
+        );
+    }
+
+    #[test]
+    fn edited_bounds_drive_world_aabb_and_pick() {
+        let mut scene = Scene::starter();
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .extrude_faces(&[0], 2.0)
+            .expect("extrude up");
+        // Local z now spans -1..3; cube sits at z=1.
+        let (center, half) = scene.world_aabb(ObjectId(0)).expect("aabb");
+        assert!(close(center, Vec3::new(0.0, 0.0, 2.0)), "center {center}");
+        assert!(close(half, Vec3::new(1.0, 1.0, 2.0)), "half {half}");
+        // A ray at z=3.5 misses the pristine cube (top at z=2)
+        // but hits the extruded part.
+        let ray = Ray {
+            origin: Vec3::new(0.0, -10.0, 3.5),
+            dir: Vec3::Y,
+        };
+        assert_eq!(scene.pick(ray), Some(ObjectId(0)));
+        // Clearing the edit returns to the primitive bounds.
+        assert!(scene.clear_edited_mesh(ObjectId(0)));
+        assert_eq!(scene.pick(ray), None);
+        assert!(!scene.clear_edited_mesh(ObjectId(1)), "fixture");
     }
 }

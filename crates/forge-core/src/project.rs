@@ -1,10 +1,16 @@
-//! `.aforge` project files: JSON, format version 1.
+//! `.aforge` project files: JSON, format version 2.
 //!
-//! Shape: `{"format":"aforge","version":1,"name":...,"camera":
+//! Shape: `{"format":"aforge","version":2,"name":...,"camera":
 //! {target,yaw,pitch,distance},"selected":id|null,"next_id":n,
 //! "objects":[{id,name,kind,location,rotation_deg,scale,visible,
-//! parent}]}` where `kind` is a primitive label ("Cube", ...) or
-//! "Camera"/"SunLight".
+//! parent,edited_mesh?,modifiers?}]}` where `kind` is a primitive
+//! label ("Cube", ...) or "Camera"/"SunLight". Version 2 adds the
+//! optional per-object `edited_mesh` (`{vertices:[[x,y,z],...],
+//! faces:[[i,...],...]}`) and `modifiers` stack from edit mode;
+//! both are omitted when empty, so a pristine project stays the
+//! same size. Version 1 files (no edit-mode fields) still load,
+//! with every object a pristine primitive; saving always writes
+//! version 2.
 //!
 //! The `format` tag and a supported `version` are required — a
 //! file without them (including `{}`) is rejected rather than
@@ -24,10 +30,20 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{OrbitCamera, MAX_DISTANCE, MAX_PITCH, MIN_DISTANCE};
+use crate::edit_mesh::EditMesh;
+use crate::modifiers::{Axis, Modifier, ModifierKind};
 use crate::scene::{ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform};
 
 const FORMAT_NAME: &str = "aforge";
-const FORMAT_VERSION: u32 = 1;
+/// Written by save. Load also accepts version 1 (pre-edit-mode).
+const FORMAT_VERSION: u32 = 2;
+const OLDEST_SUPPORTED_VERSION: u32 = 1;
+/// Caps that keep a damaged or hostile file from exhausting the
+/// phone: a cloud project is at most 1 MiB, so a mesh past these
+/// counts cannot be a real save from this app.
+const MAX_MESH_VERTICES: usize = 100_000;
+const MAX_MESH_FACES: usize = 100_000;
+const MAX_MODIFIERS_PER_OBJECT: usize = 16;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -107,6 +123,99 @@ struct ObjectFile {
     visible: bool,
     #[serde(default)]
     parent: Option<u32>,
+    /// Version 2 edit-mode geometry; absent for pristine
+    /// primitives and in every version 1 file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edited_mesh: Option<MeshFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    modifiers: Vec<ModifierFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MeshFile {
+    vertices: Vec<[f32; 3]>,
+    faces: Vec<Vec<u32>>,
+}
+
+/// One modifier in the stack. The `type` tag names the kind;
+/// parameters sit beside it so the file stays readable.
+#[derive(Serialize, Deserialize)]
+struct ModifierFile {
+    #[serde(default = "default_visible")]
+    enabled: bool,
+    #[serde(flatten)]
+    kind: ModifierKindFile,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum ModifierKindFile {
+    Mirror {
+        axis: String,
+        #[serde(default)]
+        merge: bool,
+        #[serde(default)]
+        clip: bool,
+    },
+    Array {
+        count: u32,
+        offset: [f32; 3],
+    },
+    Subdivide {
+        levels: u8,
+    },
+    Solidify {
+        thickness: f32,
+    },
+}
+
+impl From<&Modifier> for ModifierFile {
+    fn from(modifier: &Modifier) -> Self {
+        let kind = match modifier.kind {
+            ModifierKind::Mirror { axis, merge, clip } => ModifierKindFile::Mirror {
+                axis: axis.label().to_string(),
+                merge,
+                clip,
+            },
+            ModifierKind::Array { count, offset } => ModifierKindFile::Array {
+                count,
+                offset: offset.to_array(),
+            },
+            ModifierKind::Subdivide { levels } => ModifierKindFile::Subdivide { levels },
+            ModifierKind::Solidify { thickness } => ModifierKindFile::Solidify { thickness },
+        };
+        Self {
+            enabled: modifier.enabled,
+            kind,
+        }
+    }
+}
+
+impl TryFrom<&ModifierFile> for Modifier {
+    type Error = String;
+
+    fn try_from(file: &ModifierFile) -> Result<Self, String> {
+        let kind = match &file.kind {
+            ModifierKindFile::Mirror { axis, merge, clip } => ModifierKind::Mirror {
+                axis: Axis::from_label(axis)
+                    .ok_or_else(|| format!("unknown mirror axis {axis:?} in project"))?,
+                merge: *merge,
+                clip: *clip,
+            },
+            ModifierKindFile::Array { count, offset } => ModifierKind::Array {
+                count: *count,
+                offset: Vec3::from_array(*offset),
+            },
+            ModifierKindFile::Subdivide { levels } => ModifierKind::Subdivide { levels: *levels },
+            ModifierKindFile::Solidify { thickness } => ModifierKind::Solidify {
+                thickness: *thickness,
+            },
+        };
+        Ok(Self {
+            enabled: file.enabled,
+            kind,
+        })
+    }
 }
 
 fn default_scale() -> [f32; 3] {
@@ -160,6 +269,31 @@ fn validate_objects(objects: &[SceneObject]) -> Result<(), String> {
                 object.id.0, object.name
             ));
         }
+        if !object.is_mesh() && (object.edited_mesh.is_some() || !object.modifiers.is_empty()) {
+            return Err(format!(
+                "fixture object {} ({:?}) must not have an edited mesh or modifiers in project",
+                object.id.0, object.name
+            ));
+        }
+        if let Some(mesh) = &object.edited_mesh {
+            validate_edited_mesh(object, mesh)?;
+        }
+        if object.modifiers.len() > MAX_MODIFIERS_PER_OBJECT {
+            return Err(format!(
+                "object {} ({:?}) has more than {MAX_MODIFIERS_PER_OBJECT} modifiers in project",
+                object.id.0, object.name
+            ));
+        }
+        for modifier in &object.modifiers {
+            modifier.kind.validate().map_err(|error| {
+                format!(
+                    "object {} ({:?}) has an invalid {} modifier in project: {error}",
+                    object.id.0,
+                    object.name,
+                    modifier.kind.label()
+                )
+            })?;
+        }
     }
     if cameras != 1 {
         return Err(format!(
@@ -201,6 +335,23 @@ fn validate_objects(objects: &[SceneObject]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Edited-mesh invariants: present meshes are real geometry
+/// (at least one face), finite, indices in range, faces of at
+/// least 3 distinct vertices, within the size caps. Structural
+/// checks live in `EditMesh::validate`; the caps and the
+/// non-empty rule are project policy.
+fn validate_edited_mesh(object: &SceneObject, mesh: &EditMesh) -> Result<(), String> {
+    let who = format!("object {} ({:?})", object.id.0, object.name);
+    if mesh.vertices.len() > MAX_MESH_VERTICES || mesh.faces.len() > MAX_MESH_FACES {
+        return Err(format!("{who} edited mesh is too large in project"));
+    }
+    if mesh.faces.is_empty() || mesh.vertices.len() < 3 {
+        return Err(format!("{who} edited mesh has no faces in project"));
+    }
+    mesh.validate()
+        .map_err(|error| format!("{who} edited mesh is invalid in project: {error}"))
 }
 
 fn validate_camera(camera: &OrbitCamera) -> Result<(), String> {
@@ -268,6 +419,11 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                 scale: object.transform.scale.to_array(),
                 visible: object.visible,
                 parent: object.parent.map(|id| id.0),
+                edited_mesh: object.edited_mesh.as_ref().map(|mesh| MeshFile {
+                    vertices: mesh.vertices.iter().map(|v| v.to_array()).collect(),
+                    faces: mesh.faces.clone(),
+                }),
+                modifiers: object.modifiers.iter().map(ModifierFile::from).collect(),
             })
             .collect(),
     };
@@ -284,15 +440,17 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
         }
         _ => {}
     }
-    match file.version {
+    let version = match file.version {
         None => return Err("aforge project is missing its version".to_string()),
-        Some(version) if version != FORMAT_VERSION => {
+        Some(version)
+            if !(OLDEST_SUPPORTED_VERSION..=FORMAT_VERSION).contains(&version) =>
+        {
             return Err(format!(
-                "unsupported aforge version {version} (this build reads version {FORMAT_VERSION})"
+                "unsupported aforge version {version} (this build reads versions {OLDEST_SUPPORTED_VERSION} to {FORMAT_VERSION})"
             ))
         }
-        _ => {}
-    }
+        Some(version) => version,
+    };
 
     let mut objects = Vec::with_capacity(file.objects.len());
     for object in &file.objects {
@@ -304,6 +462,23 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
                 None => return Err(format!("unknown object kind {label:?} in project")),
             },
         };
+        // Edit-mode fields exist only from version 2. A version 1
+        // file carrying them is not a file this format wrote, so
+        // it is rejected rather than half-read.
+        if version < 2 && (object.edited_mesh.is_some() || !object.modifiers.is_empty()) {
+            return Err(format!(
+                "object {} has edit-mode data but the project is version {version}",
+                object.id
+            ));
+        }
+        let edited_mesh = object.edited_mesh.as_ref().map(|mesh| EditMesh {
+            vertices: mesh.vertices.iter().map(|v| Vec3::from_array(*v)).collect(),
+            faces: mesh.faces.clone(),
+        });
+        let mut modifiers = Vec::with_capacity(object.modifiers.len());
+        for modifier in &object.modifiers {
+            modifiers.push(Modifier::try_from(modifier)?);
+        }
         objects.push(SceneObject {
             id: ObjectId(object.id),
             name: if object.name.is_empty() {
@@ -319,6 +494,8 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             },
             visible: object.visible,
             parent: object.parent.map(ObjectId),
+            edited_mesh,
+            modifiers,
         });
     }
     validate_objects(&objects)?;
@@ -618,5 +795,139 @@ mod tests {
         let text = save_json("Good", &Scene::starter(), &camera).expect("valid saves");
         assert!(text.contains(r#""format": "aforge""#));
         assert!(load_json(&text).is_ok());
+    }
+    #[test]
+    fn version2_round_trip_edited_mesh_and_modifiers() {
+        use crate::modifiers::{Axis, Modifier, ModifierKind};
+        let mut scene = Scene::starter();
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .extrude_faces(&[0], 1.25)
+            .expect("extrude");
+        let object = scene.get_mut(ObjectId(0)).unwrap();
+        object.modifiers.push(Modifier::new(ModifierKind::Mirror {
+            axis: Axis::Y,
+            merge: true,
+            clip: true,
+        }));
+        let mut disabled = Modifier::array(4, Vec3::new(0.0, 2.5, 0.0));
+        disabled.enabled = false;
+        object.modifiers.push(disabled);
+        object.modifiers.push(Modifier::subdivide(2));
+        object.modifiers.push(Modifier::solidify(-0.2));
+
+        let text = save_json("Edited", &scene, &OrbitCamera::starter()).expect("saves");
+        assert!(text.contains(r#""version": 2"#), "{text}");
+        assert!(text.contains(r#""edited_mesh""#));
+        assert!(text.contains(r#""type": "Mirror""#));
+        let (_, loaded, _) = load_json(&text).expect("loads");
+        let want = scene.get(ObjectId(0)).unwrap();
+        let got = loaded.get(ObjectId(0)).unwrap();
+        assert_eq!(got.edited_mesh, want.edited_mesh, "exact mesh round trip");
+        assert_eq!(got.modifiers, want.modifiers, "exact stack round trip");
+        // Fixtures carry no edit-mode fields.
+        assert!(!loaded.get(ObjectId(1)).unwrap().is_edited());
+    }
+
+    #[test]
+    fn version1_file_migrates_to_pristine() {
+        // A file as written by the Phase 1 build.
+        let text = r#"{"format":"aforge","version":1,"name":"Old",
+            "camera":{"target":[0,0,1],"yaw":0.5,"pitch":0.4,"distance":12},
+            "selected":0,"next_id":3,
+            "objects":[
+                {"id":0,"name":"Cube","kind":"Cube","location":[0,0,1],
+                 "rotation_deg":[0,0,0],"scale":[1,1,1],"visible":true,"parent":null},
+                {"id":1,"name":"Camera","kind":"Camera","location":[7,-7,5],
+                 "rotation_deg":[0,0,0],"scale":[1,1,1],"visible":true,"parent":null},
+                {"id":2,"name":"Sun Light","kind":"SunLight","location":[4,-3,8],
+                 "rotation_deg":[0,0,0],"scale":[1,1,1],"visible":true,"parent":null}]}"#;
+        let (name, scene, _) = load_json(text).expect("v1 loads");
+        assert_eq!(name, "Old");
+        assert!(!scene.get(ObjectId(0)).unwrap().is_edited());
+        assert!(scene.get(ObjectId(0)).unwrap().modifiers.is_empty());
+        // Re-saving upgrades to version 2 and still loads.
+        let saved = save_json(&name, &scene, &OrbitCamera::starter()).expect("resaves");
+        assert!(saved.contains(r#""version": 2"#));
+        assert!(load_json(&saved).is_ok());
+        // Pristine objects omit the edit-mode fields entirely.
+        assert!(!saved.contains("edited_mesh"));
+        assert!(!saved.contains("modifiers"));
+    }
+
+    #[test]
+    fn invalid_edited_mesh_and_modifiers_rejected() {
+        let file = |object: &str| {
+            format!(
+                r#"{{"format":"aforge","version":2,"objects":[
+                    {object},
+                    {{"id":1,"kind":"Camera"}},
+                    {{"id":2,"kind":"SunLight"}}]}}"#
+            )
+        };
+        let mesh = |vertices: &str, faces: &str| {
+            format!(
+                r#"{{"id":0,"kind":"Cube","edited_mesh":{{"vertices":{vertices},"faces":{faces}}}}}"#
+            )
+        };
+        // Index out of range.
+        assert!(load_json(&file(&mesh("[[0,0,0],[1,0,0],[0,1,0]]", "[[0,1,9]]"))).is_err());
+        // Face below 3 vertices, repeated vertex, no faces.
+        assert!(load_json(&file(&mesh("[[0,0,0],[1,0,0],[0,1,0]]", "[[0,1]]"))).is_err());
+        assert!(load_json(&file(&mesh("[[0,0,0],[1,0,0],[0,1,0]]", "[[0,1,1]]"))).is_err());
+        assert!(load_json(&file(&mesh("[[0,0,0],[1,0,0],[0,1,0]]", "[]"))).is_err());
+        // Non-finite vertex (overflow literal).
+        assert!(load_json(&file(&mesh("[[1e999,0,0],[1,0,0],[0,1,0]]", "[[0,1,2]]"))).is_err());
+        // A valid triangle mesh loads.
+        assert!(load_json(&file(&mesh("[[0,0,0],[1,0,0],[0,1,0]]", "[[0,1,2]]"))).is_ok());
+        // Fixture with an edited mesh.
+        let fixture_mesh = r#"{"format":"aforge","version":2,"objects":[
+            {"id":0,"kind":"Cube"},
+            {"id":1,"kind":"Camera","edited_mesh":{"vertices":[[0,0,0],[1,0,0],[0,1,0]],"faces":[[0,1,2]]}},
+            {"id":2,"kind":"SunLight"}]}"#;
+        assert!(load_json(fixture_mesh).is_err());
+        // Modifier parameter sanity.
+        for modifiers in [
+            r#"[{"enabled":true,"type":"Array","count":0,"offset":[1,0,0]}]"#,
+            r#"[{"enabled":true,"type":"Array","count":129,"offset":[1,0,0]}]"#,
+            r#"[{"enabled":true,"type":"Subdivide","levels":3}]"#,
+            r#"[{"enabled":true,"type":"Solidify","thickness":0}]"#,
+            r#"[{"enabled":true,"type":"Mirror","axis":"W","merge":true,"clip":false}]"#,
+            r#"[{"enabled":true,"type":"Warp"}]"#,
+        ] {
+            let object = format!(r#"{{"id":0,"kind":"Cube","modifiers":{modifiers}}}"#);
+            assert!(load_json(&file(&object)).is_err(), "{modifiers}");
+        }
+        // Edit-mode data in a version 1 file is rejected, not half-read.
+        let v1_with_mesh = r#"{"format":"aforge","version":1,"objects":[
+            {"id":0,"kind":"Cube","edited_mesh":{"vertices":[[0,0,0],[1,0,0],[0,1,0]],"faces":[[0,1,2]]}},
+            {"id":1,"kind":"Camera"},{"id":2,"kind":"SunLight"}]}"#;
+        assert!(load_json(v1_with_mesh).is_err());
+    }
+
+    #[test]
+    fn failed_load_leaves_current_scene_untouched() {
+        // load_json is pure: the caller only swaps scenes on Ok,
+        // so a rejected file cannot damage the open project.
+        let mut scene = Scene::starter();
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .extrude_faces(&[0], 1.0)
+            .expect("extrude");
+        let before = scene.clone();
+        let damaged = r#"{"format":"aforge","version":2,"objects":[
+            {"id":0,"kind":"Cube","edited_mesh":{"vertices":[[0,0,0]],"faces":[[0,1,2]]}},
+            {"id":1,"kind":"Camera"},{"id":2,"kind":"SunLight"}]}"#;
+        assert!(load_json(damaged).is_err());
+        assert_eq!(scene.objects(), before.objects());
+        // Saving a scene with an invalid edited mesh also errors
+        // instead of writing a file load would reject.
+        scene.get_mut(ObjectId(0)).unwrap().edited_mesh = Some(crate::edit_mesh::EditMesh::new(
+            vec![Vec3::ZERO],
+            vec![vec![0, 1, 2]],
+        ));
+        assert!(save_json("Bad", &scene, &OrbitCamera::starter()).is_err());
     }
 }

@@ -1,7 +1,9 @@
 //! Thumb Forge editor shell: one fixed landscape layout where only
-//! the tools change with the mode. Phase 1A fills the slots with
-//! object tools (add, gizmo transform, outliner, properties,
-//! projects, export); later phases swap tool sets, never the layout.
+//! the tools change with the mode. Object mode fills the slots
+//! with object tools (add, gizmo transform, outliner, properties,
+//! modifiers, projects, export); edit mode swaps in mesh tools
+//! (selection, extrude/inset/bevel/loop cut/merge/fill/delete,
+//! vertex gizmo) in the same slots, never a new layout.
 //!
 //! Theme: black and light gray. Forge orange marks the active tool
 //! and selection only. Flat fills, no blur, cheap on phone GPUs.
@@ -9,13 +11,19 @@
 //! something real; unavailable actions render dimmed instead of
 //! pretending to work.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, Sense, Stroke, StrokeKind};
 use forge_core::history::History;
-use forge_core::{ObjectId, ObjectKind, OrbitCamera, PrimitiveKind, Scene};
-use forge_render::Shading;
+use forge_core::mesh::MeshData;
+use forge_core::{
+    Axis, EditMesh, MergeMode, Modifier, ModifierKind, ObjectId, ObjectKind, OrbitCamera,
+    PrimitiveKind, Scene,
+};
+use forge_render::{DrawObject, DynamicMesh, EditOverlay, FrameScene, Shading};
 use glam::{EulerRot, Vec3};
 
 use crate::avatar::avatar_key;
@@ -71,7 +79,184 @@ impl Tool {
 pub enum RightPanel {
     Tree,
     Props,
+    Mods,
     Files,
+}
+
+/// Editor mode, switched from the top-bar pill. Edit mode works
+/// on the selected mesh object's base mesh; modifiers preview
+/// in Object mode (the edit cage is what selection indices mean).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Object,
+    Edit,
+}
+
+/// Persistent edit-mode tools. The mesh operators (extrude,
+/// inset, ...) are momentary actions on the rail, not tools:
+/// tapping one runs it with a default value and the redo panel
+/// adjusts the number, which is the Blender workflow sized for
+/// thumbs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditTool {
+    Select,
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl EditTool {
+    fn to_tool(self) -> Tool {
+        match self {
+            EditTool::Select => Tool::Select,
+            EditTool::Move => Tool::Move,
+            EditTool::Rotate => Tool::Rotate,
+            EditTool::Scale => Tool::Scale,
+        }
+    }
+}
+
+/// Which mesh element tap/box selection and the operators act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectMode {
+    Vertex,
+    Edge,
+    Face,
+}
+
+impl SelectMode {
+    fn label(self) -> &'static str {
+        match self {
+            SelectMode::Vertex => "vertices",
+            SelectMode::Edge => "edges",
+            SelectMode::Face => "faces",
+        }
+    }
+}
+
+/// Edit-mode selection, one set per element kind. Only the set
+/// for the active [`SelectMode`] is live; switching modes
+/// converts it (face corners become the vertex selection, and
+/// so on) instead of keeping three stale selections.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EditSelection {
+    vertices: BTreeSet<u32>,
+    edges: BTreeSet<(u32, u32)>,
+    faces: BTreeSet<u32>,
+}
+
+impl EditSelection {
+    fn clear(&mut self) {
+        self.vertices.clear();
+        self.edges.clear();
+        self.faces.clear();
+    }
+
+    fn count(&self, mode: SelectMode) -> usize {
+        match mode {
+            SelectMode::Vertex => self.vertices.len(),
+            SelectMode::Edge => self.edges.len(),
+            SelectMode::Face => self.faces.len(),
+        }
+    }
+}
+
+/// Mesh operators on the edit rail. The first four carry a
+/// numeric parameter the redo panel can amend after the fact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpKind {
+    Extrude,
+    Inset,
+    Bevel,
+    LoopCut,
+    Merge,
+    Fill,
+    Delete,
+}
+
+impl OpKind {
+    fn label(self) -> &'static str {
+        match self {
+            OpKind::Extrude => "Extrude",
+            OpKind::Inset => "Inset",
+            OpKind::Bevel => "Bevel",
+            OpKind::LoopCut => "Loop Cut",
+            OpKind::Merge => "Merge",
+            OpKind::Fill => "Fill",
+            OpKind::Delete => "Delete",
+        }
+    }
+
+    /// Parameter a tap on the rail runs with; the redo panel
+    /// adjusts from there.
+    fn default_value(self) -> f32 {
+        match self {
+            OpKind::Extrude => 0.5,
+            OpKind::Inset => 0.15,
+            OpKind::Bevel => 0.1,
+            OpKind::LoopCut => 0.5,
+            _ => 0.0,
+        }
+    }
+
+    fn redoable(self) -> bool {
+        matches!(
+            self,
+            OpKind::Extrude | OpKind::Inset | OpKind::Bevel | OpKind::LoopCut
+        )
+    }
+}
+
+/// Redo panel state for a mesh operator: re-running the operator
+/// from the pre-op scene snapshot with a new number amends the
+/// history entry the operator recorded, exactly like the gizmo
+/// redo panel. `last_good_*` is the newest parameter set that
+/// actually applied, so a rejected amend (bevel too wide)
+/// leaves both the mesh and the panel at the last good value.
+struct OpRedo {
+    id: ObjectId,
+    kind: OpKind,
+    value: f32,
+    cuts: u32,
+    last_good_value: f32,
+    last_good_cuts: u32,
+    base_scene: Scene,
+    selection: EditSelection,
+    select_mode: SelectMode,
+}
+
+/// Cached evaluated geometry for one object, keyed by the
+/// editor's scene revision. Rebuilt only when the revision (or
+/// the edit-cage flag) changes, so an unchanged scene never
+/// re-evaluates modifiers or rebuilds GPU buffers per frame.
+struct CachedMesh {
+    revision: u64,
+    /// True when this is the base mesh shown in edit mode
+    /// rather than the modifier-evaluated mesh.
+    edit_cage: bool,
+    /// Version key handed to the renderer for its buffer cache.
+    key: u64,
+    data: Arc<MeshData>,
+    edges: Arc<Vec<(Vec3, Vec3)>>,
+    center: Vec3,
+    half: Vec3,
+    vertex_count: usize,
+    face_count: usize,
+    /// Modifier evaluation error, when the stack does not
+    /// evaluate. The viewport then shows the base mesh (or the
+    /// pristine primitive) and the Mods/Props panels say why.
+    error: Option<String>,
+    /// False only for a pristine object whose modifiers fail:
+    /// it keeps drawing from the shared primitive buffers.
+    dynamic: bool,
+}
+
+/// Cached edit-mode selection overlay, rebuilt when the scene
+/// revision, selection version, select mode, or edited object
+/// changes.
+struct CachedOverlay {
+    stamp: (u64, u64, SelectMode, ObjectId),
+    overlay: EditOverlay,
 }
 
 /// An in-progress gizmo drag. The transform is always recomputed
@@ -100,8 +285,15 @@ struct GizmoDrag {
     /// Move: world offset. Rotate: degrees. Scale: factor.
     value: f32,
     /// Scale component at drag start, so the drag factor can be
-    /// clamped to an actual scale range (0.05..=20).
+    /// clamped to an actual scale range (0.05..=20). 1.0 in
+    /// edit mode, where the factor scales vertices directly.
     start_scale: f32,
+    /// World direction of the grabbed axis at drag start
+    /// (edit-mode Move converts it back to local space).
+    axis_world: Vec3,
+    /// Edit-mode vertex selection being dragged; empty in
+    /// Object mode, where the whole object transforms.
+    edit_vertices: Vec<u32>,
 }
 
 /// Blender-style redo panel shown after a gizmo drag. Adjusting the
@@ -145,6 +337,7 @@ pub struct Editor {
     pub scene: Scene,
     pub camera: OrbitCamera,
     pub tool: Tool,
+    pub mode: Mode,
     pub shading: Shading,
     /// Viewport render-resolution tier (menu > Quality). The
     /// egui shell always renders native; see quality.rs.
@@ -164,10 +357,36 @@ pub struct Editor {
     project_files: Vec<PathBuf>,
     gizmo_drag: Option<GizmoDrag>,
     redo_panel: Option<RedoPanel>,
+    // -- edit mode (Phase 2) ---------------------------------------
+    edit_tool: EditTool,
+    select_mode: SelectMode,
+    edit_selection: EditSelection,
+    /// Bumped on every selection change; part of the overlay
+    /// cache stamp.
+    selection_version: u64,
+    /// Box-select toggle in the edit bottom strip. While on,
+    /// a viewport drag draws a rectangle instead of orbiting.
+    box_select: bool,
+    /// In-progress box drag corners in egui points.
+    box_drag: Option<(Pos2, Pos2)>,
+    op_redo: Option<OpRedo>,
+    /// Scene revision: bumped by every scene mutation (record,
+    /// undo/redo, live gizmo/parameter drags, mode switches).
+    /// The evaluated-mesh cache keys on it, so unchanged objects
+    /// are never re-evaluated per frame. Selection and camera
+    /// moves do not bump it.
+    revision: u64,
+    eval_cache: HashMap<ObjectId, CachedMesh>,
+    overlay_cache: Option<CachedOverlay>,
+    /// Fresh version keys for renderer buffer caches.
+    next_buffer_key: u64,
     /// Snapshot taken when a Properties transform edit starts;
     /// recorded as one history entry when the edit ends.
     pending_edit: Option<Scene>,
     pending_edit_changed: bool,
+    /// History label for the pending edit ("Edit transform",
+    /// "Edit modifier").
+    pending_label: String,
     /// Object the pending transform edit belongs to, so a
     /// selection change commits it instead of merging edits to
     /// two objects into one history entry.
@@ -261,6 +480,7 @@ impl Editor {
             scene: Scene::starter(),
             camera: OrbitCamera::starter(),
             tool: Tool::Select,
+            mode: Mode::Object,
             shading: Shading::Solid,
             quality: Quality::platform_default(),
             panel: None,
@@ -276,8 +496,20 @@ impl Editor {
             project_files: Vec::new(),
             gizmo_drag: None,
             redo_panel: None,
+            edit_tool: EditTool::Select,
+            select_mode: SelectMode::Face,
+            edit_selection: EditSelection::default(),
+            selection_version: 0,
+            box_select: false,
+            box_drag: None,
+            op_redo: None,
+            revision: 0,
+            eval_cache: HashMap::new(),
+            overlay_cache: None,
+            next_buffer_key: 1,
             pending_edit: None,
             pending_edit_changed: false,
+            pending_label: "Edit transform".to_string(),
             pending_edit_for: None,
             name_edit: String::new(),
             name_edit_for: None,
@@ -367,6 +599,8 @@ impl Editor {
         let after = self.scene.clone();
         self.history.record(label, before, after);
         self.redo_panel = None;
+        self.op_redo = None;
+        self.revision += 1;
         self.unsaved = true;
         self.mark_dirty();
     }
@@ -390,7 +624,8 @@ impl Editor {
         }
         if let Some(before) = self.pending_edit.take() {
             if self.pending_edit_changed {
-                self.record("Edit transform", before);
+                let label = self.pending_label.clone();
+                self.record(&label, before);
             }
         }
         self.pending_edit_changed = false;
@@ -417,8 +652,15 @@ impl Editor {
     /// when leaving Props so closing the panel never loses a
     /// rename or transform edit in progress.
     fn set_panel(&mut self, panel: Option<RightPanel>) {
-        if self.panel == Some(RightPanel::Props) && panel != Some(RightPanel::Props) {
+        // Leaving Props or Mods commits a parameter edit in
+        // progress instead of dropping or merging it.
+        let leaving_editor_panel =
+            matches!(self.panel, Some(RightPanel::Props | RightPanel::Mods)) && panel != self.panel;
+        if leaving_editor_panel {
             self.commit_pending_edits();
+        }
+        if matches!(panel, Some(RightPanel::Props | RightPanel::Mods)) {
+            self.op_redo = None;
         }
         self.panel = panel;
     }
@@ -439,9 +681,7 @@ impl Editor {
         self.commit_pending_edits();
         if let Some(label) = self.history.undo(&mut self.scene) {
             self.status = format!("Undo {label}");
-            self.redo_panel = None;
-            self.unsaved = true;
-            self.mark_dirty();
+            self.after_history_jump();
         }
     }
 
@@ -449,9 +689,42 @@ impl Editor {
         self.commit_pending_edits();
         if let Some(label) = self.history.redo(&mut self.scene) {
             self.status = format!("Redo {label}");
-            self.redo_panel = None;
-            self.unsaved = true;
-            self.mark_dirty();
+            self.after_history_jump();
+        }
+    }
+
+    /// Shared undo/redo landing: caches invalidate through the
+    /// revision, redo panels close, and an edit-mode selection
+    /// is clamped to the mesh that actually came back (or edit
+    /// mode exits when the edited object is gone).
+    fn after_history_jump(&mut self) {
+        self.redo_panel = None;
+        self.op_redo = None;
+        self.revision += 1;
+        self.unsaved = true;
+        self.mark_dirty();
+        if self.mode == Mode::Edit {
+            match self.selected_mesh().and_then(|id| self.scene.get(id)) {
+                Some(object) if object.edited_mesh.is_some() => {
+                    let mesh = object.edited_mesh.clone().expect("checked above");
+                    self.edit_selection
+                        .vertices
+                        .retain(|v| (*v as usize) < mesh.vertices.len());
+                    self.edit_selection
+                        .faces
+                        .retain(|f| (*f as usize) < mesh.faces.len());
+                    let live_edges: BTreeSet<(u32, u32)> = mesh.edges().into_iter().collect();
+                    self.edit_selection.edges.retain(|e| live_edges.contains(e));
+                    self.selection_version += 1;
+                }
+                _ => {
+                    self.mode = Mode::Object;
+                    self.edit_selection.clear();
+                    self.selection_version += 1;
+                    self.box_select = false;
+                    self.box_drag = None;
+                }
+            }
         }
     }
 
@@ -493,6 +766,7 @@ impl Editor {
     /// state, never a half-dragged one.
     pub fn flush_autosave(&mut self) {
         self.gizmo_cancel();
+        self.box_cancel();
         self.commit_pending_edits();
         if self.dirty_since.is_some() {
             self.write_autosave(false);
@@ -666,6 +940,7 @@ impl Editor {
         self.save_as_name = self.project_name.clone();
         self.history.clear();
         self.redo_panel = None;
+        self.reset_edit_state();
         self.pending_edit = None;
         self.pending_edit_changed = false;
         self.pending_edit_for = None;
@@ -713,6 +988,7 @@ impl Editor {
         self.camera = camera;
         self.history.clear();
         self.redo_panel = None;
+        self.reset_edit_state();
         self.pending_edit = None;
         self.pending_edit_changed = false;
         self.pending_edit_for = None;
@@ -1320,6 +1596,828 @@ impl Editor {
         self.scene.get(id).filter(|o| o.is_mesh()).map(|o| o.id)
     }
 
+    // -- edit mode -------------------------------------------------
+
+    /// Clears every piece of edit-mode state (new/open project).
+    fn reset_edit_state(&mut self) {
+        self.mode = Mode::Object;
+        self.edit_tool = EditTool::Select;
+        self.edit_selection.clear();
+        self.selection_version += 1;
+        self.box_select = false;
+        self.box_drag = None;
+        self.op_redo = None;
+        self.eval_cache.clear();
+        self.overlay_cache = None;
+        self.revision += 1;
+    }
+
+    fn touch_selection(&mut self) {
+        self.selection_version += 1;
+    }
+
+    fn selection_status(&self) -> String {
+        let count = self.edit_selection.count(self.select_mode);
+        format!("{count} {} selected", self.select_mode.label())
+    }
+
+    /// Top-bar mode pill. Edit needs a selected mesh; Camera and
+    /// Sun explain themselves instead of sitting dimmed and dead.
+    fn set_mode(&mut self, mode: Mode) {
+        match mode {
+            Mode::Edit => self.enter_edit(),
+            Mode::Object => self.exit_edit(),
+        }
+    }
+
+    fn enter_edit(&mut self) {
+        if self.mode == Mode::Edit {
+            return;
+        }
+        self.commit_pending_edits();
+        let Some(id) = self.selected_mesh() else {
+            let name = self
+                .scene
+                .selected_object()
+                .map(|o| o.name.clone())
+                .unwrap_or_else(|| "Nothing".to_string());
+            self.status = format!("{name} has no mesh to edit — select a mesh object first");
+            return;
+        };
+        let name = self
+            .scene
+            .get(id)
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        let has_modifiers = self.scene.get(id).is_some_and(|o| o.has_active_modifiers());
+        // Converting a pristine primitive is not a history entry
+        // (Blender mode switches are not undoable and the shape
+        // does not change); leaving edit mode with an untouched
+        // mesh restores the pristine primitive, so a look inside
+        // edit mode never changes save/export behavior.
+        self.scene.ensure_editable(id);
+        self.show_add = false;
+        self.mode = Mode::Edit;
+        self.edit_tool = EditTool::Select;
+        self.edit_selection.clear();
+        self.touch_selection();
+        self.box_select = false;
+        self.box_drag = None;
+        self.redo_panel = None;
+        self.op_redo = None;
+        self.revision += 1;
+        self.status = if has_modifiers {
+            format!(
+                "Edit {name} — base mesh shown, modifiers preview in Object Mode. \
+                 Tap {} to select, tap again to deselect",
+                self.select_mode.label()
+            )
+        } else {
+            format!(
+                "Edit {name} — tap {} to select, tap again to deselect",
+                self.select_mode.label()
+            )
+        };
+    }
+
+    fn exit_edit(&mut self) {
+        if self.mode != Mode::Edit {
+            return;
+        }
+        self.gizmo_cancel();
+        self.commit_pending_edits();
+        // An untouched conversion goes back to a pristine
+        // primitive (shared buffers, native Roblox Part, smaller
+        // project file). A mesh that was edited and undone back
+        // to the exact primitive counts as untouched.
+        if let Some(id) = self.selected_mesh() {
+            let pristine = self.scene.get(id).is_some_and(|object| {
+                match (object.primitive(), &object.edited_mesh) {
+                    (Some(kind), Some(mesh)) => *mesh == EditMesh::from_primitive(kind),
+                    _ => false,
+                }
+            });
+            if pristine {
+                self.scene.clear_edited_mesh(id);
+            }
+        }
+        self.mode = Mode::Object;
+        self.tool = Tool::Select;
+        self.edit_selection.clear();
+        self.touch_selection();
+        self.box_select = false;
+        self.box_drag = None;
+        self.op_redo = None;
+        self.revision += 1;
+        self.status = "Object Mode".to_string();
+    }
+
+    /// The base mesh of the object being edited, if edit mode is
+    /// live on a mesh. Selection indices mean this mesh.
+    fn edit_mesh(&self) -> Option<(ObjectId, EditMesh)> {
+        if self.mode != Mode::Edit {
+            return None;
+        }
+        let id = self.selected_mesh()?;
+        let object = self.scene.get(id)?;
+        Some((id, object.base_mesh()?))
+    }
+
+    fn set_select_mode(&mut self, mode: SelectMode) {
+        if mode == self.select_mode {
+            return;
+        }
+        if let Some((_, mesh)) = self.edit_mesh() {
+            self.edit_selection =
+                convert_selection(&mesh, &self.edit_selection, self.select_mode, mode);
+        }
+        self.select_mode = mode;
+        self.touch_selection();
+        self.status = format!(
+            "{} — tap to select, tap again to deselect",
+            self.selection_status()
+        );
+    }
+
+    fn select_all_elements(&mut self) {
+        let Some((_, mesh)) = self.edit_mesh() else {
+            return;
+        };
+        self.edit_selection.clear();
+        match self.select_mode {
+            SelectMode::Vertex => {
+                self.edit_selection.vertices = (0..mesh.vertices.len() as u32).collect();
+            }
+            SelectMode::Edge => {
+                self.edit_selection.edges = mesh.edges().into_iter().collect();
+            }
+            SelectMode::Face => {
+                self.edit_selection.faces = (0..mesh.faces.len() as u32).collect();
+            }
+        }
+        self.touch_selection();
+        self.status = self.selection_status();
+    }
+
+    fn select_no_elements(&mut self) {
+        self.edit_selection.clear();
+        self.touch_selection();
+        self.status = self.selection_status();
+    }
+
+    /// True when a clean viewport tap should pick: object tools
+    /// that select, and every edit tool (operators are rail
+    /// actions, so a tap always means selection in edit mode).
+    pub fn tap_picks(&self) -> bool {
+        match self.mode {
+            Mode::Object => matches!(
+                self.tool,
+                Tool::Select | Tool::Move | Tool::Rotate | Tool::Scale
+            ),
+            Mode::Edit => true,
+        }
+    }
+
+    /// Tap selection in edit mode: nearest element of the active
+    /// kind within a thumb threshold toggles in or out of the
+    /// selection. Faces pick by ray-triangle against the base
+    /// mesh; vertices and edges by screen distance, occluded by
+    /// the face under the tap so back-side elements do not win
+    /// over the surface in front of them. An empty tap changes
+    /// nothing (None in the bottom strip clears).
+    pub fn edit_tap(&mut self, pos: Pos2) {
+        let Some((id, mesh)) = self.edit_mesh() else {
+            return;
+        };
+        if !self.scene.effectively_visible(id) {
+            self.status = "Object is hidden — show it to select its mesh".to_string();
+            return;
+        }
+        let rect = self.viewport_rect;
+        if rect.width() < 1.0 || rect.height() < 1.0 {
+            return;
+        }
+        let model = self.scene.world_matrix(id);
+        let ndc_x = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
+        let ndc_y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
+        let ray = self.camera.ray(ndc_x, ndc_y, rect.width() / rect.height());
+        let inverse = model.inverse();
+        let local_origin = inverse.transform_point3(ray.origin);
+        let local_dir = inverse.transform_vector3(ray.dir);
+        let face_hit = pick_face(&mesh, local_origin, local_dir);
+        // Eye distance of the surface under the tap, for
+        // occluding vertex/edge candidates behind it.
+        let hit_eye_distance =
+            face_hit.map(|(_, point)| (model.transform_point3(point) - self.camera.eye()).length());
+        let eye = self.camera.eye();
+        let occluded = |world: Vec3, belongs_to_hit: bool| -> bool {
+            match hit_eye_distance {
+                Some(hit) => !belongs_to_hit && (world - eye).length() > hit + 0.05,
+                None => false,
+            }
+        };
+
+        match self.select_mode {
+            SelectMode::Face => {
+                if let Some((face, _)) = face_hit {
+                    toggle(&mut self.edit_selection.faces, face);
+                    self.touch_selection();
+                    self.status = self.selection_status();
+                }
+            }
+            SelectMode::Vertex => {
+                let hit_face: BTreeSet<u32> = face_hit
+                    .map(|(face, _)| mesh.faces[face as usize].iter().copied().collect())
+                    .unwrap_or_default();
+                let mut candidates: Vec<(u32, Pos2)> = Vec::new();
+                for (index, vertex) in mesh.vertices.iter().enumerate() {
+                    let world = model.transform_point3(*vertex);
+                    if occluded(world, hit_face.contains(&(index as u32))) {
+                        continue;
+                    }
+                    if let Some(screen) = self.project_to_screen(world) {
+                        candidates.push((index as u32, screen));
+                    }
+                }
+                if let Some(vertex) = nearest_candidate(&candidates, pos, 36.0) {
+                    toggle(&mut self.edit_selection.vertices, vertex);
+                    self.touch_selection();
+                    self.status = self.selection_status();
+                }
+            }
+            SelectMode::Edge => {
+                let hit_edges: BTreeSet<(u32, u32)> = face_hit
+                    .map(|(face, _)| {
+                        let corners = &mesh.faces[face as usize];
+                        (0..corners.len())
+                            .map(|i| {
+                                let a = corners[i];
+                                let b = corners[(i + 1) % corners.len()];
+                                (a.min(b), a.max(b))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut candidates: Vec<((u32, u32), Pos2, Pos2)> = Vec::new();
+                for edge in mesh.edges() {
+                    let a = model.transform_point3(mesh.vertices[edge.0 as usize]);
+                    let b = model.transform_point3(mesh.vertices[edge.1 as usize]);
+                    if occluded((a + b) * 0.5, hit_edges.contains(&edge)) {
+                        continue;
+                    }
+                    if let (Some(screen_a), Some(screen_b)) =
+                        (self.project_to_screen(a), self.project_to_screen(b))
+                    {
+                        candidates.push((edge, screen_a, screen_b));
+                    }
+                }
+                if let Some(edge) = nearest_edge_candidate(&candidates, pos, 32.0) {
+                    toggle(&mut self.edit_selection.edges, edge);
+                    self.touch_selection();
+                    self.status = self.selection_status();
+                }
+            }
+        }
+    }
+
+    /// Box select is live while its toggle is on in edit mode
+    /// with the Select tool; the app routes drags here instead
+    /// of orbiting.
+    pub fn box_select_active(&self) -> bool {
+        self.mode == Mode::Edit && self.box_select && self.edit_tool == EditTool::Select
+    }
+
+    pub fn box_begin(&mut self, pos: Pos2) {
+        self.box_drag = Some((pos, pos));
+    }
+
+    pub fn box_drag_to(&mut self, pos: Pos2) {
+        if let Some((_, current)) = &mut self.box_drag {
+            *current = pos;
+        }
+    }
+
+    pub fn box_cancel(&mut self) {
+        self.box_drag = None;
+    }
+
+    /// Ends a box drag: elements whose projection falls inside
+    /// the rectangle become the selection (replacing it; box
+    /// select sees through the mesh, unlike tap). Vertices
+    /// project directly, edges by midpoint, faces by centroid.
+    pub fn box_end(&mut self, pos: Pos2) {
+        let Some((start, _)) = self.box_drag.take() else {
+            return;
+        };
+        let rect = Rect::from_two_pos(start, pos);
+        let Some((id, mesh)) = self.edit_mesh() else {
+            return;
+        };
+        if !self.scene.effectively_visible(id) {
+            self.status = "Object is hidden — show it to select its mesh".to_string();
+            return;
+        }
+        let model = self.scene.world_matrix(id);
+        let inside = |local: Vec3| -> bool {
+            self.project_to_screen(model.transform_point3(local))
+                .is_some_and(|screen| rect.contains(screen))
+        };
+        // Collect first: the projection closure borrows self.
+        let mut picked = EditSelection::default();
+        match self.select_mode {
+            SelectMode::Vertex => {
+                for (index, vertex) in mesh.vertices.iter().enumerate() {
+                    if inside(*vertex) {
+                        picked.vertices.insert(index as u32);
+                    }
+                }
+            }
+            SelectMode::Edge => {
+                for edge in mesh.edges() {
+                    let mid =
+                        (mesh.vertices[edge.0 as usize] + mesh.vertices[edge.1 as usize]) * 0.5;
+                    if inside(mid) {
+                        picked.edges.insert(edge);
+                    }
+                }
+            }
+            SelectMode::Face => {
+                for face in 0..mesh.faces.len() {
+                    if inside(mesh.face_centroid(face)) {
+                        picked.faces.insert(face as u32);
+                    }
+                }
+            }
+        }
+        self.edit_selection = picked;
+        self.touch_selection();
+        self.status = self.selection_status();
+    }
+
+    /// Runs a mesh operator from the rail with its default
+    /// parameter. One history entry; a rejected operator leaves
+    /// the mesh untouched and says why in the status line. The
+    /// redoable operators open the redo panel for the number.
+    fn run_op(&mut self, kind: OpKind) {
+        self.commit_pending_edits();
+        let Some((id, mesh)) = self.edit_mesh() else {
+            return;
+        };
+        // Honest pre-checks with a hint, before touching history.
+        let hint = match kind {
+            OpKind::Extrude | OpKind::Inset => {
+                if derived_faces(&mesh, &self.edit_selection, self.select_mode).is_empty() {
+                    Some("Select faces first (Face mode, or every corner of a face)")
+                } else {
+                    None
+                }
+            }
+            OpKind::Bevel => {
+                if derived_edges(&mesh, &self.edit_selection, self.select_mode).is_empty() {
+                    Some("Select edges first (Edge mode)")
+                } else {
+                    None
+                }
+            }
+            OpKind::LoopCut => {
+                if derived_edges(&mesh, &self.edit_selection, self.select_mode).len() != 1 {
+                    Some("Loop Cut needs exactly one selected edge (Edge mode)")
+                } else {
+                    None
+                }
+            }
+            OpKind::Merge => {
+                if derived_vertices(&mesh, &self.edit_selection, self.select_mode).len() < 2 {
+                    Some("Merge needs at least two selected vertices")
+                } else {
+                    None
+                }
+            }
+            OpKind::Fill => {
+                if fill_edges(&mesh, &self.edit_selection, self.select_mode).len() < 3 {
+                    Some("Fill needs a selected edge loop (Edge mode)")
+                } else {
+                    None
+                }
+            }
+            OpKind::Delete => {
+                if self.edit_selection.count(self.select_mode) == 0 {
+                    Some("Nothing selected to delete")
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(hint) = hint {
+            self.status = hint.to_string();
+            return;
+        }
+        let before = self.scene.clone();
+        let selection_before = self.edit_selection.clone();
+        let mode_before = self.select_mode;
+        let value = kind.default_value();
+        let cuts = 1;
+        let result = {
+            let Some(mesh) = self.scene.ensure_editable(id) else {
+                return;
+            };
+            run_op_on_mesh(mesh, kind, value, cuts, &selection_before, mode_before)
+        };
+        match result {
+            Err(error) => {
+                self.status = format!("{} failed: {error}", kind.label());
+            }
+            Ok(outcome) => {
+                let label = match kind {
+                    OpKind::Delete => {
+                        format!("Delete {}", mode_before.label())
+                    }
+                    OpKind::Merge => "Merge at center".to_string(),
+                    _ => kind.label().to_string(),
+                };
+                self.record(&label, before.clone());
+                self.apply_op_outcome(outcome);
+                if kind.redoable() {
+                    self.op_redo = Some(OpRedo {
+                        id,
+                        kind,
+                        value,
+                        cuts,
+                        last_good_value: value,
+                        last_good_cuts: cuts,
+                        base_scene: before,
+                        selection: selection_before,
+                        select_mode: mode_before,
+                    });
+                    self.status = format!("{label} — adjust the number in the redo panel");
+                } else {
+                    self.status = format!("{label} done");
+                }
+            }
+        }
+    }
+
+    fn apply_op_outcome(&mut self, outcome: OpOutcome) {
+        self.edit_selection.clear();
+        match outcome {
+            OpOutcome::Faces(faces) => {
+                self.select_mode = SelectMode::Face;
+                self.edit_selection.faces = faces.into_iter().collect();
+            }
+            OpOutcome::Vertices(vertices) => {
+                self.select_mode = SelectMode::Vertex;
+                self.edit_selection.vertices = vertices.into_iter().collect();
+            }
+            OpOutcome::Cleared => {}
+        }
+        self.touch_selection();
+    }
+
+    /// Amends the last operator with the redo panel's number:
+    /// re-runs it from the pre-op snapshot and rewrites the
+    /// history entry's after-state, so one undo still leaves
+    /// the whole operator. A rejected number restores the last
+    /// good mesh and panel value and says why.
+    fn apply_op_redo(&mut self) {
+        let Some(panel) = &self.op_redo else {
+            return;
+        };
+        let (id, kind, value, cuts) = (panel.id, panel.kind, panel.value, panel.cuts);
+        let base = panel.base_scene.clone();
+        let selection = panel.selection.clone();
+        let select_mode = panel.select_mode;
+        let good_scene = self.scene.clone();
+        let good_selection = self.edit_selection.clone();
+        let good_mode = self.select_mode;
+        self.scene = base;
+        let result = {
+            let Some(mesh) = self.scene.ensure_editable(id) else {
+                self.scene = good_scene;
+                return;
+            };
+            run_op_on_mesh(mesh, kind, value, cuts, &selection, select_mode)
+        };
+        match result {
+            Err(error) => {
+                self.scene = good_scene;
+                self.edit_selection = good_selection;
+                self.select_mode = good_mode;
+                if let Some(panel) = &mut self.op_redo {
+                    panel.value = panel.last_good_value;
+                    panel.cuts = panel.last_good_cuts;
+                }
+                self.status = format!("{} failed: {error}", kind.label());
+            }
+            Ok(outcome) => {
+                let after = self.scene.clone();
+                self.history.amend_last_after(after);
+                self.revision += 1;
+                self.unsaved = true;
+                self.mark_dirty();
+                self.apply_op_outcome(outcome);
+                if let Some(panel) = &mut self.op_redo {
+                    panel.last_good_value = value;
+                    panel.last_good_cuts = cuts;
+                }
+            }
+        }
+    }
+
+    // -- modifiers -------------------------------------------------
+
+    fn add_modifier(&mut self, modifier: Modifier) {
+        self.commit_pending_edits();
+        let Some(id) = self.selected_mesh() else {
+            self.status = "Select a mesh object to add a modifier".to_string();
+            return;
+        };
+        let count = self.scene.get(id).map(|o| o.modifiers.len()).unwrap_or(0);
+        if count >= 16 {
+            self.status = "Modifier limit reached (16 per object)".to_string();
+            return;
+        }
+        let label = format!("Add {} modifier", modifier.kind.label());
+        self.mutate(&label, |scene| {
+            if let Some(object) = scene.get_mut(id) {
+                object.modifiers.push(modifier);
+            }
+        });
+        self.status = self.modifier_status(id, &label);
+    }
+
+    /// Status after a modifier change: the action, or the
+    /// evaluation error when the stack does not evaluate (the
+    /// viewport shows the base mesh until it does).
+    fn modifier_status(&self, id: ObjectId, action: &str) -> String {
+        match self.scene.get(id).and_then(|o| o.evaluated_mesh()) {
+            Some(Err(error)) => format!("{action} — does not evaluate: {error}"),
+            _ => format!("{action} done"),
+        }
+    }
+
+    fn remove_modifier(&mut self, index: usize) {
+        self.commit_pending_edits();
+        let Some(id) = self.selected_mesh() else {
+            return;
+        };
+        let Some(label) = self
+            .scene
+            .get(id)
+            .and_then(|o| o.modifiers.get(index))
+            .map(|m| format!("Remove {} modifier", m.kind.label()))
+        else {
+            return;
+        };
+        self.mutate(&label, |scene| {
+            if let Some(object) = scene.get_mut(id) {
+                if index < object.modifiers.len() {
+                    object.modifiers.remove(index);
+                }
+            }
+        });
+        self.status = self.modifier_status(id, &label);
+    }
+
+    fn move_modifier(&mut self, index: usize, delta: isize) {
+        self.commit_pending_edits();
+        let Some(id) = self.selected_mesh() else {
+            return;
+        };
+        let len = self.scene.get(id).map(|o| o.modifiers.len()).unwrap_or(0);
+        let target = index as isize + delta;
+        if target < 0 || target as usize >= len {
+            return;
+        }
+        let target = target as usize;
+        self.mutate("Reorder modifiers", |scene| {
+            if let Some(object) = scene.get_mut(id) {
+                object.modifiers.swap(index, target);
+            }
+        });
+        self.status = self.modifier_status(id, "Reorder modifiers");
+    }
+
+    fn toggle_modifier(&mut self, index: usize) {
+        self.commit_pending_edits();
+        let Some(id) = self.selected_mesh() else {
+            return;
+        };
+        let Some((label, enabled)) = self
+            .scene
+            .get(id)
+            .and_then(|o| o.modifiers.get(index))
+            .map(|m| (m.kind.label(), m.enabled))
+        else {
+            return;
+        };
+        let action = format!(
+            "{} {label} modifier",
+            if enabled { "Disable" } else { "Enable" }
+        );
+        self.mutate(&action, |scene| {
+            if let Some(modifier) = scene.get_mut(id).and_then(|o| o.modifiers.get_mut(index)) {
+                modifier.enabled = !modifier.enabled;
+            }
+        });
+        self.status = self.modifier_status(id, &action);
+    }
+
+    /// Bakes the whole stack into the edited mesh, undoable.
+    fn apply_modifiers(&mut self) {
+        self.commit_pending_edits();
+        let Some(id) = self.selected_mesh() else {
+            return;
+        };
+        if self.scene.get(id).is_none_or(|o| o.modifiers.is_empty()) {
+            self.status = "No modifiers to apply".to_string();
+            return;
+        }
+        let before = self.scene.clone();
+        match self.scene.apply_modifiers(id) {
+            Ok(true) => {
+                self.record("Apply modifiers", before);
+                if self.mode == Mode::Edit {
+                    // Baked indices are new; the old selection
+                    // would point at unrelated elements.
+                    self.edit_selection.clear();
+                    self.touch_selection();
+                }
+                self.status = "Modifiers applied — baked into the mesh".to_string();
+            }
+            Ok(false) => self.status = "No modifiers to apply".to_string(),
+            Err(error) => {
+                self.status = format!("Apply failed: {error}");
+            }
+        }
+    }
+
+    // -- frame scene / evaluated cache -----------------------------
+
+    fn fresh_buffer_key(&mut self) -> u64 {
+        let key = self.next_buffer_key;
+        self.next_buffer_key += 1;
+        key
+    }
+
+    /// Builds this frame's draw list. Pristine primitives draw
+    /// from shared buffers; edited/modified objects draw their
+    /// evaluated mesh from the revision-keyed cache (the base
+    /// cage for the object being edited, with its selection
+    /// overlay). Unchanged objects are never re-evaluated.
+    pub fn frame_scene(&mut self) -> FrameScene {
+        let edit_id = if self.mode == Mode::Edit {
+            self.selected_mesh()
+        } else {
+            None
+        };
+        let visible = self.scene.visible_mesh_world_matrices();
+        let live: BTreeSet<ObjectId> = self.scene.objects().iter().map(|o| o.id).collect();
+        self.eval_cache.retain(|id, _| live.contains(id));
+        let mut objects = Vec::with_capacity(visible.len());
+        for (id, kind, model) in visible {
+            let Some(object) = self.scene.get(id) else {
+                continue;
+            };
+            let cage = edit_id == Some(id);
+            let needs_dynamic = cage || object.is_edited() || object.has_active_modifiers();
+            if !needs_dynamic {
+                objects.push(DrawObject {
+                    kind,
+                    model,
+                    selected: self.scene.selected == Some(id),
+                    mesh: None,
+                    local_center: Vec3::ZERO,
+                    half_extents: kind.half_extents(),
+                    overlay: None,
+                });
+                continue;
+            }
+            let stale = self
+                .eval_cache
+                .get(&id)
+                .is_none_or(|cached| cached.revision != self.revision || cached.edit_cage != cage);
+            if stale {
+                let entry = self.build_cached_mesh(id, kind, cage);
+                self.eval_cache.insert(id, entry);
+            }
+            let cached = self.eval_cache.get(&id).expect("just built");
+            let mesh = if cached.dynamic {
+                Some(DynamicMesh {
+                    key: cached.key,
+                    data: cached.data.clone(),
+                    edges: cached.edges.clone(),
+                })
+            } else {
+                None
+            };
+            let (local_center, half_extents) = (cached.center, cached.half);
+            let overlay = if cage {
+                Some(self.edit_overlay(id))
+            } else {
+                None
+            };
+            objects.push(DrawObject {
+                kind,
+                model,
+                selected: self.scene.selected == Some(id),
+                mesh,
+                local_center,
+                half_extents,
+                overlay,
+            });
+        }
+        FrameScene {
+            objects,
+            sun_visible: self.scene.sun_visible(),
+            shading: self.shading,
+        }
+    }
+
+    fn build_cached_mesh(&mut self, id: ObjectId, kind: PrimitiveKind, cage: bool) -> CachedMesh {
+        let object = self.scene.get(id).expect("visible mesh exists");
+        let (mesh, error, dynamic) = if cage {
+            // Edit mode draws the base cage selection indices
+            // refer to; modifiers preview in Object mode.
+            (
+                object
+                    .base_mesh()
+                    .unwrap_or_else(|| EditMesh::from_primitive(kind)),
+                None,
+                true,
+            )
+        } else {
+            match object.evaluated_mesh() {
+                Some(Ok(mesh)) => (mesh, None, true),
+                Some(Err(error)) => {
+                    if object.is_edited() {
+                        (
+                            object.base_mesh().unwrap_or_default(),
+                            Some(error.to_string()),
+                            true,
+                        )
+                    } else {
+                        // Pristine + broken stack: keep the smooth
+                        // shared primitive, report in the panels.
+                        (EditMesh::default(), Some(error.to_string()), false)
+                    }
+                }
+                None => (EditMesh::default(), None, false),
+            }
+        };
+        let (center, half) = mesh
+            .center_half_extents()
+            .map(|(center, half)| (center, half.max(Vec3::splat(0.01))))
+            .unwrap_or((Vec3::ZERO, kind.half_extents()));
+        let edges: Vec<(Vec3, Vec3)> = mesh
+            .edges()
+            .iter()
+            .map(|&(a, b)| (mesh.vertices[a as usize], mesh.vertices[b as usize]))
+            .collect();
+        CachedMesh {
+            revision: self.revision,
+            edit_cage: cage,
+            key: self.fresh_buffer_key(),
+            data: Arc::new(mesh.to_mesh_data()),
+            edges: Arc::new(edges),
+            center,
+            half,
+            vertex_count: mesh.vertices.len(),
+            face_count: mesh.faces.len(),
+            error,
+            dynamic,
+        }
+    }
+
+    /// Selection overlay for the edited object, cached by
+    /// (revision, selection version, select mode, object).
+    fn edit_overlay(&mut self, id: ObjectId) -> EditOverlay {
+        let stamp = (self.revision, self.selection_version, self.select_mode, id);
+        if let Some(cached) = &self.overlay_cache {
+            if cached.stamp == stamp {
+                return cached.overlay.clone();
+            }
+        }
+        let mesh = self
+            .scene
+            .get(id)
+            .and_then(|o| o.base_mesh())
+            .unwrap_or_default();
+        let key = self.fresh_buffer_key();
+        let overlay = build_overlay(&mesh, &self.edit_selection, self.select_mode, key);
+        self.overlay_cache = Some(CachedOverlay {
+            stamp,
+            overlay: overlay.clone(),
+        });
+        overlay
+    }
+
+    /// Modifier evaluation error for the panels, from the cache
+    /// the frame loop maintains. None until the first frame
+    /// after a change builds the entry.
+    fn evaluated_error(&self, id: ObjectId) -> Option<&str> {
+        self.eval_cache.get(&id).and_then(|c| c.error.as_deref())
+    }
+
     /// Closest pinch/wheel zoom may bring the eye to the orbit
     /// target: outside the selected object's bounding sphere
     /// (world AABB diagonal) plus a margin, so zooming in never
@@ -1371,6 +2469,11 @@ impl Editor {
     }
 
     fn add_primitive(&mut self, kind: PrimitiveKind) {
+        // Object actions leave edit mode first: the selection
+        // indices belong to the object being edited.
+        if self.mode == Mode::Edit {
+            self.exit_edit();
+        }
         self.commit_pending_edits();
         if self.mesh_count() >= forge_render::MAX_RENDERABLE_OBJECTS {
             self.status = format!(
@@ -1399,6 +2502,11 @@ impl Editor {
     }
 
     fn duplicate_selected(&mut self) {
+        // Object actions leave edit mode first: the selection
+        // indices belong to the object being edited.
+        if self.mode == Mode::Edit {
+            self.exit_edit();
+        }
         self.commit_pending_edits();
         let Some(id) = self.selected_mesh() else {
             return;
@@ -1433,6 +2541,11 @@ impl Editor {
     }
 
     fn delete_selected(&mut self) {
+        // Object actions leave edit mode first: the selection
+        // indices belong to the object being edited.
+        if self.mode == Mode::Edit {
+            self.exit_edit();
+        }
         self.commit_pending_edits();
         let Some(id) = self.selected_mesh() else {
             return;
@@ -1569,6 +2682,329 @@ fn truncate(text: &str, max_chars: usize) -> String {
 // into the local quaternion, then stored back as Euler), Scale
 // multiplies the local scale component.
 
+// -- edit-mode selection and operator helpers --------------------
+//
+// Pure functions over an EditMesh, shared by tap/box selection,
+// the operators, the redo panel, and the overlay builder, and
+// unit-tested directly.
+
+fn toggle<T: Ord>(set: &mut BTreeSet<T>, value: T) {
+    if !set.remove(&value) {
+        set.insert(value);
+    }
+}
+
+/// Vertices the selection means: the vertex set itself, edge
+/// endpoints, or face corners.
+fn derived_vertices(mesh: &EditMesh, selection: &EditSelection, mode: SelectMode) -> BTreeSet<u32> {
+    match mode {
+        SelectMode::Vertex => selection.vertices.clone(),
+        SelectMode::Edge => selection.edges.iter().flat_map(|&(a, b)| [a, b]).collect(),
+        SelectMode::Face => selection
+            .faces
+            .iter()
+            .filter_map(|&face| mesh.faces.get(face as usize))
+            .flat_map(|corners| corners.iter().copied())
+            .collect(),
+    }
+}
+
+/// Edges the selection means: the edge set itself, edges with
+/// both endpoints selected, or selected faces' boundary edges.
+fn derived_edges(
+    mesh: &EditMesh,
+    selection: &EditSelection,
+    mode: SelectMode,
+) -> BTreeSet<(u32, u32)> {
+    match mode {
+        SelectMode::Vertex => mesh
+            .edges()
+            .into_iter()
+            .filter(|&(a, b)| selection.vertices.contains(&a) && selection.vertices.contains(&b))
+            .collect(),
+        SelectMode::Edge => selection.edges.clone(),
+        SelectMode::Face => selection
+            .faces
+            .iter()
+            .filter_map(|&face| mesh.faces.get(face as usize))
+            .flat_map(|corners| {
+                (0..corners.len()).map(move |i| {
+                    let a = corners[i];
+                    let b = corners[(i + 1) % corners.len()];
+                    (a.min(b), a.max(b))
+                })
+            })
+            .collect(),
+    }
+}
+
+/// Faces the selection means: the face set itself, faces whose
+/// every corner is selected, or faces whose every boundary
+/// edge is selected.
+fn derived_faces(mesh: &EditMesh, selection: &EditSelection, mode: SelectMode) -> BTreeSet<u32> {
+    match mode {
+        SelectMode::Face => selection.faces.clone(),
+        SelectMode::Vertex => mesh
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, corners)| corners.iter().all(|v| selection.vertices.contains(v)))
+            .map(|(index, _)| index as u32)
+            .collect(),
+        SelectMode::Edge => mesh
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, corners)| {
+                (0..corners.len()).all(|i| {
+                    let a = corners[i];
+                    let b = corners[(i + 1) % corners.len()];
+                    selection.edges.contains(&(a.min(b), a.max(b)))
+                })
+            })
+            .map(|(index, _)| index as u32)
+            .collect(),
+    }
+}
+
+/// Converts the live selection set when the select mode
+/// switches, so the same region stays selected in the new
+/// element kind.
+fn convert_selection(
+    mesh: &EditMesh,
+    selection: &EditSelection,
+    from: SelectMode,
+    to: SelectMode,
+) -> EditSelection {
+    let mut converted = EditSelection::default();
+    match to {
+        SelectMode::Vertex => converted.vertices = derived_vertices(mesh, selection, from),
+        SelectMode::Edge => converted.edges = derived_edges(mesh, selection, from),
+        SelectMode::Face => converted.faces = derived_faces(mesh, selection, from),
+    }
+    converted
+}
+
+/// Edges Fill acts on: the selected edges, or existing mesh
+/// edges among the derived vertices (so selecting a hole's rim
+/// vertices in Vertex mode can fill it).
+fn fill_edges(
+    mesh: &EditMesh,
+    selection: &EditSelection,
+    mode: SelectMode,
+) -> BTreeSet<(u32, u32)> {
+    if mode == SelectMode::Edge {
+        return selection.edges.clone();
+    }
+    let vertices = derived_vertices(mesh, selection, mode);
+    mesh.edges()
+        .into_iter()
+        .filter(|&(a, b)| vertices.contains(&a) && vertices.contains(&b))
+        .collect()
+}
+
+/// What an operator leaves selected.
+enum OpOutcome {
+    Faces(Vec<u32>),
+    Vertices(Vec<u32>),
+    Cleared,
+}
+
+/// Runs one operator on `mesh` (core clone-commit: unchanged on
+/// error) and reports the resulting selection. Shared by the
+/// rail action and the redo panel amend, so both apply the
+/// identical operation to the identical selection.
+fn run_op_on_mesh(
+    mesh: &mut EditMesh,
+    kind: OpKind,
+    value: f32,
+    cuts: u32,
+    selection: &EditSelection,
+    mode: SelectMode,
+) -> Result<OpOutcome, forge_core::EditError> {
+    match kind {
+        OpKind::Extrude => {
+            let faces: Vec<u32> = derived_faces(mesh, selection, mode).into_iter().collect();
+            mesh.extrude_faces(&faces, value).map(OpOutcome::Faces)
+        }
+        OpKind::Inset => {
+            let faces: Vec<u32> = derived_faces(mesh, selection, mode).into_iter().collect();
+            mesh.inset_faces(&faces, value).map(OpOutcome::Faces)
+        }
+        OpKind::Bevel => {
+            let edges: Vec<(u32, u32)> = derived_edges(mesh, selection, mode).into_iter().collect();
+            mesh.bevel_edges(&edges, value).map(OpOutcome::Faces)
+        }
+        OpKind::LoopCut => {
+            let edges = derived_edges(mesh, selection, mode);
+            let edge = edges
+                .iter()
+                .next()
+                .copied()
+                .ok_or(forge_core::EditError::Unsupported(
+                    "loop cut needs exactly one selected edge".to_string(),
+                ))?;
+            if edges.len() != 1 {
+                return Err(forge_core::EditError::Unsupported(
+                    "loop cut needs exactly one selected edge".to_string(),
+                ));
+            }
+            mesh.loop_cut(edge, cuts, value).map(OpOutcome::Vertices)
+        }
+        OpKind::Merge => {
+            let vertices: Vec<u32> = derived_vertices(mesh, selection, mode)
+                .into_iter()
+                .collect();
+            mesh.merge_vertices(&vertices, MergeMode::Center)?;
+            // Merge compacts indices; the old selection would
+            // point at unrelated vertices.
+            Ok(OpOutcome::Cleared)
+        }
+        OpKind::Fill => {
+            let edges: Vec<(u32, u32)> = fill_edges(mesh, selection, mode).into_iter().collect();
+            mesh.fill(&edges).map(|face| OpOutcome::Faces(vec![face]))
+        }
+        OpKind::Delete => {
+            match mode {
+                SelectMode::Vertex => {
+                    let vertices: Vec<u32> = selection.vertices.iter().copied().collect();
+                    mesh.delete_vertices(&vertices)?;
+                }
+                SelectMode::Edge => {
+                    let edges: Vec<(u32, u32)> = selection.edges.iter().copied().collect();
+                    mesh.delete_edges(&edges)?;
+                }
+                SelectMode::Face => {
+                    let faces: Vec<u32> = selection.faces.iter().copied().collect();
+                    mesh.delete_faces(&faces)?;
+                }
+            }
+            Ok(OpOutcome::Cleared)
+        }
+    }
+}
+
+/// Nearest projected candidate within `threshold` points of the
+/// tap, if any.
+fn nearest_candidate(candidates: &[(u32, Pos2)], tap: Pos2, threshold: f32) -> Option<u32> {
+    candidates
+        .iter()
+        .map(|&(index, screen)| (index, (screen - tap).length()))
+        .filter(|&(_, distance)| distance <= threshold)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
+}
+
+/// Nearest projected edge segment within `threshold` points.
+fn nearest_edge_candidate(
+    candidates: &[((u32, u32), Pos2, Pos2)],
+    tap: Pos2,
+    threshold: f32,
+) -> Option<(u32, u32)> {
+    candidates
+        .iter()
+        .map(|&(edge, a, b)| (edge, segment_distance(a, b, tap)))
+        .filter(|&(_, distance)| distance <= threshold)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(edge, _)| edge)
+}
+
+/// Ray-triangle intersection (Möller–Trumbore, double-sided so
+/// a plane picks from behind too). Returns the distance along
+/// `dir`, which need not be normalized.
+fn ray_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let edge1 = b - a;
+    let edge2 = c - a;
+    let p = dir.cross(edge2);
+    let determinant = edge1.dot(p);
+    if determinant.abs() < 1e-9 {
+        return None;
+    }
+    let inverse = 1.0 / determinant;
+    let t_vec = origin - a;
+    let u = t_vec.dot(p) * inverse;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = t_vec.cross(edge1);
+    let v = dir.dot(q) * inverse;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let t = edge2.dot(q) * inverse;
+    if t > 1e-6 {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+/// Nearest face under a local-space ray, fan-triangulated the
+/// same way the renderer draws it, with the local hit point.
+fn pick_face(mesh: &EditMesh, origin: Vec3, dir: Vec3) -> Option<(u32, Vec3)> {
+    let mut best: Option<(f32, u32)> = None;
+    for (index, corners) in mesh.faces.iter().enumerate() {
+        for i in 1..corners.len().saturating_sub(1) {
+            let a = mesh.vertices[corners[0] as usize];
+            let b = mesh.vertices[corners[i] as usize];
+            let c = mesh.vertices[corners[i + 1] as usize];
+            if let Some(t) = ray_triangle(origin, dir, a, b, c) {
+                if best.is_none_or(|(best_t, _)| t < best_t) {
+                    best = Some((t, index as u32));
+                }
+            }
+        }
+    }
+    best.map(|(t, face)| (face, origin + dir * t))
+}
+
+/// Renderer overlay geometry for a selection: selected faces
+/// tinted (Face mode), selected edges orange (derived in the
+/// other modes so the region boundary reads), selected
+/// vertices as points (derived likewise).
+fn build_overlay(
+    mesh: &EditMesh,
+    selection: &EditSelection,
+    mode: SelectMode,
+    key: u64,
+) -> EditOverlay {
+    let mut faces = MeshData::default();
+    if mode == SelectMode::Face {
+        for &face in &selection.faces {
+            let Some(corners) = mesh.faces.get(face as usize) else {
+                continue;
+            };
+            let normal = mesh.face_normal(face as usize);
+            let base = faces.positions.len() as u32;
+            for &vertex in corners {
+                faces.positions.push(mesh.vertices[vertex as usize]);
+                faces.normals.push(normal);
+            }
+            for i in 1..corners.len() as u32 - 1 {
+                faces
+                    .indices
+                    .extend_from_slice(&[base, base + i, base + i + 1]);
+            }
+        }
+    }
+    let edges: Vec<(Vec3, Vec3)> = derived_edges(mesh, selection, mode)
+        .iter()
+        .filter(|&&(a, b)| (a as usize) < mesh.vertices.len() && (b as usize) < mesh.vertices.len())
+        .map(|&(a, b)| (mesh.vertices[a as usize], mesh.vertices[b as usize]))
+        .collect();
+    let vertices: Vec<Vec3> = derived_vertices(mesh, selection, mode)
+        .iter()
+        .filter(|&&v| (v as usize) < mesh.vertices.len())
+        .map(|&v| mesh.vertices[v as usize])
+        .collect();
+    EditOverlay {
+        key,
+        faces: Arc::new(faces),
+        edges: Arc::new(edges),
+        vertices: Arc::new(vertices),
+    }
+}
+
 struct GizmoGeom {
     id: ObjectId,
     center: Pos2,
@@ -1594,12 +3030,35 @@ impl Editor {
         ))
     }
 
+    /// The transform tool the gizmo serves in the current mode.
+    fn active_tool(&self) -> Tool {
+        match self.mode {
+            Mode::Object => self.tool,
+            Mode::Edit => self.edit_tool.to_tool(),
+        }
+    }
+
     /// World-space direction of each gizmo axis for the active
     /// tool (see the module comment above for the formulas).
+    /// Edit-mode Rotate/Scale axes are the mesh's local axes in
+    /// world space, because the core operators rotate/scale
+    /// vertices around a local axis; Move stays world-aligned
+    /// and converts the delta back to local space on drag.
     fn gizmo_axis_world(&self, id: ObjectId) -> [Vec3; 3] {
         let unit = [Vec3::X, Vec3::Y, Vec3::Z];
-        match self.tool {
+        match self.active_tool() {
             Tool::Scale => {
+                let world = self.scene.world_matrix(id);
+                unit.map(|axis| {
+                    let dir = world.transform_vector3(axis);
+                    if dir.length() > 1e-6 {
+                        dir.normalize()
+                    } else {
+                        axis
+                    }
+                })
+            }
+            Tool::Rotate if self.mode == Mode::Edit => {
                 let world = self.scene.world_matrix(id);
                 unit.map(|axis| {
                     let dir = world.transform_vector3(axis);
@@ -1641,14 +3100,32 @@ impl Editor {
     /// selected object gets no gizmo: dragging an invisible
     /// object is never what the user meant.
     fn gizmo_geom(&self) -> Option<GizmoGeom> {
-        if !self.tool.is_transform() {
+        if !self.active_tool().is_transform() {
             return None;
         }
         let id = self.selected_mesh()?;
         if !self.scene.effectively_visible(id) {
             return None;
         }
-        let origin = self.scene.world_location(id);
+        // Object mode: the object origin. Edit mode: the
+        // selection centroid, and no gizmo without a selection
+        // (dragging nothing is never what the user meant).
+        let origin = if self.mode == Mode::Edit {
+            let (_, mesh) = self.edit_mesh()?;
+            let vertices = derived_vertices(&mesh, &self.edit_selection, self.select_mode);
+            if vertices.is_empty() {
+                return None;
+            }
+            let centroid = vertices
+                .iter()
+                .filter(|&&v| (v as usize) < mesh.vertices.len())
+                .map(|&v| mesh.vertices[v as usize])
+                .sum::<Vec3>()
+                / vertices.len() as f32;
+            self.scene.world_matrix(id).transform_point3(centroid)
+        } else {
+            self.scene.world_location(id)
+        };
         let center = self.project_to_screen(origin)?;
         // Points per world unit at this depth, measured along the
         // camera-right direction (perpendicular to the view, so it
@@ -1670,7 +3147,7 @@ impl Editor {
         }
         let mut rings: [Vec<Pos2>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut ring_front: [Vec<bool>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        if self.tool == Tool::Rotate {
+        if self.active_tool() == Tool::Rotate {
             let (_, _, forward) = self.camera.basis();
             for axis in 0..3 {
                 let a = axis_world[axis];
@@ -1711,7 +3188,7 @@ impl Editor {
         };
         let mut best: Option<(usize, f32)> = None;
         for axis in 0..3 {
-            let distance = if self.tool == Tool::Rotate {
+            let distance = if self.active_tool() == Tool::Rotate {
                 ring_distance(&geom.rings[axis], pos)
             } else {
                 let screen_len = (geom.ends[axis] - geom.center).length();
@@ -1737,9 +3214,19 @@ impl Editor {
             vec2(1.0, 0.0)
         };
         let (_, _, forward) = self.camera.basis();
+        let edit_vertices = if self.mode == Mode::Edit {
+            match self.edit_mesh() {
+                Some((_, mesh)) => derived_vertices(&mesh, &self.edit_selection, self.select_mode)
+                    .into_iter()
+                    .collect(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         self.gizmo_drag = Some(GizmoDrag {
             id: geom.id,
-            tool: self.tool,
+            tool: self.active_tool(),
             axis,
             start_scene: self.scene.clone(),
             start_pos: pos,
@@ -1752,15 +3239,25 @@ impl Editor {
             } else {
                 -1.0
             },
-            value: if self.tool == Tool::Scale { 1.0 } else { 0.0 },
-            start_scale: self
-                .scene
-                .get(geom.id)
-                .map(|o| o.transform.scale[axis])
-                .unwrap_or(1.0),
+            value: if self.active_tool() == Tool::Scale {
+                1.0
+            } else {
+                0.0
+            },
+            start_scale: if self.mode == Mode::Edit {
+                1.0
+            } else {
+                self.scene
+                    .get(geom.id)
+                    .map(|o| o.transform.scale[axis])
+                    .unwrap_or(1.0)
+            },
+            axis_world: geom.axis_world[axis],
+            edit_vertices,
         });
         // A new drag replaces any stale redo panel.
         self.redo_panel = None;
+        self.op_redo = None;
         true
     }
 
@@ -1802,9 +3299,47 @@ impl Editor {
             _ => drag.value,
         };
         let (id, tool, axis, value) = (drag.id, drag.tool, drag.axis, drag.value);
+        let axis_world = drag.axis_world;
+        let edit_vertices = drag.edit_vertices.clone();
         let base = drag.start_scene.clone();
         self.scene = base.clone();
-        apply_gizmo_value(&mut self.scene, &base, id, tool, axis, value);
+        if edit_vertices.is_empty() {
+            apply_gizmo_value(&mut self.scene, &base, id, tool, axis, value);
+        } else {
+            // Edit mode: the same drag value drives the core
+            // vertex operators on the base mesh, recomputed from
+            // the drag-start snapshot so wiggling back restores
+            // the exact original vertices.
+            let unit = [Vec3::X, Vec3::Y, Vec3::Z][axis];
+            let inverse = self.scene.world_matrix(id).inverse();
+            let applied = (|| -> Option<()> {
+                let mesh = self.scene.ensure_editable(id)?;
+                let result = match tool {
+                    Tool::Move => {
+                        let world_delta = axis_world * value;
+                        let local_delta = inverse.transform_vector3(world_delta);
+                        if !local_delta.is_finite() {
+                            return None;
+                        }
+                        mesh.move_vertices(&edit_vertices, local_delta)
+                    }
+                    Tool::Rotate => mesh.rotate_vertices(&edit_vertices, unit, value),
+                    Tool::Scale => {
+                        let mut factors = Vec3::ONE;
+                        factors[axis] = value;
+                        mesh.scale_vertices(&edit_vertices, factors)
+                    }
+                    _ => return None,
+                };
+                result.ok()
+            })();
+            if applied.is_none() {
+                self.scene = base;
+            }
+            // Live vertex movement rebuilds the dynamic buffer
+            // each drag frame; unchanged frames never do.
+            self.revision += 1;
+        }
     }
 
     /// Ends a gizmo drag: one history entry plus the redo panel,
@@ -1819,6 +3354,7 @@ impl Editor {
         };
         if !changed {
             self.scene = drag.start_scene;
+            self.revision += 1;
             return;
         }
         let name = self
@@ -1832,15 +3368,25 @@ impl Editor {
             Tool::Scale => "Scale",
             _ => "Transform",
         };
-        self.record(&format!("{verb} {name}"), drag.start_scene.clone());
-        // record() clears the redo panel; set this drag's after it.
-        self.redo_panel = Some(RedoPanel {
-            id: drag.id,
-            tool: drag.tool,
-            axis: drag.axis,
-            value: drag.value,
-            base_scene: drag.start_scene,
-        });
+        if drag.edit_vertices.is_empty() {
+            self.record(&format!("{verb} {name}"), drag.start_scene.clone());
+            // record() clears the redo panel; set this drag's after it.
+            self.redo_panel = Some(RedoPanel {
+                id: drag.id,
+                tool: drag.tool,
+                axis: drag.axis,
+                value: drag.value,
+                base_scene: drag.start_scene,
+            });
+        } else {
+            // Vertex drags record like operators; the numeric
+            // redo panel is for object transforms and operators.
+            self.record(
+                &format!("{verb} {} on {name}", self.select_mode.label()),
+                drag.start_scene,
+            );
+            self.status = format!("{verb} {} done", self.select_mode.label());
+        }
     }
 
     /// A second finger or a cancelled touch abandons the drag and
@@ -1848,6 +3394,7 @@ impl Editor {
     pub fn gizmo_cancel(&mut self) {
         if let Some(drag) = self.gizmo_drag.take() {
             self.scene = drag.start_scene;
+            self.revision += 1;
         }
     }
 
@@ -1879,6 +3426,7 @@ impl Editor {
         }
         let after = self.scene.clone();
         self.history.amend_last_after(after);
+        self.revision += 1;
         self.unsaved = true;
         self.mark_dirty();
     }
@@ -2009,6 +3557,7 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
             match panel {
                 RightPanel::Tree => tree_panel(ui, editor),
                 RightPanel::Props => props_panel(ui, editor),
+                RightPanel::Mods => mods_panel(ui, editor),
                 RightPanel::Files => files_panel(ui, editor),
             }
         }
@@ -2016,6 +3565,7 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     });
     // Floating panels after the layout, back to front.
     redo_panel(ctx, editor);
+    op_redo_panel(ctx, editor);
     if editor.show_add {
         add_panel(ctx, editor);
     }
@@ -2055,9 +3605,11 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                         .color(TEXT),
                 );
                 ui.add_space(10.0);
-                // Mode label. Only Object mode exists in Phase 1A,
-                // so this is text, not a dead dropdown.
-                let (mode_rect, _) = ui.allocate_exact_size(vec2(132.0, 38.0), Sense::hover());
+                // Mode pill: Object / Edit segmented toggle,
+                // same fixed slot the Phase 1 label held. Edit
+                // dims when no mesh is selected (Camera/Sun) but
+                // still answers with why, never a dead button.
+                let (mode_rect, _) = ui.allocate_exact_size(vec2(204.0, 54.0), Sense::hover());
                 ui.painter()
                     .rect_filled(mode_rect, egui::CornerRadius::same(9), PANEL);
                 ui.painter().rect_stroke(
@@ -2066,18 +3618,42 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     Stroke::new(1.0, LINE),
                     StrokeKind::Inside,
                 );
-                ui.painter().circle_filled(
-                    pos2(mode_rect.left() + 16.0, mode_rect.center().y),
-                    4.5,
-                    ORANGE,
-                );
-                ui.painter().text(
-                    pos2(mode_rect.left() + 30.0, mode_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    "Object Mode",
-                    FontId::proportional(14.5),
-                    TEXT,
-                );
+                let mesh_selected = editor.selected_mesh().is_some();
+                for (i, (label, mode)) in [("Object", Mode::Object), ("Edit", Mode::Edit)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let half = Rect::from_min_size(
+                        pos2(
+                            mode_rect.left() + 3.0 + i as f32 * 100.0,
+                            mode_rect.top() + 3.0,
+                        ),
+                        vec2(98.0, 48.0),
+                    );
+                    let response = ui.interact(half, ui.scope_id().with(label), Sense::click());
+                    let active = editor.mode == mode;
+                    let enabled = mode == Mode::Object || mesh_selected || active;
+                    if active {
+                        ui.painter()
+                            .rect_filled(half, egui::CornerRadius::same(7), ORANGE);
+                    }
+                    ui.painter().text(
+                        half.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(14.5),
+                        if active {
+                            Color32::from_rgb(0x1C, 0x12, 0x06)
+                        } else if enabled {
+                            TEXT
+                        } else {
+                            LINE
+                        },
+                    );
+                    if response.clicked() {
+                        editor.set_mode(mode);
+                    }
+                }
                 ui.add_space(12.0);
                 // Undo/redo dim honestly when there is nothing to
                 // undo or redo; the tap then does nothing.
@@ -2278,6 +3854,55 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             let mesh_selected = editor.selected_mesh().is_some();
             ui.horizontal_centered(|ui| {
                 ui.add_space(12.0);
+                if editor.mode == Mode::Edit {
+                    // Edit context strip, same fixed slot:
+                    // element kind, select all/none, box toggle.
+                    for (label, mode) in [
+                        ("Vertex", SelectMode::Vertex),
+                        ("Edge", SelectMode::Edge),
+                        ("Face", SelectMode::Face),
+                    ] {
+                        if button(ui, label, 88.0, true, editor.select_mode == mode).clicked() {
+                            editor.set_select_mode(mode);
+                        }
+                        ui.add_space(2.0);
+                    }
+                    if button(ui, "All", 72.0, true, false).clicked() {
+                        editor.select_all_elements();
+                    }
+                    ui.add_space(2.0);
+                    if button(ui, "None", 76.0, true, false).clicked() {
+                        editor.select_no_elements();
+                    }
+                    ui.add_space(2.0);
+                    if button(ui, "Box", 76.0, true, editor.box_select).clicked() {
+                        editor.box_select = !editor.box_select;
+                        editor.box_cancel();
+                        editor.status = if editor.box_select {
+                            "Box select on — drag a rectangle (selects through the mesh)"
+                                .to_string()
+                        } else {
+                            "Box select off — drag orbits".to_string()
+                        };
+                    }
+                    ui.add_space(12.0);
+                    let name = editor
+                        .scene
+                        .selected_object()
+                        .map(|o| o.name.clone())
+                        .unwrap_or_default();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}",
+                            truncate(&name, 16),
+                            editor.selection_status()
+                        ))
+                        .size(14.5)
+                        .strong()
+                        .color(TEXT),
+                    );
+                    return;
+                }
                 if button(ui, "+ Add", 96.0, true, editor.show_add).clicked() {
                     editor.show_add = !editor.show_add;
                 }
@@ -2329,6 +3954,60 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
             let rect = ui.max_rect();
             ui.painter()
                 .vline(rect.right(), rect.y_range(), Stroke::new(1.0, LINE));
+            if editor.mode == Mode::Edit {
+                // Eleven compact 76x50 tiles with 3pt gaps:
+                // 580pt inside the 594pt center height. Select
+                // and the gizmo tools are persistent; the mesh
+                // operators run on tap and open the redo panel.
+                ui.add_space(6.0);
+                for (tool, label, icon) in [
+                    (EditTool::Select, "Select", Icon::Cursor),
+                    (EditTool::Move, "Move", Icon::Move),
+                    (EditTool::Rotate, "Rotate", Icon::Rotate),
+                    (EditTool::Scale, "Scale", Icon::Scale),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        if edit_tile(ui, label, icon, editor.edit_tool == tool).clicked() {
+                            editor.edit_tool = tool;
+                            if tool != EditTool::Select {
+                                // Box select only owns drags in
+                                // Select; never leave it armed
+                                // behind a gizmo tool.
+                                editor.box_select = false;
+                                editor.box_cancel();
+                            }
+                            if tool != EditTool::Select
+                                && editor.edit_selection.count(editor.select_mode) == 0
+                            {
+                                editor.status = format!(
+                                    "Select {} first, then drag the gizmo",
+                                    editor.select_mode.label()
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+                for (op, label, icon) in [
+                    (OpKind::Extrude, "Extrude", Icon::Extrude),
+                    (OpKind::Inset, "Inset", Icon::Inset),
+                    (OpKind::Bevel, "Bevel", Icon::Bevel),
+                    (OpKind::LoopCut, "Loop Cut", Icon::LoopCut),
+                    (OpKind::Merge, "Merge", Icon::Merge),
+                    (OpKind::Fill, "Fill", Icon::Fill),
+                    (OpKind::Delete, "Delete", Icon::Delete),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.0);
+                        if edit_tile(ui, label, icon, false).clicked() {
+                            editor.run_op(op);
+                        }
+                    });
+                    ui.add_space(3.0);
+                }
+                return;
+            }
             // Six 76x72 tiles with 8pt gaps: 472pt, inside the
             // 594pt center height of the design space.
             ui.add_space(12.0);
@@ -2369,6 +4048,7 @@ fn right_rail(ui: &mut egui::Ui, editor: &mut Editor) {
             for (panel, label, icon) in [
                 (RightPanel::Tree, "Tree", Icon::Tree),
                 (RightPanel::Props, "Props", Icon::Props),
+                (RightPanel::Mods, "Mods", Icon::Mods),
                 (RightPanel::Files, "Files", Icon::Files),
             ] {
                 let active = editor.panel == Some(panel);
@@ -2481,6 +4161,12 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                             },
                         );
                         if response.clicked() {
+                            editor.commit_pending_edits();
+                            if editor.mode == Mode::Edit && editor.scene.selected != Some(id) {
+                                // One object edits at a time;
+                                // picking another leaves edit mode.
+                                editor.exit_edit();
+                            }
                             editor.scene.selected = Some(id);
                         }
                         if has_eye {
@@ -2542,6 +4228,51 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                                 .size(12.5)
                                 .color(MUTED),
                         );
+                        // Edit-mode state, honest about what
+                        // export carries: OBJ/GLB the real shape,
+                        // Roblox the primitive Part placeholder.
+                        let object = editor.scene.get(id).expect("selected exists");
+                        if let Some(mesh) = &object.edited_mesh {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Edited mesh · {} verts · {} faces",
+                                    mesh.vertices.len(),
+                                    mesh.faces.len()
+                                ))
+                                .size(12.5)
+                                .color(MUTED),
+                            );
+                        }
+                        if !object.modifiers.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} modifier{} (Mods panel)",
+                                    object.modifiers.len(),
+                                    if object.modifiers.len() == 1 { "" } else { "s" }
+                                ))
+                                .size(12.5)
+                                .color(MUTED),
+                            );
+                        }
+                        if object.is_edited() || object.has_active_modifiers() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Roblox export keeps the Part placeholder; \
+                                     OBJ/GLB carry the real shape.",
+                                )
+                                .size(12.0)
+                                .color(MUTED),
+                            );
+                        }
+                        if let Some(error) = editor.evaluated_error(id) {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Modifiers do not evaluate: {error}"
+                                ))
+                                .size(12.5)
+                                .color(ORANGE),
+                            );
+                        }
                         ui.add_space(6.0);
                         name_editor(ui, editor, id);
                         ui.add_space(10.0);
@@ -2585,6 +4316,430 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     }
                 }
             });
+        });
+}
+
+/// Modifier stack panel (right rail Mods): add, reorder,
+/// enable, remove, edit parameters, apply. Every change is one
+/// undo entry; parameter drags use the same pending-snapshot
+/// pattern as Properties transforms, and the viewport updates
+/// live through the revision-keyed evaluated cache.
+fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
+    egui::Panel::right("ainforge_mods")
+        .exact_size(252.0)
+        .resizable(false)
+        .frame(Frame::new().fill(BG).inner_margin(14.0))
+        .show(ui, |ui| {
+            panel_title(ui, "Modifiers");
+            let Some(id) = editor.selected_mesh() else {
+                ui.label(
+                    egui::RichText::new(
+                        "Select a mesh object to add modifiers. \\
+                         Camera and Sun have none.",
+                    )
+                    .color(MUTED),
+                );
+                return;
+            };
+            if editor.pending_edit_for.is_some_and(|other| other != id) {
+                editor.commit_pending_edits();
+            }
+            let name = editor
+                .scene
+                .get(id)
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            ui.label(
+                egui::RichText::new(truncate(&name, 26))
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            if editor.mode == Mode::Edit {
+                ui.label(
+                    egui::RichText::new(
+                        "Edit mode shows the base mesh; modifiers \\
+                         preview in Object Mode.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+            }
+            if let Some(error) = editor.evaluated_error(id) {
+                ui.label(
+                    egui::RichText::new(format!("Does not evaluate: {error}"))
+                        .size(12.5)
+                        .color(ORANGE),
+                );
+            } else if let Some(cached) = editor.eval_cache.get(&id) {
+                if !cached.edit_cage && cached.dynamic {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Evaluated: {} verts · {} faces",
+                            cached.vertex_count, cached.face_count
+                        ))
+                        .size(12.5)
+                        .color(MUTED),
+                    );
+                }
+            }
+            ui.add_space(10.0);
+
+            // Deferred actions: buttons inside the scroll area
+            // record intent, applied after it so parameter
+            // widgets and stack mutations never borrow-fight.
+            enum ModAction {
+                Add(Modifier),
+                Remove(usize),
+                Move(usize, isize),
+                Toggle(usize),
+                CycleAxis(usize),
+                ToggleMerge(usize),
+                ToggleClip(usize),
+                CycleLevels(usize),
+                Apply,
+            }
+            let mut action: Option<ModAction> = None;
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label(egui::RichText::new("Add modifier").color(MUTED).size(13.0));
+                ui.add_space(4.0);
+                let at_cap = editor
+                    .scene
+                    .get(id)
+                    .is_some_and(|o| o.modifiers.len() >= 16);
+                for row in [
+                    [
+                        ("Mirror", Modifier::mirror(Axis::X)),
+                        ("Array", Modifier::array(3, Vec3::new(2.2, 0.0, 0.0))),
+                    ],
+                    [
+                        ("Subdivide", Modifier::subdivide(1)),
+                        ("Solidify", Modifier::solidify(0.1)),
+                    ],
+                ] {
+                    ui.horizontal(|ui| {
+                        for (label, modifier) in row {
+                            if button(ui, label, 108.0, !at_cap, false).clicked() && !at_cap {
+                                action = Some(ModAction::Add(modifier));
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+                if at_cap {
+                    ui.label(
+                        egui::RichText::new("Modifier limit reached (16 per object)")
+                            .size(12.5)
+                            .color(ORANGE),
+                    );
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                let stack: Vec<Modifier> = editor
+                    .scene
+                    .get(id)
+                    .map(|o| o.modifiers.clone())
+                    .unwrap_or_default();
+                if stack.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No modifiers yet. The base mesh stays \\
+                             untouched until you apply the stack.",
+                        )
+                        .color(MUTED),
+                    );
+                }
+
+                // Snapshot before any parameter widget can mutate
+                // the scene, only while interacting (same rule
+                // as the Properties transform editor).
+                let interacting = ui.input(|input| input.pointer.any_down())
+                    || ui.ctx().memory(|memory| memory.focused().is_some());
+                let frame_before = if interacting || editor.pending_edit.is_some() {
+                    Some(editor.scene.clone())
+                } else {
+                    None
+                };
+                let mut edit_started = false;
+                let mut edit_changed = false;
+                let mut edit_ended = false;
+
+                for (index, modifier) in stack.iter().enumerate() {
+                    // Header: kind label + viewport enable toggle.
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(140.0, 48.0), Sense::hover());
+                        ui.painter().text(
+                            pos2(rect.left() + 2.0, rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{}. {}", index + 1, modifier.kind.label()),
+                            FontId::proportional(15.0),
+                            if modifier.enabled { TEXT } else { MUTED },
+                        );
+                        if button(
+                            ui,
+                            if modifier.enabled { "On" } else { "Off" },
+                            76.0,
+                            true,
+                            modifier.enabled,
+                        )
+                        .clicked()
+                        {
+                            action = Some(ModAction::Toggle(index));
+                        }
+                    });
+
+                    // Parameters. Cycle/toggle buttons defer to
+                    // recorded actions; numeric DragValues mutate
+                    // live under the pending snapshot.
+                    match modifier.kind {
+                        ModifierKind::Mirror { axis, merge, clip } => {
+                            ui.horizontal(|ui| {
+                                if button(
+                                    ui,
+                                    &format!("Axis: {}", axis.label()),
+                                    108.0,
+                                    true,
+                                    false,
+                                )
+                                .clicked()
+                                {
+                                    action = Some(ModAction::CycleAxis(index));
+                                }
+                                if button(ui, "Merge", 108.0, true, merge).clicked() {
+                                    action = Some(ModAction::ToggleMerge(index));
+                                }
+                            });
+                            ui.add_space(4.0);
+                            if button(ui, "Clip", 108.0, true, clip).clicked() {
+                                action = Some(ModAction::ToggleClip(index));
+                            }
+                        }
+                        ModifierKind::Array { .. } | ModifierKind::Solidify { .. } => {
+                            if let Some(object) = editor.scene.get_mut(id) {
+                                if let Some(live) = object.modifiers.get_mut(index) {
+                                    match &mut live.kind {
+                                        ModifierKind::Array { count, offset } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Count")
+                                                        .color(MUTED)
+                                                        .size(13.0),
+                                                );
+                                                let mut shown = *count as i64;
+                                                let response = ui.add_sized(
+                                                    [132.0, 48.0],
+                                                    egui::DragValue::new(&mut shown)
+                                                        .speed(0.1)
+                                                        .range(1..=128),
+                                                );
+                                                if response.changed() {
+                                                    *count = shown.clamp(1, 128) as u32;
+                                                }
+                                                edit_started |= response.drag_started();
+                                                edit_changed |= response.changed();
+                                                edit_ended |= response.drag_stopped()
+                                                    || response.lost_focus();
+                                            });
+                                            for axis in 0..3 {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(AXIS_NAMES[axis])
+                                                            .strong()
+                                                            .color(AXIS_COLORS[axis]),
+                                                    );
+                                                    let range = wide_range(offset[axis], 100.0);
+                                                    let response = ui.add_sized(
+                                                        [168.0, 48.0],
+                                                        egui::DragValue::new(&mut offset[axis])
+                                                            .speed(0.05)
+                                                            .fixed_decimals(2)
+                                                            .range(range),
+                                                    );
+                                                    edit_started |= response.drag_started();
+                                                    edit_changed |= response.changed();
+                                                    edit_ended |= response.drag_stopped()
+                                                        || response.lost_focus();
+                                                });
+                                            }
+                                        }
+                                        ModifierKind::Solidify { thickness } => {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Thick")
+                                                        .color(MUTED)
+                                                        .size(13.0),
+                                                );
+                                                let range = wide_range(*thickness, 2.0);
+                                                let response = ui.add_sized(
+                                                    [132.0, 48.0],
+                                                    egui::DragValue::new(thickness)
+                                                        .speed(0.01)
+                                                        .fixed_decimals(2)
+                                                        .range(range),
+                                                );
+                                                if response.changed() && *thickness == 0.0 {
+                                                    // Zero thickness does
+                                                    // not evaluate; nudge
+                                                    // to the smallest step.
+                                                    *thickness = 0.01;
+                                                }
+                                                edit_started |= response.drag_started();
+                                                edit_changed |= response.changed();
+                                                edit_ended |= response.drag_stopped()
+                                                    || response.lost_focus();
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        ModifierKind::Subdivide { levels } => {
+                            if button(ui, &format!("Levels: {levels}"), 140.0, true, false)
+                                .clicked()
+                            {
+                                action = Some(ModAction::CycleLevels(index));
+                            }
+                            ui.label(
+                                egui::RichText::new("Catmull-Clark, 1 or 2 levels")
+                                    .size(12.0)
+                                    .color(MUTED),
+                            );
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let can_up = index > 0;
+                        let can_down = index + 1 < stack.len();
+                        if button(ui, "Up", 64.0, can_up, false).clicked() && can_up {
+                            action = Some(ModAction::Move(index, -1));
+                        }
+                        if button(ui, "Down", 64.0, can_down, false).clicked() && can_down {
+                            action = Some(ModAction::Move(index, 1));
+                        }
+                        if button(ui, "Remove", 80.0, true, false).clicked() {
+                            action = Some(ModAction::Remove(index));
+                        }
+                    });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+                }
+
+                if (edit_started || edit_changed) && editor.pending_edit.is_none() {
+                    editor.pending_edit = frame_before;
+                    editor.pending_edit_for = Some(id);
+                    editor.pending_label = "Edit modifier".to_string();
+                }
+                if edit_changed {
+                    editor.pending_edit_changed = true;
+                    // Live viewport update through the cache.
+                    editor.revision += 1;
+                    editor.status = editor.modifier_status(id, "Edit modifier");
+                }
+                if edit_ended {
+                    if let Some(before) = editor.pending_edit.take() {
+                        if editor.pending_edit_changed {
+                            let label = editor.pending_label.clone();
+                            editor.record(&label, before);
+                        }
+                    }
+                    editor.pending_edit_changed = false;
+                    editor.pending_edit_for = None;
+                }
+
+                let has_stack = !stack.is_empty();
+                if button(
+                    ui,
+                    "Apply all modifiers",
+                    ui.available_width(),
+                    has_stack,
+                    false,
+                )
+                .clicked()
+                    && has_stack
+                {
+                    action = Some(ModAction::Apply);
+                }
+                if has_stack {
+                    ui.label(
+                        egui::RichText::new(
+                            "Apply bakes the stack into the mesh. \\
+                             Undo brings the stack back.",
+                        )
+                        .size(12.0)
+                        .color(MUTED),
+                    );
+                }
+            });
+
+            match action {
+                Some(ModAction::Add(modifier)) => editor.add_modifier(modifier),
+                Some(ModAction::Remove(index)) => editor.remove_modifier(index),
+                Some(ModAction::Move(index, delta)) => editor.move_modifier(index, delta),
+                Some(ModAction::Toggle(index)) => editor.toggle_modifier(index),
+                Some(ModAction::Apply) => editor.apply_modifiers(),
+                Some(ModAction::CycleAxis(index)) => {
+                    editor.commit_pending_edits();
+                    editor.mutate("Edit modifier", |scene| {
+                        if let Some(ModifierKind::Mirror { axis, .. }) = scene
+                            .get_mut(id)
+                            .and_then(|o| o.modifiers.get_mut(index))
+                            .map(|m| &mut m.kind)
+                        {
+                            *axis = match axis {
+                                Axis::X => Axis::Y,
+                                Axis::Y => Axis::Z,
+                                Axis::Z => Axis::X,
+                            };
+                        }
+                    });
+                    editor.status = editor.modifier_status(id, "Edit modifier");
+                }
+                Some(ModAction::ToggleMerge(index)) => {
+                    editor.commit_pending_edits();
+                    editor.mutate("Edit modifier", |scene| {
+                        if let Some(ModifierKind::Mirror { merge, .. }) = scene
+                            .get_mut(id)
+                            .and_then(|o| o.modifiers.get_mut(index))
+                            .map(|m| &mut m.kind)
+                        {
+                            *merge = !*merge;
+                        }
+                    });
+                    editor.status = editor.modifier_status(id, "Edit modifier");
+                }
+                Some(ModAction::ToggleClip(index)) => {
+                    editor.commit_pending_edits();
+                    editor.mutate("Edit modifier", |scene| {
+                        if let Some(ModifierKind::Mirror { clip, .. }) = scene
+                            .get_mut(id)
+                            .and_then(|o| o.modifiers.get_mut(index))
+                            .map(|m| &mut m.kind)
+                        {
+                            *clip = !*clip;
+                        }
+                    });
+                    editor.status = editor.modifier_status(id, "Edit modifier");
+                }
+                Some(ModAction::CycleLevels(index)) => {
+                    editor.commit_pending_edits();
+                    editor.mutate("Edit modifier", |scene| {
+                        if let Some(ModifierKind::Subdivide { levels }) = scene
+                            .get_mut(id)
+                            .and_then(|o| o.modifiers.get_mut(index))
+                            .map(|m| &mut m.kind)
+                        {
+                            *levels = if *levels >= 2 { 1 } else { 2 };
+                        }
+                    });
+                    editor.status = editor.modifier_status(id, "Edit modifier");
+                }
+                None => {}
+            }
         });
 }
 
@@ -2743,14 +4898,17 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
     if (edit_started || edit_changed) && editor.pending_edit.is_none() {
         editor.pending_edit = frame_before;
         editor.pending_edit_for = Some(id);
+        editor.pending_label = "Edit transform".to_string();
     }
     if edit_changed {
         editor.pending_edit_changed = true;
+        editor.revision += 1;
     }
     if edit_ended {
         if let Some(before) = editor.pending_edit.take() {
             if editor.pending_edit_changed {
-                editor.record("Edit transform", before);
+                let label = editor.pending_label.clone();
+                editor.record(&label, before);
             }
         }
         editor.pending_edit_changed = false;
@@ -2964,7 +5122,9 @@ fn cloud_section(ui: &mut egui::Ui, editor: &mut Editor) {
     ui.add_space(6.0);
     ui.label(
         egui::RichText::new(format!(
-            "Max {MAX_CLOUD_PROJECTS} projects · {} MiB each",
+            "Max {MAX_CLOUD_PROJECTS} projects · {} MiB each. \
+             Edited meshes make projects larger; over the limit \
+             a project stays local and Save to cloud says so.",
             MAX_CLOUD_PROJECT_BYTES / (1024 * 1024)
         ))
         .size(12.0)
@@ -3124,6 +5284,19 @@ fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
         .frame(Frame::new())
         .show(ui, |ui| {
             editor.viewport_rect = ui.max_rect();
+            // Box-select rectangle over the 3D view, clipped to
+            // the viewport like the gizmo.
+            if let Some((start, current)) = editor.box_drag {
+                let rect = Rect::from_two_pos(start, current);
+                let painter = ui.painter().with_clip_rect(editor.viewport_rect);
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, ORANGE.gamma_multiply(0.15));
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::ZERO,
+                    Stroke::new(1.5, ORANGE),
+                    StrokeKind::Inside,
+                );
+            }
             draw_gizmo(ui, editor);
             draw_viewcube(ui, editor);
         });
@@ -3142,15 +5315,15 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
         // other two dim so three full ellipses do not clutter.
         let color = if active {
             ORANGE
-        } else if editor.tool == Tool::Rotate && active_axis.is_some() {
+        } else if editor.active_tool() == Tool::Rotate && active_axis.is_some() {
             AXIS_COLORS[axis].gamma_multiply(0.35)
-        } else if editor.tool == Tool::Rotate {
+        } else if editor.active_tool() == Tool::Rotate {
             AXIS_COLORS[axis].gamma_multiply(0.8)
         } else {
             AXIS_COLORS[axis]
         };
         let width = if active { 5.5 } else { 3.5 };
-        match editor.tool {
+        match editor.active_tool() {
             Tool::Rotate => {
                 if geom.rings[axis].len() > 1 {
                     // Segment by segment: the back half of each
@@ -3180,7 +5353,7 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
             Tool::Move | Tool::Scale => {
                 let end = geom.ends[axis];
                 painter.line_segment([geom.center, end], Stroke::new(width, color));
-                if editor.tool == Tool::Move {
+                if editor.active_tool() == Tool::Move {
                     // Arrowhead: triangle pointing along the axis.
                     let dir = (end - geom.center).normalized();
                     let side = vec2(-dir.y, dir.x);
@@ -3299,9 +5472,12 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
                     editor.show_menu = false;
                 }
                 ui.label(
-                    egui::RichText::new("Cone exports as cylinder, torus as block in Roblox")
-                        .size(13.0)
-                        .color(MUTED),
+                    egui::RichText::new(
+                        "Roblox: cone as cylinder, torus as block, edited mesh as its Part. \
+                         OBJ/GLB carry the real edited shape.",
+                    )
+                    .size(13.0)
+                    .color(MUTED),
                 );
                 ui.add_space(6.0);
                 ui.separator();
@@ -3660,6 +5836,95 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
     }
 }
 
+/// Redo panel after a mesh operator: exact number entry for
+/// the extrude/inset/bevel/loop cut just made. Adjusting
+/// re-runs the operator from the pre-op snapshot and amends
+/// its history entry. Closing keeps the value.
+fn op_redo_panel(ctx: &egui::Context, editor: &mut Editor) {
+    let Some(panel) = &editor.op_redo else {
+        return;
+    };
+    if editor.mode != Mode::Edit || editor.scene.selected != Some(panel.id) || editor.gizmo_active()
+    {
+        editor.op_redo = None;
+        return;
+    }
+    let (kind, value, cuts) = (panel.kind, panel.value, panel.cuts);
+    let (param, range, speed, decimals) = match kind {
+        OpKind::Extrude => ("Distance", wide_range(value, 2.0), 0.02, 2),
+        OpKind::Inset => ("Thickness", 0.01..=value.max(1.0), 0.01, 2),
+        OpKind::Bevel => ("Width", 0.01..=value.max(1.0), 0.01, 2),
+        OpKind::LoopCut => ("Factor", 0.02..=0.98, 0.01, 2),
+        _ => return,
+    };
+    let mut shown = value;
+    let mut shown_cuts = cuts as i64;
+    let mut changed = false;
+    let mut close = false;
+    let response = egui::Area::new(egui::Id::unique("ainforge_op_redo"))
+        .anchor(Align2::LEFT_BOTTOM, vec2(104.0, -76.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            floating_frame().show(ui, |ui| {
+                ui.set_width(272.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} · {param}", kind.label()))
+                            .size(15.0)
+                            .strong()
+                            .color(ORANGE),
+                    );
+                    let spacer = (ui.available_width() - 72.0).max(0.0);
+                    ui.add_space(spacer);
+                    if button(ui, "Close", 72.0, true, false).clicked() {
+                        close = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let value_response = ui.add_sized(
+                        [92.0, 48.0],
+                        egui::DragValue::new(&mut shown)
+                            .speed(speed)
+                            .fixed_decimals(decimals)
+                            .range(range.clone()),
+                    );
+                    let slider_response = ui.add_sized(
+                        [172.0, 48.0],
+                        egui::Slider::new(&mut shown, range).show_value(false),
+                    );
+                    changed = value_response.changed() || slider_response.changed();
+                });
+                if kind == OpKind::LoopCut {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Cuts").color(MUTED).size(13.0));
+                        let cuts_response = ui.add_sized(
+                            [92.0, 48.0],
+                            egui::DragValue::new(&mut shown_cuts)
+                                .speed(0.1)
+                                .range(1..=8),
+                        );
+                        changed |= cuts_response.changed();
+                        ui.label(
+                            egui::RichText::new("Factor places a single cut")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    });
+                }
+            });
+        });
+    editor.floating_rects.push(response.response.rect);
+    if close {
+        editor.op_redo = None;
+    } else if changed {
+        if let Some(panel) = &mut editor.op_redo {
+            panel.value = shown;
+            panel.cuts = shown_cuts.clamp(1, 8) as u32;
+        }
+        editor.apply_op_redo();
+    }
+}
+
 /// Confirmation for New/Open with unsaved work and for saving
 /// over another project's file. Cancel keeps everything as is.
 fn confirm_dialog(ctx: &egui::Context, editor: &mut Editor) {
@@ -3774,10 +6039,12 @@ fn about_window(ctx: &egui::Context, editor: &mut Editor) {
             ui.label(
                 egui::RichText::new(
                     "Object tools: add primitives, move / rotate / scale with the \
-                     gizmo, parent objects, undo, save projects, export OBJ / GLB / Roblox. \
+                     gizmo, parent objects, modifiers, undo, save projects, export \
+                     OBJ / GLB / Roblox. Edit mode (top bar): select vertices, edges, \
+                     and faces, extrude, inset, bevel, loop cut, merge, fill, delete. \
                      Sign in with Discord (top bar) to sync projects to your account; \
-                     local editing works without an account. Edit mode, materials, and \
-                     animation land in later phases.",
+                     local editing works without an account. Materials and animation \
+                     land in later phases.",
                 )
                 .color(MUTED),
             );
@@ -3841,6 +6108,40 @@ fn button(
 /// minimum so thumbs hit it without looking.
 fn tool_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
     tile(ui, vec2(76.0, 72.0), label, icon, active)
+}
+
+/// Edit-rail tile: eleven tools share the fixed rail height,
+/// so tiles are 76x50 (still above the 48 minimum) with the
+/// icon over a smaller label.
+fn edit_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(76.0, 50.0), Sense::click());
+    if active {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(10),
+            Color32::from_rgb(0x26, 0x2A, 0x33),
+        );
+        ui.painter().rect_stroke(
+            rect,
+            egui::CornerRadius::same(10),
+            Stroke::new(1.2, ORANGE),
+            StrokeKind::Inside,
+        );
+    }
+    draw_icon(
+        ui.painter(),
+        icon,
+        pos2(rect.center().x, rect.top() + 17.0),
+        if active { ORANGE } else { MUTED },
+    );
+    ui.painter().text(
+        pos2(rect.center().x, rect.bottom() - 9.0),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.5),
+        if active { TEXT } else { MUTED },
+    );
+    response
 }
 
 fn rail_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
@@ -3922,7 +6223,15 @@ enum Icon {
     Pan,
     Tree,
     Props,
+    Mods,
     Files,
+    Extrude,
+    Inset,
+    Bevel,
+    LoopCut,
+    Merge,
+    Fill,
+    Delete,
     Eye,
     EyeOff,
     Undo,
@@ -4053,6 +6362,109 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
                 painter.line_segment([center + vec2(-9.0, 9.0), center + vec2(9.0, -9.0)], stroke);
             }
         }
+        Icon::Mods => {
+            // Stacked layers: the modifier stack.
+            for dy in [-8.0, 0.0, 8.0] {
+                let points = vec![
+                    center + vec2(-11.0, dy),
+                    center + vec2(0.0, dy - 5.0),
+                    center + vec2(11.0, dy),
+                    center + vec2(0.0, dy + 5.0),
+                ];
+                painter.add(egui::Shape::closed_line(points, stroke));
+            }
+        }
+        Icon::Extrude => {
+            // Face square with an arrow pulling it up.
+            let rect = Rect::from_center_size(center + vec2(0.0, 6.0), vec2(16.0, 12.0));
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.line_segment([center + vec2(0.0, 0.0), center + vec2(0.0, -11.0)], stroke);
+            painter.line_segment(
+                [center + vec2(0.0, -12.0), center + vec2(-5.0, -6.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + vec2(0.0, -12.0), center + vec2(5.0, -6.0)],
+                stroke,
+            );
+        }
+        Icon::Inset => {
+            // Nested squares: a face inside a face.
+            for size in [22.0, 12.0] {
+                let rect = Rect::from_center_size(center, vec2(size, size));
+                painter.rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(2),
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            }
+        }
+        Icon::Bevel => {
+            // Square with one corner cut flat.
+            let points = vec![
+                center + vec2(-10.0, -10.0),
+                center + vec2(4.0, -10.0),
+                center + vec2(10.0, -4.0),
+                center + vec2(10.0, 10.0),
+                center + vec2(-10.0, 10.0),
+            ];
+            painter.add(egui::Shape::closed_line(points, stroke));
+        }
+        Icon::LoopCut => {
+            // Square with a cut line across it.
+            let rect = Rect::from_center_size(center, vec2(22.0, 22.0));
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.line_segment(
+                [center + vec2(-3.0, -11.0), center + vec2(-3.0, 11.0)],
+                stroke,
+            );
+        }
+        Icon::Merge => {
+            // Two vertices collapsing into one.
+            painter.circle_stroke(center + vec2(-8.0, -8.0), 4.0, stroke);
+            painter.circle_stroke(center + vec2(8.0, -8.0), 4.0, stroke);
+            painter.line_segment(
+                [center + vec2(-6.0, -4.0), center + vec2(-2.0, 6.0)],
+                stroke,
+            );
+            painter.line_segment([center + vec2(6.0, -4.0), center + vec2(2.0, 6.0)], stroke);
+            painter.circle_filled(center + vec2(0.0, 9.0), 3.5, color);
+        }
+        Icon::Fill => {
+            // Loop outline with a filled center.
+            let rect = Rect::from_center_size(center, vec2(22.0, 22.0));
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            let inner = Rect::from_center_size(center, vec2(12.0, 12.0));
+            painter.rect_filled(inner, egui::CornerRadius::same(2), color);
+        }
+        Icon::Delete => {
+            // X over a face square.
+            let rect = Rect::from_center_size(center, vec2(22.0, 22.0));
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.line_segment([center + vec2(-6.0, -6.0), center + vec2(6.0, 6.0)], stroke);
+            painter.line_segment([center + vec2(6.0, -6.0), center + vec2(-6.0, 6.0)], stroke);
+        }
         Icon::Undo | Icon::Redo => {
             // Curved arrow; redo mirrors undo.
             let sign = if matches!(icon, Icon::Undo) {
@@ -4076,7 +6488,260 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use super::{format_size, format_updated_at, scale_drag_factor};
+
+    fn cube_mesh() -> EditMesh {
+        EditMesh::from_primitive(PrimitiveKind::Cube)
+    }
+
+    #[test]
+    fn selection_converts_between_modes() {
+        let mesh = cube_mesh();
+        // Top face (+Z, index 0) to vertices to edges to faces.
+        let mut selection = EditSelection::default();
+        selection.faces.insert(0);
+        let vertices = convert_selection(&mesh, &selection, SelectMode::Face, SelectMode::Vertex);
+        assert_eq!(vertices.vertices.len(), 4);
+        let edges = convert_selection(&mesh, &vertices, SelectMode::Vertex, SelectMode::Edge);
+        assert_eq!(edges.edges.len(), 4);
+        let faces = convert_selection(&mesh, &edges, SelectMode::Edge, SelectMode::Face);
+        assert_eq!(faces.faces, BTreeSet::from([0]));
+        // Derived faces from a partial vertex selection: three
+        // corners select no face.
+        let partial = EditSelection {
+            vertices: BTreeSet::from([4, 5, 7]),
+            ..Default::default()
+        };
+        assert!(derived_faces(&mesh, &partial, SelectMode::Vertex).is_empty());
+    }
+
+    #[test]
+    fn nearest_candidate_respects_threshold() {
+        let candidates = vec![
+            (1, pos2(100.0, 100.0)),
+            (2, pos2(130.0, 100.0)),
+            (3, pos2(400.0, 400.0)),
+        ];
+        assert_eq!(
+            nearest_candidate(&candidates, pos2(112.0, 100.0), 36.0),
+            Some(1)
+        );
+        assert_eq!(
+            nearest_candidate(&candidates, pos2(124.0, 100.0), 36.0),
+            Some(2)
+        );
+        // Nothing within a thumb of the tap: no selection.
+        assert_eq!(
+            nearest_candidate(&candidates, pos2(200.0, 200.0), 36.0),
+            None
+        );
+        let edges = vec![((4, 5), pos2(0.0, 0.0), pos2(100.0, 0.0))];
+        assert_eq!(
+            nearest_edge_candidate(&edges, pos2(50.0, 20.0), 32.0),
+            Some((4, 5))
+        );
+        assert_eq!(nearest_edge_candidate(&edges, pos2(50.0, 40.0), 32.0), None);
+    }
+
+    #[test]
+    fn pick_face_hits_front_face_only() {
+        let mesh = cube_mesh();
+        // Ray down onto the top face.
+        let (face, point) =
+            pick_face(&mesh, Vec3::new(0.0, 0.0, 5.0), Vec3::NEG_Z).expect("top hit");
+        assert_eq!(face, 0);
+        assert!((point.z - 1.0).abs() < 1e-6);
+        // Ray that misses the cube entirely.
+        assert!(pick_face(&mesh, Vec3::new(5.0, 0.0, 5.0), Vec3::NEG_Z).is_none());
+        // From below, the bottom face (index 1) wins, not the top.
+        let (face, _) = pick_face(&mesh, Vec3::new(0.0, 0.0, -5.0), Vec3::Z).expect("bottom hit");
+        assert_eq!(face, 1);
+    }
+
+    fn edit_editor() -> Editor {
+        let mut editor = Editor::new(None);
+        editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
+        editor.enter_edit();
+        assert_eq!(editor.mode, Mode::Edit);
+        editor
+    }
+
+    #[test]
+    fn enter_exit_edit_restores_pristine() {
+        let mut editor = Editor::new(None);
+        let id = editor.selected_mesh().expect("cube selected");
+        assert!(!editor.scene.get(id).unwrap().is_edited());
+        editor.enter_edit();
+        assert!(editor.scene.get(id).unwrap().is_edited());
+        editor.exit_edit();
+        // Untouched conversion: back to pristine, no history.
+        assert!(!editor.scene.get(id).unwrap().is_edited());
+        assert!(!editor.history.can_undo());
+        // Camera cannot enter edit mode, and says why.
+        let camera = editor
+            .scene
+            .objects()
+            .iter()
+            .find(|o| o.kind == ObjectKind::Camera)
+            .map(|o| o.id)
+            .unwrap();
+        editor.scene.selected = Some(camera);
+        editor.enter_edit();
+        assert_eq!(editor.mode, Mode::Object);
+        assert!(editor.status.contains("no mesh to edit"));
+    }
+
+    #[test]
+    fn box_select_picks_projected_elements() {
+        let mut editor = edit_editor();
+        // Whole-viewport box: every face centroid is inside.
+        editor.box_begin(pos2(0.0, 0.0));
+        editor.box_end(pos2(1200.0, 594.0));
+        assert_eq!(editor.edit_selection.faces.len(), 6);
+        editor.set_select_mode(SelectMode::Vertex);
+        editor.box_begin(pos2(0.0, 0.0));
+        editor.box_end(pos2(1200.0, 594.0));
+        assert_eq!(editor.edit_selection.vertices.len(), 8);
+        // A tiny box in a corner selects nothing and replaces.
+        editor.box_begin(pos2(0.0, 0.0));
+        editor.box_end(pos2(4.0, 4.0));
+        assert!(editor.edit_selection.vertices.is_empty());
+    }
+
+    #[test]
+    fn tap_toggles_face_selection() {
+        let mut editor = edit_editor();
+        // Tap the projected centroid of the top face.
+        let id = editor.selected_mesh().unwrap();
+        let model = editor.scene.world_matrix(id);
+        let (_, mesh) = editor.edit_mesh().unwrap();
+        let centroid = model.transform_point3(mesh.face_centroid(0));
+        let screen = editor.project_to_screen(centroid).expect("on screen");
+        editor.edit_tap(screen);
+        assert_eq!(editor.edit_selection.faces.len(), 1);
+        let picked = *editor.edit_selection.faces.iter().next().unwrap();
+        editor.edit_tap(screen);
+        assert!(
+            editor.edit_selection.faces.is_empty(),
+            "tap again deselects"
+        );
+        // The picked face is the one facing the camera at that
+        // point, and re-tapping re-selects the same face.
+        editor.edit_tap(screen);
+        assert_eq!(editor.edit_selection.faces, BTreeSet::from([picked]));
+    }
+
+    #[test]
+    fn extrude_redo_amends_one_history_entry() {
+        let mut editor = edit_editor();
+        editor.edit_selection.faces.insert(0);
+        editor.run_op(OpKind::Extrude);
+        let id = editor.selected_mesh().unwrap();
+        let mesh = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        assert_eq!(mesh.faces.len(), 10);
+        let top = mesh.vertices.iter().map(|v| v.z).fold(f32::MIN, f32::max);
+        assert!((top - 1.5).abs() < 1e-6, "default extrude 0.5, top {top}");
+        // Amend the distance: re-applied from the pre-op mesh,
+        // still one undo step back to the plain cube.
+        editor.op_redo.as_mut().unwrap().value = 1.25;
+        editor.apply_op_redo();
+        let mesh = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        let top = mesh.vertices.iter().map(|v| v.z).fold(f32::MIN, f32::max);
+        assert!((top - 2.25).abs() < 1e-6, "amended extrude, top {top}");
+        assert_eq!(mesh.faces.len(), 10);
+        editor.undo();
+        let mesh = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        assert_eq!(mesh.faces.len(), 6);
+        assert!(!editor.history.can_undo(), "one entry for the whole op");
+        editor.redo();
+        let mesh = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        let top = mesh.vertices.iter().map(|v| v.z).fold(f32::MIN, f32::max);
+        assert!((top - 2.25).abs() < 1e-6, "redo keeps amended value");
+    }
+
+    #[test]
+    fn bevel_redo_rejection_keeps_last_good() {
+        let mut editor = edit_editor();
+        editor.set_select_mode(SelectMode::Edge);
+        editor.select_all_elements();
+        editor.run_op(OpKind::Bevel);
+        let id = editor.selected_mesh().unwrap();
+        let good = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        assert_eq!(good.faces.len(), 26);
+        // Width far too large: rejected, mesh and panel value
+        // stay at the last good state.
+        editor.op_redo.as_mut().unwrap().value = 5.0;
+        editor.apply_op_redo();
+        let mesh = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        assert_eq!(mesh, good);
+        assert!((editor.op_redo.as_ref().unwrap().value - 0.1).abs() < 1e-6);
+        assert!(editor.status.contains("Bevel failed"));
+    }
+
+    #[test]
+    fn operator_without_selection_is_a_hint_not_history() {
+        let mut editor = edit_editor();
+        editor.run_op(OpKind::Extrude);
+        assert!(editor.status.contains("Select faces first"));
+        assert!(!editor.history.can_undo());
+        editor.run_op(OpKind::LoopCut);
+        assert!(editor.status.contains("exactly one selected edge"));
+        assert!(!editor.history.can_undo());
+    }
+
+    #[test]
+    fn modifiers_add_apply_undo() {
+        let mut editor = Editor::new(None);
+        let id = editor.selected_mesh().unwrap();
+        editor.add_modifier(Modifier::array(3, Vec3::new(2.2, 0.0, 0.0)));
+        // Evaluated cache: 3 cubes, key stable across frames
+        // with no scene change, fresh after a change.
+        let frame = editor.frame_scene();
+        let key = frame.objects[0].mesh.as_ref().expect("dynamic").key;
+        assert_eq!(editor.eval_cache[&id].vertex_count, 24);
+        let frame = editor.frame_scene();
+        assert_eq!(frame.objects[0].mesh.as_ref().unwrap().key, key);
+        editor.toggle_modifier(0);
+        // Disabled stack on a pristine object: back to the
+        // shared primitive buffers.
+        let frame = editor.frame_scene();
+        assert!(frame.objects[0].mesh.is_none());
+        editor.toggle_modifier(0);
+        let frame = editor.frame_scene();
+        assert_ne!(
+            frame.objects[0].mesh.as_ref().unwrap().key,
+            key,
+            "scene change rebuilds with a fresh key"
+        );
+        assert_eq!(editor.eval_cache[&id].vertex_count, 24);
+        editor.apply_modifiers();
+        let object = editor.scene.get(id).unwrap();
+        assert!(object.modifiers.is_empty());
+        assert_eq!(object.edited_mesh.as_ref().unwrap().vertices.len(), 24);
+        editor.undo();
+        let object = editor.scene.get(id).unwrap();
+        assert_eq!(object.modifiers.len(), 1, "undo brings the stack back");
+    }
+
+    #[test]
+    fn frame_scene_pristine_stays_shared() {
+        let mut editor = Editor::new(None);
+        let frame = editor.frame_scene();
+        assert_eq!(frame.objects.len(), 1);
+        assert!(frame.objects[0].mesh.is_none(), "pristine primitive path");
+        assert!(frame.objects[0].overlay.is_none());
+        // In edit mode the same object draws its cage + overlay.
+        editor.enter_edit();
+        editor.edit_selection.faces.insert(0);
+        editor.touch_selection();
+        let frame = editor.frame_scene();
+        assert!(frame.objects[0].mesh.is_some());
+        let overlay = frame.objects[0].overlay.as_ref().expect("overlay");
+        assert_eq!(overlay.faces.indices.len(), 6);
+        assert_eq!(overlay.edges.len(), 4);
+        assert_eq!(overlay.vertices.len(), 4);
+    }
 
     #[test]
     fn cloud_labels_format() {

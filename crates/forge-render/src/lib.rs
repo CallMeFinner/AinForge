@@ -1,13 +1,19 @@
 //! AinForge viewport renderer: grid floor, axis lines, scene
-//! primitives in solid or wireframe shading, and orange selection
-//! outlines.
+//! primitives in solid or wireframe shading, orange selection
+//! outlines, and edit-mode meshes with selection overlays.
 //!
 //! Deliberately small. One mesh and one edge buffer per primitive
-//! kind are built once; a frame uploads only uniform blocks, so
-//! the frame cost stays flat on the Adreno 610.
+//! kind are built once; edited or modified objects carry a
+//! [`DynamicMesh`] whose GPU buffers are cached by a caller-owned
+//! version key and rebuilt only when that key changes, so a frame
+//! with no mesh edits uploads only uniform blocks and the frame
+//! cost stays flat on the Adreno 610.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use forge_core::mesh::{primitive_mesh, wireframe_edges};
+use forge_core::mesh::{primitive_mesh, wireframe_edges, MeshData};
 use forge_core::{world_aabb_from_model, OrbitCamera};
 use glam::{Mat4, Vec2, Vec3};
 
@@ -29,13 +35,56 @@ pub enum Shading {
     Wireframe,
 }
 
+/// Geometry for an edited or modified object: flat-shaded
+/// triangles plus the mesh's true edges (never triangulation
+/// diagonals) for wireframe shading and the selection outline.
+///
+/// `key` is the caller's version stamp for this exact geometry.
+/// The renderer caches GPU buffers by key and rebuilds only when
+/// a key it has not seen arrives, so the app must hand out a
+/// fresh key whenever the geometry changes and reuse the key
+/// while it does not. Keys must not collide between objects.
+#[derive(Clone, Debug)]
+pub struct DynamicMesh {
+    pub key: u64,
+    pub data: Arc<MeshData>,
+    pub edges: Arc<Vec<(Vec3, Vec3)>>,
+}
+
+/// Edit-mode selection overlay for the object being edited:
+/// selected faces (orange tint), selected edges (orange lines),
+/// and selected vertices (orange billboard quads, expanded in
+/// the shader so they keep a constant screen size). The true
+/// edges of the whole mesh draw as a gray wireframe under the
+/// selection, taken from the object's [`DynamicMesh`] edges.
+/// `key` follows the same version-stamp rule as
+/// [`DynamicMesh::key`].
+#[derive(Clone, Debug)]
+pub struct EditOverlay {
+    pub key: u64,
+    pub faces: Arc<MeshData>,
+    pub edges: Arc<Vec<(Vec3, Vec3)>>,
+    pub vertices: Arc<Vec<Vec3>>,
+}
+
 /// One object to draw this frame. The app builds the model matrix
 /// from forge-core state; the renderer never reads the scene.
-#[derive(Clone, Copy, Debug)]
+///
+/// `mesh` is `None` for a pristine primitive, which draws from
+/// the shared per-kind buffers exactly as before edit mode
+/// existed. `local_center` / `half_extents` describe the drawn
+/// geometry's local bounds for the blob contact shadow: the
+/// primitive half extents around the origin for pristine
+/// objects, the evaluated mesh bounds for edited ones.
+#[derive(Clone, Debug)]
 pub struct DrawObject {
     pub kind: PrimitiveKind,
     pub model: Mat4,
     pub selected: bool,
+    pub mesh: Option<DynamicMesh>,
+    pub local_center: Vec3,
+    pub half_extents: Vec3,
+    pub overlay: Option<EditOverlay>,
 }
 
 /// What one frame needs to know about the scene.
@@ -66,6 +115,11 @@ struct Uniforms {
     tint: [f32; 4],
     light: [f32; 4],
     camera: [f32; 4],
+    /// Camera right in xyz; w is the edit-mode vertex point
+    /// half-size in world units (0 for every other draw).
+    right: [f32; 4],
+    /// Camera up in xyz; w unused.
+    up: [f32; 4],
 }
 
 /// Uniform slots per frame, selected by dynamic offset: slot 0 is
@@ -96,6 +150,7 @@ const FACE_COLOR: [f32; 3] = [0.60, 0.62, 0.65];
 const EDGE_COLOR: [f32; 3] = [0.62, 0.64, 0.67];
 
 /// GPU buffers for one primitive kind, built once at startup.
+/// The same shape serves a cached [`DynamicMesh`].
 struct PrimitiveBuffers {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
@@ -104,7 +159,36 @@ struct PrimitiveBuffers {
     edge_vertex_count: u32,
 }
 
+/// GPU buffers for one cached [`EditOverlay`].
+struct OverlayBuffers {
+    face_vertices: wgpu::Buffer,
+    face_indices: wgpu::Buffer,
+    face_index_count: u32,
+    edge_vertices: wgpu::Buffer,
+    edge_vertex_count: u32,
+    point_vertices: wgpu::Buffer,
+    point_vertex_count: u32,
+}
+
+/// Uniform slots assigned to one object this frame; `u32::MAX`
+/// means the draw does not happen.
+#[derive(Clone, Copy)]
+struct Slots {
+    object: u32,
+    outline: u32,
+    shadow: u32,
+    /// Edit-mode true-edge wireframe over the solid.
+    wire: u32,
+    faces: u32,
+    edges: u32,
+    points: u32,
+}
+
 pub struct Renderer {
+    /// Kept so dynamic mesh buffers can be built when a new
+    /// version key arrives mid-session. `wgpu::Device` is a
+    /// cheap handle clone.
+    device: wgpu::Device,
     solid_pipeline: wgpu::RenderPipeline,
     /// Solid without back-face culling, for the flat Plane kind,
     /// which must read from both sides.
@@ -117,14 +201,25 @@ pub struct Renderer {
     /// Blob contact shadow: alpha-blended, depth-tested, never
     /// writes depth (it is a stain on the floor, not geometry).
     shadow_pipeline: wgpu::RenderPipeline,
+    /// Edit-mode selected-face tint and vertex points: triangles
+    /// without culling (a selected plane face tints from both
+    /// sides), depth-tested with the outline's camera pull,
+    /// never writing depth.
+    overlay_pipeline: wgpu::RenderPipeline,
     /// Reused per-frame staging so drawing allocates nothing.
     staging: Vec<u8>,
-    assignments: Vec<(u32, u32, u32)>,
+    assignments: Vec<Slots>,
     bind_group: wgpu::BindGroup,
     uniforms: wgpu::Buffer,
     /// Indexed by `kind_index`: Cube, Sphere, Cylinder, Cone,
     /// Plane, Torus.
     primitives: [PrimitiveBuffers; 6],
+    /// Dynamic mesh buffers by caller version key. Entries not
+    /// drawn in a frame are dropped, so hiding or deleting an
+    /// edited object frees its buffers and showing it again
+    /// rebuilds once.
+    dynamic: HashMap<u64, PrimitiveBuffers>,
+    overlays: HashMap<u64, OverlayBuffers>,
     grid_vertices: wgpu::Buffer,
     grid_vertex_count: u32,
 }
@@ -232,6 +327,7 @@ impl Renderer {
         let grid_verts = grid_lines();
 
         Self {
+            device: device.clone(),
             solid_pipeline: make_pipeline(
                 wgpu::PrimitiveTopology::TriangleList,
                 true,
@@ -270,29 +366,70 @@ impl Renderer {
                 wgpu::CompareFunction::Less,
                 "ainforge blob shadow",
             ),
+            overlay_pipeline: make_pipeline(
+                wgpu::PrimitiveTopology::TriangleList,
+                false,
+                false,
+                wgpu::CompareFunction::LessEqual,
+                "ainforge edit overlay",
+            ),
             staging: Vec::with_capacity(4 * SLOT as usize),
             assignments: Vec::new(),
             bind_group,
             uniforms,
             primitives,
+            dynamic: HashMap::new(),
+            overlays: HashMap::new(),
             grid_vertex_count: grid_verts.len() as u32,
             grid_vertices: vertex_buffer(device, &grid_verts, "ainforge grid"),
         }
     }
 
+    /// Builds GPU buffers for dynamic meshes / overlays whose
+    /// version key is new, and drops buffers not drawn this
+    /// frame. This is the only place mesh geometry uploads: an
+    /// unchanged key costs one hash lookup per object.
+    fn sync_dynamic(&mut self, scene: &FrameScene) {
+        let mut seen_meshes = HashSet::new();
+        let mut seen_overlays = HashSet::new();
+        for object in &scene.objects {
+            if let Some(mesh) = &object.mesh {
+                seen_meshes.insert(mesh.key);
+                if !self.dynamic.contains_key(&mesh.key) {
+                    let buffers = mesh_buffers(&self.device, &mesh.data, &mesh.edges);
+                    self.dynamic.insert(mesh.key, buffers);
+                }
+            }
+            if let Some(overlay) = &object.overlay {
+                seen_overlays.insert(overlay.key);
+                if !self.overlays.contains_key(&overlay.key) {
+                    let buffers = overlay_buffers(&self.device, overlay);
+                    self.overlays.insert(overlay.key, buffers);
+                }
+            }
+        }
+        self.dynamic.retain(|key, _| seen_meshes.contains(key));
+        self.overlays.retain(|key, _| seen_overlays.contains(key));
+    }
+
     /// Draws one frame into the pass. The caller sets viewport and
     /// scissor to the center rect first, so nothing draws under the
-    /// panels.
+    /// panels. `viewport_height_px` is the render-target height
+    /// of that rect, used to size edit-mode vertex points in
+    /// screen pixels whatever the quality tier.
     pub fn draw(
         &mut self,
         queue: &wgpu::Queue,
         pass: &mut wgpu::RenderPass<'_>,
         camera: &OrbitCamera,
         aspect: f32,
+        viewport_height_px: f32,
         scene: &FrameScene,
     ) {
+        self.sync_dynamic(scene);
         let view_proj = camera.view_proj(aspect).to_cols_array_2d();
         let eye = camera.eye();
+        let (right, up, _) = camera.basis();
         // light.x is sun strength; a hidden sun flattens shading.
         let sun = if scene.sun_visible { 1.0 } else { 0.0 };
         // Stage every uniform slot, then upload once. Per-object
@@ -300,13 +437,19 @@ impl Renderer {
         // phone; one batched upload of a few hundred bytes is not.
         let mut staging = std::mem::take(&mut self.staging);
         staging.clear();
-        let push_slot = |staging: &mut Vec<u8>, model: Mat4, tint: [f32; 4], light: [f32; 4]| {
+        let push_slot = |staging: &mut Vec<u8>,
+                         model: Mat4,
+                         tint: [f32; 4],
+                         light: [f32; 4],
+                         point_half_size: f32| {
             let uniforms = Uniforms {
                 view_proj,
                 model: model.to_cols_array_2d(),
                 tint,
                 light,
                 camera: [eye.x, eye.y, eye.z, 0.0],
+                right: [right.x, right.y, right.z, point_half_size],
+                up: [up.x, up.y, up.z, 0.0],
             };
             staging.extend_from_slice(bytemuck::bytes_of(&uniforms));
             staging.resize(
@@ -321,49 +464,71 @@ impl Renderer {
             Mat4::IDENTITY,
             [1.0, 1.0, 1.0, 0.85],
             [0.0, 1.0, 1.0, 0.0],
+            0.0,
         );
 
         // Assign slots: object, optional outline, optional
-        // contact shadow. Objects past the cap are skipped.
-        // (object slot, outline slot, shadow slot); u32::MAX = none.
+        // contact shadow, optional edit overlay draws. Objects
+        // past the cap are skipped; the overlay belongs to the
+        // one object being edited, so it adds at most four slots
+        // and the object cap behavior is unchanged.
         let mut assignments = std::mem::take(&mut self.assignments);
         assignments.clear();
         let mut next_slot = 1usize;
+        // Takes the next slot and stages its uniforms, or
+        // u32::MAX when the slot buffer is full.
+        macro_rules! take_slot {
+            ($model:expr, $tint:expr, $light:expr, $point:expr) => {
+                if next_slot < MAX_SLOTS {
+                    let slot = next_slot as u32;
+                    next_slot += 1;
+                    push_slot(&mut staging, $model, $tint, $light, $point);
+                    slot
+                } else {
+                    u32::MAX
+                }
+            };
+        }
         for object in &scene.objects {
             if next_slot >= MAX_SLOTS {
                 break;
             }
-            let slot = next_slot;
-            next_slot += 1;
             let unlit = if scene.shading == Shading::Wireframe {
                 1.0
             } else {
                 0.0
             };
-            push_slot(
-                &mut staging,
-                object.model,
-                [1.0, 1.0, 1.0, 1.0],
-                [sun, unlit, 0.0, 0.0],
-            );
+            let mut slots = Slots {
+                object: take_slot!(
+                    object.model,
+                    [1.0, 1.0, 1.0, 1.0],
+                    [sun, unlit, 0.0, 0.0],
+                    0.0
+                ),
+                outline: u32::MAX,
+                shadow: u32::MAX,
+                wire: u32::MAX,
+                faces: u32::MAX,
+                edges: u32::MAX,
+                points: u32::MAX,
+            };
 
-            let mut outline_slot = u32::MAX;
-            if object.selected && next_slot < MAX_SLOTS {
-                outline_slot = next_slot as u32;
-                next_slot += 1;
-                // Outline is the feature edges at the exact model
-                // transform. The old 1.02 scale about the origin
-                // offset thin or off-center shapes and still
-                // z-fought at grazing angles, which read as dashed
-                // orange. Mode 2 in light.w makes the shader pull
-                // the line toward the camera instead (see
-                // shader.wgsl), so visible edges stay solid while
-                // hidden edges remain occluded. Forge orange.
-                push_slot(
-                    &mut staging,
+            // Outline is the feature edges (true edges for a
+            // dynamic mesh) at the exact model transform. The old
+            // 1.02 scale about the origin offset thin or
+            // off-center shapes and still z-fought at grazing
+            // angles, which read as dashed orange. Mode 2 in
+            // light.w makes the shader pull the line toward the
+            // camera instead (see shader.wgsl), so visible edges
+            // stay solid while hidden edges remain occluded.
+            // Forge orange. In edit mode the overlay replaces the
+            // outline: the whole cage is already outlined gray.
+            if object.selected && object.overlay.is_none() {
+                slots.outline = take_slot!(
                     object.model,
                     [1.0, 0.541, 0.239, 1.0],
                     [0.0, 1.0, 0.0, 2.0],
+                    0.0
                 );
             }
 
@@ -371,12 +536,12 @@ impl Renderer {
             // under the object, sized from its world AABB footprint
             // (see blob_shadow). Cheap grounding so objects do not
             // look like they float; real shadow maps arrive with
-            // lights in Phase 3.
-            let mut shadow_slot = u32::MAX;
-            if scene.shading == Shading::Solid && next_slot < MAX_SLOTS {
-                if let Some(blob) = blob_shadow(object.model, object.kind.half_extents()) {
-                    shadow_slot = next_slot as u32;
-                    next_slot += 1;
+            // lights in Phase 3. The footprint centers on the
+            // drawn geometry's local bounds, so an extruded shape
+            // shadows where it actually is.
+            if scene.shading == Shading::Solid {
+                let bounds_model = object.model * Mat4::from_translation(object.local_center);
+                if let Some(blob) = blob_shadow(bounds_model, object.half_extents) {
                     let shadow_model = Mat4::from_scale_rotation_translation(
                         Vec3::new(blob.half.x, blob.half.y, 1.0),
                         glam::Quat::IDENTITY,
@@ -384,38 +549,93 @@ impl Renderer {
                     );
                     // light.w = 1 selects the radial falloff in
                     // the fragment shader; no hard rectangle edge.
-                    push_slot(
-                        &mut staging,
+                    slots.shadow = take_slot!(
                         shadow_model,
                         [0.0, 0.0, 0.0, blob.alpha],
                         [0.0, 1.0, 0.0, 1.0],
+                        0.0
                     );
                 }
             }
-            assignments.push((slot as u32, outline_slot, shadow_slot));
+
+            if let Some(overlay) = &object.overlay {
+                // True-edge wireframe over the solid. In wireframe
+                // shading the main draw is already those edges.
+                if scene.shading == Shading::Solid {
+                    slots.wire = take_slot!(
+                        object.model,
+                        [0.42, 0.44, 0.48, 0.9],
+                        [0.0, 1.0, 0.0, 2.0],
+                        0.0
+                    );
+                }
+                if !overlay.faces.indices.is_empty() {
+                    // Selected faces: translucent forge orange,
+                    // pulled toward the camera like the outline
+                    // so the tint sits on the face it marks.
+                    slots.faces = take_slot!(
+                        object.model,
+                        [1.0, 0.541, 0.239, 0.45],
+                        [0.0, 1.0, 0.0, 2.0],
+                        0.0
+                    );
+                }
+                if !overlay.edges.is_empty() {
+                    slots.edges = take_slot!(
+                        object.model,
+                        [1.0, 0.541, 0.239, 1.0],
+                        [0.0, 1.0, 0.0, 2.0],
+                        0.0
+                    );
+                }
+                if !overlay.vertices.is_empty() {
+                    // Vertex points: billboard quads expanded in
+                    // the shader (mode 3). Half-size in world
+                    // units for a ~20px point at the object's
+                    // depth, so points stay thumb-visible at any
+                    // zoom and quality tier.
+                    let center = object.model.transform_point3(object.local_center);
+                    let distance = (center - eye).length().max(0.1);
+                    let half_size = distance * (0.4_f32).tan() * 10.0 / viewport_height_px.max(1.0);
+                    slots.points = take_slot!(
+                        object.model,
+                        [1.0, 0.541, 0.239, 1.0],
+                        [0.0, 1.0, 0.0, 3.0],
+                        half_size
+                    );
+                }
+            }
+            assignments.push(slots);
         }
         queue.write_buffer(&self.uniforms, 0, &staging);
 
-        // Grid first, then shadows, objects, outlines on top.
+        // Grid first, then shadows, objects, outlines and the
+        // edit overlay on top.
         pass.set_pipeline(&self.line_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[0]);
         pass.set_vertex_buffer(0, self.grid_vertices.slice(..));
         pass.draw(0..self.grid_vertex_count, 0..1);
 
         let plane = &self.primitives[kind_index(PrimitiveKind::Plane)];
-        for &(_, _, shadow_slot) in &assignments {
-            if shadow_slot != u32::MAX {
+        for slots in &assignments {
+            if slots.shadow != u32::MAX {
                 pass.set_pipeline(&self.shadow_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[shadow_slot * SLOT as u32]);
+                pass.set_bind_group(0, &self.bind_group, &[slots.shadow * SLOT as u32]);
                 pass.set_vertex_buffer(0, plane.vertices.slice(..));
                 pass.set_index_buffer(plane.indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..plane.index_count, 0, 0..1);
             }
         }
 
-        for (object, &(slot, outline_slot, _)) in scene.objects.iter().zip(&assignments) {
-            let buffers = &self.primitives[kind_index(object.kind)];
-            let offset = slot * SLOT as u32;
+        for (object, slots) in scene.objects.iter().zip(&assignments) {
+            // Dynamic buffers for edited/modified objects, the
+            // shared primitive buffers otherwise. sync_dynamic
+            // built every key in this frame, so the lookup holds.
+            let buffers = match &object.mesh {
+                Some(mesh) => &self.dynamic[&mesh.key],
+                None => &self.primitives[kind_index(object.kind)],
+            };
+            let offset = slots.object * SLOT as u32;
             match scene.shading {
                 Shading::Solid => {
                     if matches!(object.kind, PrimitiveKind::Plane) {
@@ -435,11 +655,42 @@ impl Renderer {
                     pass.draw(0..buffers.edge_vertex_count, 0..1);
                 }
             }
-            if outline_slot != u32::MAX {
+            if slots.outline != u32::MAX {
                 pass.set_pipeline(&self.outline_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[outline_slot * SLOT as u32]);
+                pass.set_bind_group(0, &self.bind_group, &[slots.outline * SLOT as u32]);
                 pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
                 pass.draw(0..buffers.edge_vertex_count, 0..1);
+            }
+            if slots.wire != u32::MAX {
+                pass.set_pipeline(&self.outline_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[slots.wire * SLOT as u32]);
+                pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
+                pass.draw(0..buffers.edge_vertex_count, 0..1);
+            }
+            if let Some(overlay) = &object.overlay {
+                let overlay_buffers = &self.overlays[&overlay.key];
+                if slots.faces != u32::MAX {
+                    pass.set_pipeline(&self.overlay_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[slots.faces * SLOT as u32]);
+                    pass.set_vertex_buffer(0, overlay_buffers.face_vertices.slice(..));
+                    pass.set_index_buffer(
+                        overlay_buffers.face_indices.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..overlay_buffers.face_index_count, 0, 0..1);
+                }
+                if slots.edges != u32::MAX {
+                    pass.set_pipeline(&self.outline_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[slots.edges * SLOT as u32]);
+                    pass.set_vertex_buffer(0, overlay_buffers.edge_vertices.slice(..));
+                    pass.draw(0..overlay_buffers.edge_vertex_count, 0..1);
+                }
+                if slots.points != u32::MAX {
+                    pass.set_pipeline(&self.overlay_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[slots.points * SLOT as u32]);
+                    pass.set_vertex_buffer(0, overlay_buffers.point_vertices.slice(..));
+                    pass.draw(0..overlay_buffers.point_vertex_count, 0..1);
+                }
             }
         }
         self.staging = staging;
@@ -509,40 +760,106 @@ fn kind_index(kind: PrimitiveKind) -> usize {
     }
 }
 
-/// Builds the solid mesh and edge lines for one primitive kind from
-/// forge-core's CPU geometry.
-fn primitive_buffers(device: &wgpu::Device, kind: PrimitiveKind) -> PrimitiveBuffers {
-    let mesh = primitive_mesh(kind);
-    let verts: Vec<Vertex> = mesh
-        .positions
+/// Solid-mesh vertices in one flat color. Normals ride along
+/// for the sun shading; overlay tints ignore them (unlit).
+fn mesh_vertices(mesh: &MeshData, color: [f32; 3]) -> Vec<Vertex> {
+    mesh.positions
         .iter()
         .zip(&mesh.normals)
         .map(|(position, normal)| Vertex {
             position: position.to_array(),
             normal: normal.to_array(),
-            color: FACE_COLOR,
+            color,
             data: [0.0, 0.0],
         })
-        .collect();
+        .collect()
+}
 
-    let mut edge_verts = Vec::new();
-    for (a, b) in wireframe_edges(kind) {
+/// Line-list vertices for a set of edges in one flat color.
+fn edge_vertices(edges: &[(Vec3, Vec3)], color: [f32; 3]) -> Vec<Vertex> {
+    let mut verts = Vec::with_capacity(edges.len() * 2);
+    for (a, b) in edges {
         for p in [a, b] {
-            edge_verts.push(Vertex {
+            verts.push(Vertex {
                 position: p.to_array(),
                 normal: [0.0, 0.0, 1.0],
-                color: EDGE_COLOR,
+                color,
                 data: [0.0, 0.0],
             });
         }
     }
+    verts
+}
 
+/// Two triangles per selected vertex, centered on the vertex.
+/// The corner signs ride in `data`; the shader expands them
+/// along the camera right/up axes (mode 3), because wgpu point
+/// size is one pixel on the phone drivers and a 1px vertex is
+/// not a thumb target. Color is white: the orange comes from
+/// the uniform tint.
+fn point_quad_vertices(points: &[Vec3]) -> Vec<Vertex> {
+    const CORNERS: [[f32; 2]; 6] = [
+        [-1.0, -1.0],
+        [1.0, -1.0],
+        [1.0, 1.0],
+        [-1.0, -1.0],
+        [1.0, 1.0],
+        [-1.0, 1.0],
+    ];
+    let mut verts = Vec::with_capacity(points.len() * CORNERS.len());
+    for point in points {
+        for corner in CORNERS {
+            verts.push(Vertex {
+                position: point.to_array(),
+                normal: [0.0, 0.0, 1.0],
+                color: [1.0, 1.0, 1.0],
+                data: corner,
+            });
+        }
+    }
+    verts
+}
+
+/// Builds the solid mesh and edge lines for one primitive kind from
+/// forge-core's CPU geometry.
+fn primitive_buffers(device: &wgpu::Device, kind: PrimitiveKind) -> PrimitiveBuffers {
+    mesh_buffers(device, &primitive_mesh(kind), &wireframe_edges(kind))
+}
+
+/// Builds GPU buffers for one dynamic (edited/modified) mesh.
+/// Runs only when the mesh's version key changes.
+fn mesh_buffers(
+    device: &wgpu::Device,
+    mesh: &MeshData,
+    edges: &[(Vec3, Vec3)],
+) -> PrimitiveBuffers {
+    let verts = mesh_vertices(mesh, FACE_COLOR);
+    let edge_verts = edge_vertices(edges, EDGE_COLOR);
     PrimitiveBuffers {
         index_count: mesh.indices.len() as u32,
-        vertices: vertex_buffer(device, &verts, "ainforge primitive vertices"),
+        vertices: vertex_buffer(device, &verts, "ainforge mesh vertices"),
         indices: index_buffer(device, &mesh.indices),
         edge_vertex_count: edge_verts.len() as u32,
-        edge_vertices: vertex_buffer(device, &edge_verts, "ainforge primitive edges"),
+        edge_vertices: vertex_buffer(device, &edge_verts, "ainforge mesh edges"),
+    }
+}
+
+/// Builds GPU buffers for one edit-mode selection overlay.
+/// Face and edge colors are white; the orange and its alpha
+/// come from the uniform tint, so one buffer set serves every
+/// selection state.
+fn overlay_buffers(device: &wgpu::Device, overlay: &EditOverlay) -> OverlayBuffers {
+    let face_verts = mesh_vertices(&overlay.faces, [1.0, 1.0, 1.0]);
+    let edge_verts = edge_vertices(&overlay.edges, [1.0, 1.0, 1.0]);
+    let point_verts = point_quad_vertices(&overlay.vertices);
+    OverlayBuffers {
+        face_index_count: overlay.faces.indices.len() as u32,
+        face_vertices: vertex_buffer(device, &face_verts, "ainforge overlay faces"),
+        face_indices: index_buffer(device, &overlay.faces.indices),
+        edge_vertex_count: edge_verts.len() as u32,
+        edge_vertices: vertex_buffer(device, &edge_verts, "ainforge overlay edges"),
+        point_vertex_count: point_verts.len() as u32,
+        point_vertices: vertex_buffer(device, &point_verts, "ainforge overlay points"),
     }
 }
 
@@ -711,5 +1028,46 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn dynamic_vertex_builders_keep_counts_and_colors() {
+        // Edited cube through the real core path: flat-shaded
+        // triangles plus the 12 true edges, no diagonals.
+        let mesh = forge_core::EditMesh::from_primitive(PrimitiveKind::Cube);
+        let data = mesh.to_mesh_data();
+        let verts = mesh_vertices(&data, FACE_COLOR);
+        assert_eq!(verts.len(), data.positions.len());
+        assert!(verts.iter().all(|v| v.color == FACE_COLOR));
+        let edges = edge_vertices(
+            &mesh
+                .edges()
+                .iter()
+                .map(|&(a, b)| (mesh.vertices[a as usize], mesh.vertices[b as usize]))
+                .collect::<Vec<_>>(),
+            EDGE_COLOR,
+        );
+        assert_eq!(edges.len(), 24);
+    }
+
+    #[test]
+    fn point_quads_carry_corner_signs() {
+        let verts = point_quad_vertices(&[Vec3::new(1.0, 2.0, 3.0), Vec3::ZERO]);
+        assert_eq!(verts.len(), 12);
+        // Every vertex sits on its point; expansion is the
+        // shader's job, driven by the corner signs in data.
+        assert!(verts[..6].iter().all(|v| v.position == [1.0, 2.0, 3.0]));
+        let signs: Vec<[f32; 2]> = verts[..6].iter().map(|v| v.data).collect();
+        assert!(signs.contains(&[-1.0, -1.0]));
+        assert!(signs.contains(&[1.0, 1.0]));
+        assert!(point_quad_vertices(&[]).is_empty());
+    }
+
+    #[test]
+    fn uniforms_fit_the_slot() {
+        // The dynamic-offset slot is 256 bytes; the uniform
+        // block (with camera right/up for vertex points) must
+        // stay inside it.
+        assert!(std::mem::size_of::<Uniforms>() <= SLOT as usize);
     }
 }

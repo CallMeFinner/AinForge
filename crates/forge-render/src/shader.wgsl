@@ -1,11 +1,15 @@
 // One uniform block per draw, selected by dynamic offset:
 // view-projection, model transform, tint (rgb + alpha), light
-// settings, and camera position for grid distance fade:
+// settings, camera position for grid distance fade, and the
+// camera right/up axes for edit-mode vertex points:
 // light.x is sun strength (0 = sun hidden, flat dim shading),
 // light.y is the unlit flag (1 = full color, grid/outline),
 // light.z is the grid-fade flag (1 = grid fades to horizon),
 // light.w is the draw mode: 0 normal, 1 blob shadow (radial
-// alpha falloff), 2 selection outline (pulled toward camera).
+// alpha falloff), 2 selection outline / edit overlay (pulled
+// toward camera), 3 vertex points (billboard quads expanded
+// along right/up by right.w world units; the corner signs
+// ride in the vertex data).
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -13,6 +17,8 @@ struct Uniforms {
     tint: vec4<f32>,
     light: vec4<f32>,
     camera: vec4<f32>,
+    right: vec4<f32>,
+    up: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -22,6 +28,7 @@ struct VertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
     // x: grid line kind (1 minor, 2 major, 3 axis, 0 not grid).
+    // Mode 3 reuses both components as billboard corner signs.
     @location(3) data: vec2<f32>,
 };
 
@@ -36,17 +43,25 @@ struct VertexOut {
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     var out: VertexOut;
-    let world = u.model * vec4<f32>(in.position, 1.0);
-    var clip = u.view_proj * world;
+    var world = (u.model * vec4<f32>(in.position, 1.0)).xyz;
+    if (u.light.w > 2.5) {
+        // Vertex point: expand the quad corner in world space
+        // along the camera axes, so the point keeps its screen
+        // size at any zoom. Point size in wgpu is one pixel on
+        // the phone drivers, which is why this is a quad.
+        world += (u.right.xyz * in.data.x + u.up.xyz * in.data.y) * u.right.w;
+    }
+    var clip = u.view_proj * vec4<f32>(world, 1.0);
     if (u.light.w > 1.5) {
-        // Selection outline: pull the line a hair toward the
-        // camera in depth so it wins against the solid face it
-        // sits on instead of z-fighting into dashes. Hidden
-        // edges are far behind the face, so they stay occluded.
+        // Selection outline / edit overlay: pull the draw a hair
+        // toward the camera in depth so it wins against the
+        // solid face it sits on instead of z-fighting into
+        // dashes. Hidden edges are far behind the face, so they
+        // stay occluded.
         clip.z = max(clip.z - 0.002 * clip.w, 0.0);
     }
     out.clip = clip;
-    out.world = world.xyz;
+    out.world = world;
     out.local = in.position.xy;
     out.grid_kind = in.data.x;
     // Fixed sun direction; the sun object is a scene entry, its
