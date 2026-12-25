@@ -6,12 +6,11 @@
 //! agree with the viewport rect the UI laid out last frame.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use forge_core::{ray_aabb, ObjectKind};
-use forge_render::FrameScene;
-use glam::Vec3;
+use forge_render::{DrawObject, FrameScene};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
@@ -38,6 +37,14 @@ struct Press {
     /// A second finger joined this gesture at some point. Such a
     /// press must never end as a tap-pick.
     multi_touch: bool,
+    /// This press grabbed a gizmo axis; moves drag the gizmo.
+    gizmo: bool,
+    /// Leftover finger after its pinch partner lifted. It must
+    /// not orbit/pan until it lifts and presses again (or a
+    /// new finger joins and pinch resumes from fresh
+    /// positions), otherwise the camera jumps the moment the
+    /// pinch ends.
+    dead: bool,
 }
 
 pub struct App {
@@ -53,14 +60,14 @@ pub struct App {
     last_frame: Instant,
 }
 
-impl Default for App {
-    fn default() -> Self {
+impl App {
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
         Self {
             window: None,
             gpu: None,
             egui_ctx: egui::Context::default(),
             egui_state: None,
-            editor: Editor::default(),
+            editor: Editor::new(data_dir),
             presses: HashMap::new(),
             pinch_distance: None,
             cursor: (0.0, 0.0),
@@ -68,19 +75,7 @@ impl Default for App {
             last_frame: Instant::now(),
         }
     }
-}
 
-/// Layout rect (egui points, zoom included) to physical pixels.
-fn viewport_px(rect: egui::Rect, ppp: f32) -> (f32, f32, f32, f32) {
-    (
-        rect.min.x * ppp,
-        rect.min.y * ppp,
-        (rect.width() * ppp).max(1.0),
-        (rect.height() * ppp).max(1.0),
-    )
-}
-
-impl App {
     /// Viewport rect in physical pixels, from last frame's layout.
     fn viewport_px(&self) -> (f32, f32, f32, f32) {
         viewport_px(self.editor.viewport_rect, self.egui_ctx.pixels_per_point())
@@ -91,18 +86,51 @@ impl App {
         pos.0 >= x as f64 && pos.1 >= y as f64 && pos.0 <= (x + w) as f64 && pos.1 <= (y + h) as f64
     }
 
+    /// Physical pixels to egui points (gizmo math lives in points).
+    fn to_points(&self, pos: (f64, f64)) -> egui::Pos2 {
+        let ppp = self.egui_ctx.pixels_per_point() as f64;
+        egui::pos2((pos.0 / ppp) as f32, (pos.1 / ppp) as f32)
+    }
+
     fn press_started(&mut self, id: u64, pos: (f64, f64), force_pan: bool) {
-        // A press over floating egui UI (the About window) belongs
-        // to egui, even though it sits inside the viewport rect.
-        // egui-winit already recorded this press position, and the
-        // area map is from last frame, when the window was drawn.
-        let in_viewport = self.in_viewport(pos) && !self.egui_ctx.is_pointer_over_egui();
-        let multi_touch = !self.presses.is_empty();
-        if multi_touch {
+        // A press over floating egui UI (menu, add panel, redo
+        // panel, About) belongs to egui, even though it sits inside
+        // the viewport rect. The rects are from last frame, when
+        // the panels were drawn.
+        let in_viewport = self.in_viewport(pos)
+            && !self.egui_ctx.is_pointer_over_egui()
+            && !self.editor.over_floating_panel(self.to_points(pos));
+        // A fresh finger joining a leftover dead finger resumes
+        // pinch from current positions instead of leaving the
+        // dead finger stuck until it re-presses.
+        if in_viewport {
             for press in self.presses.values_mut() {
-                press.multi_touch = true;
+                if press.dead && press.in_viewport {
+                    press.dead = false;
+                    press.multi_touch = true;
+                    press.start = press.last;
+                }
             }
         }
+        let multi_touch = !self.presses.is_empty();
+        if multi_touch {
+            // A second finger turns the gesture into pan/pinch; a
+            // gizmo drag in progress is abandoned, not committed.
+            if self.editor.gizmo_active() {
+                self.editor.gizmo_cancel();
+            }
+            for press in self.presses.values_mut() {
+                press.multi_touch = true;
+                press.gizmo = false;
+            }
+        }
+        // Transform tools grab a gizmo axis first; a press that
+        // misses every axis falls through to orbiting, so the
+        // viewport never feels dead.
+        let gizmo = in_viewport
+            && !multi_touch
+            && !force_pan
+            && self.editor.gizmo_press(self.to_points(pos));
         self.presses.insert(
             id,
             Press {
@@ -112,9 +140,11 @@ impl App {
                 in_viewport,
                 force_pan,
                 multi_touch,
+                gizmo,
+                dead: false,
             },
         );
-        if self.presses.len() == 2 {
+        if self.presses.len() >= 2 {
             self.pinch_distance = self.two_press_distance();
         }
     }
@@ -126,12 +156,24 @@ impl App {
         let delta = (pos.0 - press.last.0, pos.1 - press.last.1);
         let was_in_viewport = press.in_viewport;
         let force_pan = press.force_pan;
+        let gizmo = press.gizmo;
+        let dead = press.dead;
         press.last = pos;
-        if !was_in_viewport {
+        if !was_in_viewport || dead {
+            // Dead leftover finger: track its position (so a
+            // resumed pinch starts from truth) but move nothing.
+            return;
+        }
+        if gizmo {
+            self.editor.gizmo_drag_to(self.to_points(pos));
             return;
         }
 
-        let viewport_presses = self.presses.values().filter(|p| p.in_viewport).count();
+        let viewport_presses = self
+            .presses
+            .values()
+            .filter(|p| p.in_viewport && !p.dead)
+            .count();
         if viewport_presses >= 2 {
             // Two fingers: pinch zooms, centroid movement pans.
             // Each finger reports half the centroid delta, so the
@@ -156,13 +198,15 @@ impl App {
                     .camera
                     .pan(delta.0 as f32, delta.1 as f32, height);
             }
-            Tool::Select | Tool::Orbit if force_pan => {
+            _ if force_pan => {
                 let height = self.viewport_px().3;
                 self.editor
                     .camera
                     .pan(delta.0 as f32, delta.1 as f32, height);
             }
-            Tool::Select | Tool::Orbit => {
+            // Select, Orbit, and transform-tool drags that missed
+            // the gizmo all orbit.
+            _ => {
                 self.editor.camera.orbit(delta.0 as f32, delta.1 as f32);
             }
         }
@@ -175,12 +219,39 @@ impl App {
         if self.presses.len() < 2 {
             self.pinch_distance = None;
         }
+        // Pinch partner lifted: the remaining viewport finger
+        // goes dead until it re-presses (or a new finger joins),
+        // so ending a pinch never turns into an orbit jump.
+        if press.in_viewport {
+            for remaining in self.presses.values_mut() {
+                if remaining.in_viewport {
+                    remaining.dead = true;
+                    remaining.multi_touch = true;
+                    remaining.gizmo = false;
+                }
+            }
+        }
+        if press.gizmo {
+            if cancelled {
+                self.editor.gizmo_cancel();
+            } else {
+                self.editor.gizmo_release();
+            }
+            return;
+        }
         if cancelled || !press.in_viewport || press.force_pan || press.multi_touch {
             return;
         }
         let moved = ((pos.0 - press.start.0).powi(2) + (pos.1 - press.start.1).powi(2)).sqrt();
         let quick = press.started.elapsed().as_millis() < 400;
-        if moved <= TAP_SLOP_PX && quick && self.editor.tool == Tool::Select {
+        // Tap picks in Select and in transform tools (so the next
+        // object can be grabbed without switching tools). Orbit
+        // and Pan taps do nothing.
+        let tap_picks = matches!(
+            self.editor.tool,
+            Tool::Select | Tool::Move | Tool::Rotate | Tool::Scale
+        );
+        if moved <= TAP_SLOP_PX && quick && tap_picks {
             self.pick(pos);
         }
     }
@@ -189,23 +260,21 @@ impl App {
         let mut points = self
             .presses
             .values()
-            .filter(|p| p.in_viewport)
+            .filter(|p| p.in_viewport && !p.dead)
             .map(|p| p.last);
         let a = points.next()?;
         let b = points.next()?;
         Some(((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2)).sqrt())
     }
 
-    /// Tap select: ray from the camera through the tap point
-    /// against the cube. Empty space deselects.
+    /// Tap select: ray from the camera through the tap point.
+    /// Empty space deselects.
     fn pick(&mut self, pos: (f64, f64)) {
         let (x, y, w, h) = self.viewport_px();
         let ndc_x = ((pos.0 - x as f64) / w as f64) as f32 * 2.0 - 1.0;
         let ndc_y = 1.0 - ((pos.1 - y as f64) / h as f64) as f32 * 2.0;
         let ray = self.editor.camera.ray(ndc_x, ndc_y, w / h);
-        let cube = self.editor.scene.cube();
-        let hit = cube.visible && ray_aabb(ray, cube.location, Vec3::ONE).is_some();
-        self.editor.scene.selected = if hit { Some(cube.id) } else { None };
+        self.editor.scene.selected = self.editor.scene.pick(ray);
     }
 
     fn render(&mut self) {
@@ -240,6 +309,8 @@ impl App {
             window.scale_factor() as f32,
         );
 
+        self.editor.tick_autosave();
+
         let raw_input = egui_state.take_egui_input(&window);
         let editor = &mut self.editor;
         let fps = self.fps;
@@ -251,13 +322,23 @@ impl App {
         // the viewport this frame, not one frame late.
         let viewport_px = viewport_px(self.editor.viewport_rect, full_output.pixels_per_point);
 
-        let cube = self.editor.scene.cube();
-        let scene = FrameScene {
-            cube_location: cube.location,
-            cube_visible: cube.visible,
-            cube_selected: self.editor.scene.selected == Some(cube.id)
-                && cube.kind == ObjectKind::Cube,
-            sun_visible: self.editor.scene.sun_visible(),
+        // Only effectively-visible meshes draw: hiding a parent
+        // hides its children too.
+        let scene = &self.editor.scene;
+        let frame_scene = FrameScene {
+            objects: scene
+                .objects()
+                .iter()
+                .filter(|o| o.is_mesh() && scene.effectively_visible(o.id))
+                .filter_map(|o| {
+                    o.primitive().map(|kind| DrawObject {
+                        kind,
+                        model: scene.world_matrix(o.id),
+                        selected: scene.selected == Some(o.id),
+                    })
+                })
+                .collect(),
+            sun_visible: scene.sun_visible(),
             shading: self.editor.shading,
         };
         gpu.draw(
@@ -268,9 +349,19 @@ impl App {
             full_output.pixels_per_point,
             viewport_px,
             &self.editor.camera,
-            scene,
+            frame_scene,
         );
     }
+}
+
+/// Layout rect (egui points, zoom included) to physical pixels.
+fn viewport_px(rect: egui::Rect, ppp: f32) -> (f32, f32, f32, f32) {
+    (
+        rect.min.x * ppp,
+        rect.min.y * ppp,
+        (rect.width() * ppp).max(1.0),
+        (rect.height() * ppp).max(1.0),
+    )
 }
 
 impl ApplicationHandler for App {
@@ -310,8 +401,14 @@ impl ApplicationHandler for App {
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        // Android is taking the window; drop the GPU surface so the
-        // next resume recreates it cleanly instead of crashing.
+        // Android is taking the window; save work first, then drop
+        // the GPU surface so the next resume recreates it cleanly
+        // instead of crashing. A gizmo drag interrupted here is
+        // cancelled BEFORE the autosave flush, so the file holds
+        // the pre-drag scene the editor also returns to — never
+        // a half-dragged transform.
+        self.editor.gizmo_cancel();
+        self.editor.flush_autosave();
         self.gpu = None;
         // egui uploads its font atlas once and never resends it. A
         // fresh GPU has no textures, so the context starts over too
@@ -334,7 +431,11 @@ impl ApplicationHandler for App {
             let _ = state.on_window_event(&window, &event);
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.editor.gizmo_cancel();
+                self.editor.flush_autosave();
+                event_loop.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(size.width, size.height);

@@ -6,10 +6,10 @@
 
 use glam::{Mat4, Vec3};
 
-const MIN_DISTANCE: f32 = 2.5;
-const MAX_DISTANCE: f32 = 60.0;
+pub(crate) const MIN_DISTANCE: f32 = 2.5;
+pub(crate) const MAX_DISTANCE: f32 = 60.0;
 /// Pitch stops just short of the poles so the view never flips.
-const MAX_PITCH: f32 = 1.45;
+pub(crate) const MAX_PITCH: f32 = 1.45;
 
 #[derive(Clone, Copy, Debug)]
 pub struct OrbitCamera {
@@ -87,6 +87,33 @@ impl OrbitCamera {
         }
     }
 
+    /// Project a world point to NDC. Returns `(ndc_x, ndc_y,
+    /// view_depth)` where depth is the distance along the camera
+    /// forward axis (smaller is nearer, for sorting overlays), or
+    /// `None` when the point is behind the camera. NDC outside
+    /// -1..1 simply means off-screen; that is the caller's call.
+    pub fn project(&self, point: Vec3, aspect: f32) -> Option<(f32, f32, f32)> {
+        let (_, _, forward) = self.basis();
+        let view_depth = (point - self.eye()).dot(forward);
+        if view_depth <= 0.0 {
+            return None;
+        }
+        let clip = self.view_proj(aspect) * point.extend(1.0);
+        if clip.w <= 1e-6 {
+            return None;
+        }
+        Some((clip.x / clip.w, clip.y / clip.w, view_depth))
+    }
+
+    /// How much of a world axis's length survives projection, as a
+    /// factor in 0..=1: 1 when the axis is parallel to the screen,
+    /// near 0 when it points at the camera. See
+    /// [`projected_axis_factor`].
+    pub fn projected_axis_factor(&self, axis_world: Vec3) -> f32 {
+        let (right, up, _) = self.basis();
+        projected_axis_factor(axis_world, right, up)
+    }
+
     /// Ray through a viewport point in NDC (-1..1, Y up).
     pub fn ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Ray {
         let (right, up, forward) = self.basis();
@@ -98,6 +125,32 @@ impl OrbitCamera {
             dir,
         }
     }
+}
+
+/// Projected length factor for a gizmo axis: the screen length of
+/// a unit world axis, relative to an axis parallel to the screen
+/// (which projects at full length). `right`/`up` are the camera
+/// basis from [`OrbitCamera::basis`]; the axis need not be unit.
+///
+/// Derivation: at the gizmo's depth, a world offset `v` moves on
+/// screen by `base * (v·right, -v·up)` points, where `base` is the
+/// points-per-world-unit scale. The viewport aspect cancels —
+/// NDC x is divided by aspect but multiplied back by the viewport
+/// width — so the factor needs no viewport size and is simply
+/// `sqrt((a·right)^2 + (a·up)^2)` for a unit axis, i.e.
+/// `sqrt(1 - (a·forward)^2)`. This is the orthographic-at-center
+/// approximation; exact endpoints still come from
+/// [`OrbitCamera::project`]. The gizmo uses the factor to skip
+/// axes pointing at the camera and to correct drag sensitivity
+/// (`world_per_point / factor`) on foreshortened axes. A zero or
+/// non-finite axis yields 0.
+pub fn projected_axis_factor(axis_world: Vec3, right: Vec3, up: Vec3) -> f32 {
+    if !axis_world.is_finite() || axis_world.length_squared() <= 1e-12 {
+        return 0.0;
+    }
+    let axis = axis_world.normalize();
+    let (x, y) = (axis.dot(right), axis.dot(up));
+    (x * x + y * y).sqrt().clamp(0.0, 1.0)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -198,6 +251,30 @@ mod tests {
     }
 
     #[test]
+    fn project_target_is_screen_center() {
+        let cam = OrbitCamera::starter();
+        let (x, y, depth) = cam.project(cam.target, 16.0 / 9.0).expect("in front");
+        assert!(x.abs() < 1e-4 && y.abs() < 1e-4);
+        assert!((depth - cam.distance).abs() < 1e-3);
+    }
+
+    #[test]
+    fn project_behind_camera_is_none() {
+        let cam = OrbitCamera::starter();
+        let (_, _, forward) = cam.basis();
+        assert_eq!(cam.project(cam.eye() - forward * 5.0, 1.0), None);
+    }
+
+    #[test]
+    fn project_right_and_up_are_positive() {
+        let cam = OrbitCamera::starter();
+        let (right, up, _) = cam.basis();
+        let (x, _, _) = cam.project(cam.target + right, 1.0).expect("in front");
+        let (_, y, _) = cam.project(cam.target + up, 1.0).expect("in front");
+        assert!(x > 0.0 && y > 0.0);
+    }
+
+    #[test]
     fn reset_restores_starter_view() {
         let mut cam = OrbitCamera::starter();
         cam.orbit(200.0, 90.0);
@@ -207,5 +284,62 @@ mod tests {
         let fresh = OrbitCamera::starter();
         assert!(close(cam.eye(), fresh.eye()));
         assert!(close(cam.target, fresh.target));
+    }
+
+    #[test]
+    fn projected_axis_factor_at_starter_camera() {
+        // Starter yaw -0.785, pitch 0.55: X and Y sit
+        // near-symmetrically at yaw ~-45 degrees, so their
+        // factors nearly match; Z's factor is cos(pitch).
+        let cam = OrbitCamera::starter();
+        let x = cam.projected_axis_factor(Vec3::X);
+        let y = cam.projected_axis_factor(Vec3::Y);
+        let z = cam.projected_axis_factor(Vec3::Z);
+        assert!((x - 0.798).abs() < 1e-3, "x factor {x}");
+        assert!((y - x).abs() < 1e-3, "x {x} vs y {y}");
+        assert!((z - 0.55_f32.cos()).abs() < 1e-4, "z factor {z}");
+
+        // Cross-check against exact projection: the screen length
+        // of a short axis segment at the target, relative to the
+        // camera-right segment, matches the factor.
+        let aspect = 16.0 / 9.0;
+        let screen_len = |point: Vec3| {
+            let (cx, cy, _) = cam.project(cam.target, aspect).unwrap();
+            let (px, py, _) = cam.project(point, aspect).unwrap();
+            // NDC to points on a 1600x900 viewport.
+            Vec3::new((px - cx) * 800.0, (py - cy) * 450.0, 0.0).length()
+        };
+        let (right, _, _) = cam.basis();
+        let base = screen_len(cam.target + right * 0.01);
+        for (axis, factor) in [(Vec3::X, x), (Vec3::Y, y), (Vec3::Z, z)] {
+            let ratio = screen_len(cam.target + axis * 0.01) / base;
+            assert!(
+                (ratio - factor).abs() < 1e-3,
+                "axis {axis} projected ratio {ratio} vs factor {factor}"
+            );
+        }
+    }
+
+    #[test]
+    fn projected_axis_factor_near_camera_axis() {
+        let cam = OrbitCamera::starter();
+        let (right, up, forward) = cam.basis();
+        // Screen-parallel axes project at full length; the view
+        // axis itself collapses to a point.
+        assert!((projected_axis_factor(right, right, up) - 1.0).abs() < 1e-6);
+        assert!((projected_axis_factor(up, right, up) - 1.0).abs() < 1e-6);
+        assert!(projected_axis_factor(forward, right, up) < 1e-6);
+        assert!(projected_axis_factor(-forward, right, up) < 1e-6);
+        // 10 degrees off the view axis: factor is sin(10 degrees).
+        let tilted = forward * 10.0_f32.to_radians().cos() + right * 10.0_f32.to_radians().sin();
+        let factor = projected_axis_factor(tilted, right, up);
+        assert!(
+            (factor - 10.0_f32.to_radians().sin()).abs() < 1e-5,
+            "near-axis factor {factor}"
+        );
+        // Non-unit axes normalize; degenerate axes yield 0.
+        assert!((projected_axis_factor(right * 5.0, right, up) - 1.0).abs() < 1e-6);
+        assert_eq!(projected_axis_factor(Vec3::ZERO, right, up), 0.0);
+        assert_eq!(projected_axis_factor(Vec3::splat(f32::NAN), right, up), 0.0);
     }
 }

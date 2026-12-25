@@ -22,3 +22,9 @@ egui-winit.workspace = true
 glam.workspace = true
 pollster.workspace = true
 log.workspace = true
+
+# MediaStore export (src/downloads.rs) talks to Java on Android
+# only; the desktop build never links JNI. Version matches
+# AinsoftStudio-Engine, where this saving pattern already runs.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.5"

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
-description = "AinForge wgpu viewport renderer (cube, grid, selection outline)"
+description = "AinForge wgpu viewport renderer (primitives, grid, selection outline)"
 
 [dependencies]
 forge-core.workspace = true

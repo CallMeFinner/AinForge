@@ -188,7 +188,7 @@ impl Gpu {
             pass.set_viewport(vx, vy, vw, vh, 0.0, 1.0);
             pass.set_scissor_rect(vx as u32, vy as u32, vw as u32, vh as u32);
             self.renderer
-                .draw(&self.queue, &mut pass, camera, vw / vh, scene);
+                .draw(&self.queue, &mut pass, camera, vw / vh, &scene);
 
             // egui over the full surface again.
             pass.set_viewport(0.0, 0.0, sw, sh, 0.0, 1.0);

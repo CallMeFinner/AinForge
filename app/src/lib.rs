@@ -3,9 +3,12 @@
 //! layout, `gpu` owns the wgpu surface.
 
 mod app;
+mod downloads;
 mod gpu;
 mod ui;
 mod zoom;
+
+use std::path::PathBuf;
 
 use winit::event_loop::{ControlFlow, EventLoop};
 
@@ -34,8 +37,8 @@ fn init_logging() {
     log::set_max_level(log::LevelFilter::Info);
 }
 
-fn run_with_event_loop(event_loop: EventLoop<()>) {
-    let mut app = App::default();
+fn run_with_event_loop(event_loop: EventLoop<()>, data_dir: Option<PathBuf>) {
+    let mut app = App::new(data_dir);
     // Redraw requests drive the frame loop. Poll would spin a CPU
     // core while the app is in the background.
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -45,10 +48,12 @@ fn run_with_event_loop(event_loop: EventLoop<()>) {
 }
 
 /// Desktop entry (development). Android uses `android_main` below.
+/// Projects go in a subfolder of the working directory; exports
+/// go to ./exports (see downloads.rs).
 pub fn run() {
     init_logging();
     match EventLoop::new() {
-        Ok(event_loop) => run_with_event_loop(event_loop),
+        Ok(event_loop) => run_with_event_loop(event_loop, std::env::current_dir().ok()),
         Err(error) => log::error!("event loop creation failed: {error}"),
     }
 }
@@ -67,8 +72,15 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
             | winit::platform::android::activity::WindowManagerFlags::LAYOUT_IN_SCREEN,
         winit::platform::android::activity::WindowManagerFlags::empty(),
     );
+    // Exports go to public Downloads/AinForge through MediaStore;
+    // the saver needs the VM and activity pointers before the
+    // handle moves into the event loop builder.
+    downloads::init_android(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
+    // Private app storage: projects/ lives here, no storage
+    // permission needed.
+    let data_dir = app.internal_data_path();
     match EventLoop::builder().with_android_app(app).build() {
-        Ok(event_loop) => run_with_event_loop(event_loop),
+        Ok(event_loop) => run_with_event_loop(event_loop, data_dir),
         Err(error) => log::error!("event loop creation failed: {error}"),
     }
 }

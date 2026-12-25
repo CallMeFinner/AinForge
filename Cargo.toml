@@ -31,6 +31,8 @@ egui-winit = { version = "0.38.1", features = ["android-native-activity"] }
 # No direct android-activity dependency: winit re-exports it, and the
 # versions must match exactly or linking fails.
 glam = "0.34"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "1.0"
 log = "0.4"

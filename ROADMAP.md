@@ -6,21 +6,25 @@ Dates are not promised. Order is the commitment.
 
 ## Phase 0: Viewport
 
-- [ ] App opens in landscape, default cube on a grid, FPS counter
-- [ ] Touch orbit, two-finger pan, pinch zoom, tap to select
-- [ ] Axis gizmo, solid and wireframe shading
-- [ ] Phone test: smooth orbit, correct proportions, no stretch on rotate
+- [x] App opens in landscape, default cube on a grid, FPS counter
+- [x] Touch orbit, two-finger pan, pinch zoom, tap to select
+- [x] Axis gizmo, solid and wireframe shading
+- [x] Phone test: smooth orbit, correct proportions, no stretch on rotate (passed on the OPPO A3x, 2026-12-25)
 
 ## Phase 1: Object mode and cloud projects
 
-- [ ] Add cube, sphere, cylinder, cone, plane, torus
-- [ ] Move, rotate, scale gizmo that stays glued to the object while dragging
-- [ ] Outliner: rename, duplicate, delete, hide, parent
-- [ ] Undo and redo for every action
-- [ ] Save and open `.aforge` projects, autosave
-- [ ] Export OBJ and glTF (.glb)
-- [ ] Sign in with Discord, projects sync to the cloud, open on another phone
-- [ ] Phone test: build a table and chair from primitives, save, reopen, export, open the .glb in another tool
+Phase 1A (local object mode) is built and awaiting its phone test.
+Phase 1B (Discord sign-in and cloud sync) follows separately.
+
+- [x] Add cube, sphere, cylinder, cone, plane, torus
+- [x] Move, rotate, scale gizmo that stays glued to the object while dragging
+- [x] Outliner: rename, duplicate, delete, hide, parent
+- [x] Undo and redo for scene actions (add, delete, transform, rename, hide, parent)
+- [x] Save and open `.aforge` projects, autosave
+- [x] Export OBJ and glTF (.glb)
+- [x] Export Roblox model (.rbxmx) as native Parts
+- [ ] Sign in with Discord, projects sync to the cloud, open on another phone (Phase 1B)
+- [ ] Phone test: build a table and chair from primitives, save, reopen, export, open the .glb in another tool, import the .rbxmx in Roblox Studio
 
 ## Phase 2: Edit mode
 
