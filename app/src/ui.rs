@@ -92,6 +92,9 @@ struct GizmoDrag {
     rotate_sign: f32,
     /// Move: world offset. Rotate: degrees. Scale: factor.
     value: f32,
+    /// Scale component at drag start, so the drag factor can be
+    /// clamped to an actual scale range (0.05..=20).
+    start_scale: f32,
 }
 
 /// Blender-style redo panel shown after a gizmo drag. Adjusting the
@@ -1015,7 +1018,14 @@ impl Editor {
                 -1.0
             },
             value: if self.tool == Tool::Scale { 1.0 } else { 0.0 },
+            start_scale: self
+                .scene
+                .get(geom.id)
+                .map(|o| o.transform.scale[axis])
+                .unwrap_or(1.0),
         });
+        // A new drag replaces any stale redo panel.
+        self.redo_panel = None;
         true
     }
 
@@ -1033,7 +1043,11 @@ impl Editor {
         let foreshorten = drag.axis_screen_len / GIZMO_LEN_PT;
         drag.value = match drag.tool {
             Tool::Move => delta.dot(drag.axis_screen_dir) * drag.world_per_pt / foreshorten,
-            Tool::Scale => (1.0 + delta.dot(drag.axis_screen_dir) / drag.axis_screen_len).max(0.01),
+            Tool::Scale => scale_drag_factor(
+                delta.dot(drag.axis_screen_dir),
+                drag.axis_screen_len,
+                drag.start_scale,
+            ),
             Tool::Rotate => {
                 let start = drag.start_pos - drag.center;
                 let now = pos - drag.center;
@@ -1169,11 +1183,25 @@ fn apply_gizmo_value(
         }
         Tool::Scale => {
             if let (Some(start), Some(object)) = (base.get(id), scene.get_mut(id)) {
-                object.transform.scale[axis] = (start.transform.scale[axis] * value).max(0.05);
+                object.transform.scale[axis] =
+                    (start.transform.scale[axis] * value).clamp(0.05, 20.0);
             }
         }
         _ => {}
     }
+}
+
+/// Scale drag mapping: multiplicative and gentle. Dragging one
+/// full gizmo-axis length scales by e^0.55 ≈ 1.73x (the old
+/// linear mapping doubled, and dragging back one axis length
+/// hit zero — the 0.01 sliver in kaizen's phone video). The
+/// factor is clamped so the resulting scale stays in
+/// 0.05..=20 whatever the start scale was.
+fn scale_drag_factor(delta_along_axis_pt: f32, axis_screen_len_pt: f32, start_scale: f32) -> f32 {
+    let ratio = delta_along_axis_pt / axis_screen_len_pt.max(1.0);
+    let factor = (0.55 * ratio).exp();
+    let start = start_scale.abs().max(0.05);
+    factor.clamp(0.05 / start, 20.0 / start)
 }
 
 fn segment_distance(a: Pos2, b: Pos2, p: Pos2) -> f32 {
@@ -1197,6 +1225,15 @@ fn ring_distance(points: &[Pos2], p: Pos2) -> f32 {
 // -- layout ----------------------------------------------------------
 
 fn apply_theme(ctx: &egui::Context) {
+    // Once per egui context: cloning the style and re-setting it
+    // every frame cost real frame time on the phone. The flag
+    // lives in context data, so the fresh context created after
+    // Android suspend re-applies automatically.
+    let key = egui::Id::unique("ainforge_theme_applied");
+    if ctx.data(|data| data.get_temp::<bool>(key).unwrap_or(false)) {
+        return;
+    }
+    ctx.data_mut(|data| data.insert_temp(key, true));
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals.dark_mode = true;
     style.visuals.panel_fill = BG;
@@ -1315,8 +1352,8 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     pos2(right, rect.center().y),
                     Align2::RIGHT_CENTER,
                     fps_text,
-                    FontId::proportional(13.5),
-                    MUTED,
+                    FontId::proportional(15.5),
+                    TEXT,
                 );
                 let toggle_w = 166.0;
                 let toggle_rect = Rect::from_min_size(
@@ -1416,8 +1453,8 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                 pos2(rect.right() - 14.0, rect.center().y),
                 Align2::RIGHT_CENTER,
                 truncate(&editor.status, max_chars.max(10)),
-                FontId::proportional(13.0),
-                MUTED,
+                FontId::proportional(14.0),
+                TEXT,
             );
         });
 }
@@ -1445,6 +1482,11 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                 ui.horizontal(|ui| {
                     ui.add_space(8.0);
                     if tool_tile(ui, label, icon, editor.tool == tool).clicked() {
+                        if editor.tool != tool {
+                            // The redo panel belongs to the old
+                            // tool's drag; never leave it stale.
+                            editor.redo_panel = None;
+                        }
                         editor.tool = tool;
                     }
                 });
@@ -1777,10 +1819,18 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
     if editor.pending_edit_for.is_some_and(|other| other != id) {
         editor.commit_pending_edits();
     }
-    // Snapshot before any widget this frame can mutate the scene.
-    // The scene is small; cloning per frame while Props is open
-    // costs nothing next to rendering.
-    let frame_before = editor.scene.clone();
+    // Snapshot before any widget this frame can mutate the
+    // scene, but only while the user is actually interacting:
+    // cloning the scene every frame Props sits open was pure
+    // waste. A DragValue can only change while the pointer is
+    // down or the field has keyboard focus.
+    let interacting = ui.input(|input| input.pointer.any_down())
+        || ui.ctx().memory(|memory| memory.focused().is_some());
+    let frame_before = if interacting || editor.pending_edit.is_some() {
+        Some(editor.scene.clone())
+    } else {
+        None
+    };
     let mut edit_started = false;
     let mut edit_changed = false;
     let mut edit_ended = false;
@@ -1830,7 +1880,7 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
         }
     }
     if (edit_started || edit_changed) && editor.pending_edit.is_none() {
-        editor.pending_edit = Some(frame_before);
+        editor.pending_edit = frame_before;
         editor.pending_edit_for = Some(id);
     }
     if edit_changed {
@@ -2005,8 +2055,18 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
     let active_axis = editor.gizmo_drag.as_ref().map(|drag| drag.axis);
     for axis in 0..3 {
         let active = active_axis == Some(axis);
-        let color = if active { ORANGE } else { AXIS_COLORS[axis] };
-        let width = if active { 4.5 } else { 3.0 };
+        // Rotate rings: only the grabbed ring is bright; the
+        // other two dim so three full ellipses do not clutter.
+        let color = if active {
+            ORANGE
+        } else if editor.tool == Tool::Rotate && active_axis.is_some() {
+            AXIS_COLORS[axis].gamma_multiply(0.35)
+        } else if editor.tool == Tool::Rotate {
+            AXIS_COLORS[axis].gamma_multiply(0.65)
+        } else {
+            AXIS_COLORS[axis]
+        };
+        let width = if active { 5.0 } else { 3.0 };
         match editor.tool {
             Tool::Rotate => {
                 if geom.rings[axis].len() > 1 {
@@ -2014,6 +2074,16 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
                         geom.rings[axis].clone(),
                         Stroke::new(width, color),
                     ));
+                    // Label at the ring's highest screen point.
+                    if let Some(top) = geom.rings[axis].iter().min_by(|a, b| a.y.total_cmp(&b.y)) {
+                        painter.text(
+                            *top + vec2(0.0, -14.0),
+                            Align2::CENTER_CENTER,
+                            AXIS_NAMES[axis],
+                            FontId::proportional(15.0),
+                            color,
+                        );
+                    }
                 }
             }
             Tool::Move | Tool::Scale => {
@@ -2023,15 +2093,15 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
                     // Arrowhead: triangle pointing along the axis.
                     let dir = (end - geom.center).normalized();
                     let side = vec2(-dir.y, dir.x);
-                    let tip = end + dir * 14.0;
+                    let tip = end + dir * 18.0;
                     let base = end - dir * 2.0;
                     painter.add(egui::Shape::convex_polygon(
-                        vec![tip, base + side * 7.0, base - side * 7.0],
+                        vec![tip, base + side * 9.0, base - side * 9.0],
                         color,
                         Stroke::NONE,
                     ));
                 } else {
-                    let handle = Rect::from_center_size(end, vec2(15.0, 15.0));
+                    let handle = Rect::from_center_size(end, vec2(19.0, 19.0));
                     painter.rect_filled(handle, egui::CornerRadius::same(3), color);
                     if active {
                         painter.rect_stroke(
@@ -2043,10 +2113,10 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
                     }
                 }
                 painter.text(
-                    end + vec2(0.0, -16.0),
+                    end + vec2(0.0, -20.0),
                     Align2::CENTER_CENTER,
                     AXIS_NAMES[axis],
-                    FontId::proportional(13.0),
+                    FontId::proportional(15.0),
                     color,
                 );
             }
@@ -2061,7 +2131,7 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
 /// come from the real camera basis, so it turns as you orbit.
 fn draw_viewcube(ui: &egui::Ui, editor: &Editor) {
     let rect = editor.viewport_rect;
-    let center = pos2(rect.right() - 52.0, rect.top() + 52.0);
+    let center = pos2(rect.right() - 64.0, rect.top() + 64.0);
     let (right, up, _) = editor.camera.basis();
     let painter = ui.painter().with_clip_rect(rect);
     let axes = [
@@ -2070,23 +2140,23 @@ fn draw_viewcube(ui: &egui::Ui, editor: &Editor) {
         (Vec3::Z, AXIS_COLORS[2], "Z"),
     ];
     for (axis, color, label) in axes {
-        let end = center + vec2(axis.dot(right), -axis.dot(up)) * 30.0;
-        painter.line_segment([center, end], Stroke::new(2.5, color));
-        painter.circle_filled(end, 3.5, color);
+        let end = center + vec2(axis.dot(right), -axis.dot(up)) * 38.0;
+        painter.line_segment([center, end], Stroke::new(3.0, color));
+        painter.circle_filled(end, 4.5, color);
         painter.text(
-            end + vec2(0.0, -11.0),
+            end + vec2(0.0, -14.0),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(12.0),
+            FontId::proportional(14.0),
             color,
         );
     }
     painter.text(
-        center + vec2(0.0, 46.0),
+        center + vec2(0.0, 56.0),
         Align2::CENTER_CENTER,
         "Persp",
-        FontId::proportional(12.5),
-        MUTED,
+        FontId::proportional(14.0),
+        TEXT,
     );
 }
 
@@ -2106,7 +2176,7 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
-                ui.set_width(272.0);
+                ui.set_width(248.0);
                 if menu_button(ui, "New Project").clicked() {
                     editor.request_new_project();
                     editor.show_menu = false;
@@ -2139,7 +2209,7 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
                 }
                 ui.label(
                     egui::RichText::new("Cone exports as cylinder, torus as block in Roblox")
-                        .size(12.0)
+                        .size(13.0)
                         .color(MUTED),
                 );
                 ui.add_space(6.0);
@@ -2158,7 +2228,24 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
 }
 
 fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    button(ui, label, ui.available_width(), true, false)
+    // Compact rows: 48 tall for thumbs, label left-aligned at
+    // readable size, no giant empty button bodies.
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+    if response.hovered() || response.is_pointer_button_down_on() {
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(9),
+            Color32::from_rgb(0x2B, 0x30, 0x3B),
+        );
+    }
+    ui.painter().text(
+        pos2(rect.left() + 14.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(15.0),
+        TEXT,
+    );
+    response
 }
 
 fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
@@ -2199,6 +2286,19 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
         return;
     }
     let (tool, axis, value) = (panel.tool, panel.axis, panel.value);
+    // Scale panel shows the object's actual scale, not the drag
+    // factor: the factor (0.01 in kaizen's video) read as if the
+    // object had shrunk to 0.01 while the clamp held it at 0.05.
+    let start_scale = panel
+        .base_scene
+        .get(panel.id)
+        .map(|o| o.transform.scale[axis])
+        .unwrap_or(1.0);
+    let display_value = if tool == Tool::Scale {
+        (start_scale * value).clamp(0.05, 20.0)
+    } else {
+        value
+    };
     let verb = match tool {
         Tool::Move => "Move",
         Tool::Rotate => "Rotate",
@@ -2207,13 +2307,14 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
     };
     // Wide ranges grown to cover the full drag value, so the
     // panel opening never clamps the drag it is adjusting:
-    // Move at least ±100, Rotate ±3600, Scale 0.05..100.
+    // Move at least ±100, Rotate ±3600, Scale actual 0.05..20.
     let (range, speed, decimals) = match tool {
         Tool::Move => (wide_range(value, 100.0), 0.05, 2),
         Tool::Rotate => (wide_range(value, 3600.0), 0.5, 1),
-        Tool::Scale => (scale_range(value), 0.01, 2),
+        Tool::Scale => (0.05..=20.0, 0.01, 2),
         _ => (-1.0..=1.0, 0.01, 2),
     };
+    let mut shown = display_value;
     let mut changed = false;
     let mut close = false;
     let response = egui::Area::new(egui::Id::unique("ainforge_redo"))
@@ -2229,34 +2330,41 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
                             .strong()
                             .color(AXIS_COLORS[axis]),
                     );
-                    let spacer = (ui.available_width() - 84.0).max(0.0);
+                    let spacer = (ui.available_width() - 96.0).max(0.0);
                     ui.add_space(spacer);
-                    if button(ui, "Close", 84.0, true, false).clicked() {
+                    if button(ui, "Close", 96.0, true, false).clicked() {
                         close = true;
                     }
                 });
-                if let Some(panel) = &mut editor.redo_panel {
-                    ui.horizontal(|ui| {
-                        let value_response = ui.add_sized(
-                            [110.0, 48.0],
-                            egui::DragValue::new(&mut panel.value)
-                                .speed(speed)
-                                .fixed_decimals(decimals)
-                                .range(range.clone()),
-                        );
-                        let slider_response = ui.add_sized(
-                            [214.0, 48.0],
-                            egui::Slider::new(&mut panel.value, range).show_value(false),
-                        );
-                        changed = value_response.changed() || slider_response.changed();
-                    });
-                }
+                ui.horizontal(|ui| {
+                    let value_response = ui.add_sized(
+                        [110.0, 48.0],
+                        egui::DragValue::new(&mut shown)
+                            .speed(speed)
+                            .fixed_decimals(decimals)
+                            .range(range.clone()),
+                    );
+                    let slider_response = ui.add_sized(
+                        [214.0, 48.0],
+                        egui::Slider::new(&mut shown, range).show_value(false),
+                    );
+                    changed = value_response.changed() || slider_response.changed();
+                });
             });
         });
     editor.floating_rects.push(response.response.rect);
     if close {
         editor.redo_panel = None;
     } else if changed {
+        if let Some(panel) = &mut editor.redo_panel {
+            // Convert the shown actual scale back to a drag
+            // factor for apply_redo_value.
+            panel.value = if tool == Tool::Scale {
+                shown / start_scale.abs().max(0.05)
+            } else {
+                shown
+            };
+        }
         editor.apply_redo_value();
     }
 }
@@ -2636,5 +2744,33 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
             painter.line_segment([tip, tip + vec2(sign * 6.0, -1.0)], stroke);
             painter.line_segment([tip, tip + vec2(sign * 1.0, 6.0)], stroke);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scale_drag_factor;
+
+    #[test]
+    fn scale_drag_is_gentle_and_multiplicative() {
+        // No drag, no change. One axis-length drag: ~1.73x, not
+        // the old linear 2x; back one axis length: ~0.58x, never
+        // the zero/0.01 sliver from the phone video.
+        assert!((scale_drag_factor(0.0, 110.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((scale_drag_factor(110.0, 110.0, 1.0) - 1.733).abs() < 0.01);
+        assert!((scale_drag_factor(-110.0, 110.0, 1.0) - 0.577).abs() < 0.01);
+        // Symmetric: out then back by the same amount inverts.
+        let out = scale_drag_factor(55.0, 110.0, 1.0);
+        let back = scale_drag_factor(-55.0, 110.0, 1.0);
+        assert!((out * back - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scale_drag_clamps_actual_scale() {
+        // Huge drags clamp the resulting scale to 0.05..=20
+        // whatever the start scale was.
+        assert!((2.0 * scale_drag_factor(100_000.0, 110.0, 2.0) - 20.0).abs() < 1e-4);
+        assert!((2.0 * scale_drag_factor(-100_000.0, 110.0, 2.0) - 0.05).abs() < 1e-4);
+        assert!((0.1 * scale_drag_factor(-100_000.0, 110.0, 0.1) - 0.05).abs() < 1e-4);
     }
 }

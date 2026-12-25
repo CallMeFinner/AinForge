@@ -5,7 +5,7 @@
 //! chain. Only meshes can be parented or have children — the
 //! camera and sun are fixtures that always sit at the root.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
@@ -471,6 +471,49 @@ impl Scene {
         true
     }
 
+    /// Every effectively-visible mesh with its world matrix, in
+    /// one tree walk. The frame loop uses this instead of calling
+    /// `effectively_visible` + `world_matrix` per object, which
+    /// re-walked the parent chain (with fresh HashSet/Vec
+    /// allocations) for every object every frame.
+    pub fn visible_mesh_world_matrices(&self) -> Vec<(ObjectId, PrimitiveKind, Mat4)> {
+        let mut children: HashMap<Option<ObjectId>, Vec<&SceneObject>> = HashMap::new();
+        for object in &self.objects {
+            children.entry(object.parent).or_default().push(object);
+        }
+        let mut out = Vec::new();
+        let mut visited: HashSet<ObjectId> = HashSet::new();
+        // Stack of (object, parent world matrix, ancestors visible).
+        let mut stack: Vec<(&SceneObject, Mat4, bool)> = children
+            .get(&None)
+            .map(|roots| {
+                roots
+                    .iter()
+                    .rev()
+                    .map(|o| (*o, Mat4::IDENTITY, true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        while let Some((object, parent_world, ancestors_visible)) = stack.pop() {
+            if !visited.insert(object.id) {
+                continue;
+            }
+            let world = parent_world * object.transform.matrix();
+            let visible = ancestors_visible && object.visible;
+            if visible {
+                if let Some(kind) = object.primitive() {
+                    out.push((object.id, kind, world));
+                }
+            }
+            if let Some(kids) = children.get(&Some(object.id)) {
+                for kid in kids.iter().rev() {
+                    stack.push((kid, world, visible));
+                }
+            }
+        }
+        out
+    }
+
     /// Reparent (or unparent with `None`) keeping the world
     /// transform, so the object does not jump on screen. Rejects
     /// fixtures on either side, self-parenting, and cycles. Also
@@ -742,6 +785,24 @@ mod tests {
             "child still flagged visible"
         );
         assert!(!scene.effectively_visible(ObjectId(99)));
+    }
+
+    #[test]
+    fn visible_mesh_world_matrices_matches_per_object_walk() {
+        let mut scene = Scene::starter();
+        let child = scene.add_primitive(PrimitiveKind::Sphere);
+        assert!(scene.set_parent(child, Some(ObjectId(0))));
+        scene.get_mut(child).unwrap().transform.location = Vec3::new(1.0, 0.0, 0.0);
+
+        let draw = scene.visible_mesh_world_matrices();
+        assert_eq!(draw.len(), 2);
+        for (id, _, world) in &draw {
+            assert_eq!(*world, scene.world_matrix(*id));
+        }
+
+        // Hidden parent removes the whole subtree in one walk.
+        scene.get_mut(ObjectId(0)).unwrap().visible = false;
+        assert!(scene.visible_mesh_world_matrices().is_empty());
     }
 
     #[test]

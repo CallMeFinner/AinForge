@@ -326,16 +326,15 @@ impl App {
         // hides its children too.
         let scene = &self.editor.scene;
         let frame_scene = FrameScene {
+            // One tree walk for visibility + world matrices;
+            // per-object chain walks were a frame cost.
             objects: scene
-                .objects()
-                .iter()
-                .filter(|o| o.is_mesh() && scene.effectively_visible(o.id))
-                .filter_map(|o| {
-                    o.primitive().map(|kind| DrawObject {
-                        kind,
-                        model: scene.world_matrix(o.id),
-                        selected: scene.selected == Some(o.id),
-                    })
+                .visible_mesh_world_matrices()
+                .into_iter()
+                .map(|(id, kind, model)| DrawObject {
+                    kind,
+                    model,
+                    selected: scene.selected == Some(id),
                 })
                 .collect(),
             sun_visible: scene.sun_visible(),

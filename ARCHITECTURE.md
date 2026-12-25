@@ -7,7 +7,7 @@ AinForge is a Rust app. A small online backend is planned for Phase 1B; it does 
 Built so far (Phase 1A):
 
 - `forge-core`: scene data with index-based object IDs, primitive mesh generation, orbit camera math, tap picking, undo history, `.aforge` project format, OBJ/glTF/Roblox export. No rendering, no Android code. Unit tests run on any machine. The edit-mode mesh kernel and property registry land here in later phases.
-- `forge-render`: wgpu viewport renderer. Grid floor, axis lines, primitives in solid or wireframe shading, selection outline, one buffer per primitive kind. Materials, lights, shadows, and PNG render output land here in Phase 3.
+- `forge-render`: wgpu viewport renderer. Grid floor with distance fade, axis lines, primitives in solid or wireframe shading, feature-edge selection outline (no triangulation diagonals), blob contact shadows, one buffer per primitive kind. Materials, lights, shadow maps, and PNG render output land here in Phase 3.
 - `app` (crate `ainforge`): Android shell and egui editor. Thumb Forge layout, touch gestures, transform gizmo, outliner, properties, project files, Downloads export. Builds as a cdylib for Android and a desktop binary for development.
 
 Planned:
@@ -47,7 +47,7 @@ The test phone is an OPPO A3x with an Adreno 610. Rules that come from measuring
 
 - Two shadow-casting lights by default. Each extra shadow light costs far more than a plain light, so extra lights are fill lights without shadows.
 - Quality tiers (low, medium, high) scale shadow map size, render resolution, and effects. Features are scaled, not removed.
-- Mesh buffers are built once per primitive kind. Each frame uploads one small uniform block per visible object plus grid and outline, so upload cost grows with object count and stays small for table-and-chair scenes.
+- Mesh buffers are built once per primitive kind. Each frame stages all uniform blocks (grid, objects, outlines, contact shadows) and uploads them in one batched write; visibility and world matrices come from one scene tree walk, so frame CPU cost stays small for table-and-chair scenes.
 - Viewport target is 60 FPS on simple scenes. The FPS counter stays visible in development builds.
 
 ## Editor layout

@@ -6,7 +6,6 @@
 //! geometry per kind is shared by every object of that kind —
 //! objects only carry transforms.
 
-use std::collections::HashSet;
 use std::f32::consts::TAU;
 
 use glam::Vec3;
@@ -49,30 +48,76 @@ pub fn primitive_mesh(kind: PrimitiveKind) -> MeshData {
     }
 }
 
-/// Unique edges of the mesh's triangles, for wireframe overlay.
-/// Includes quad diagonals — it is the triangle wireframe, not a
-/// hand-picked outline. Dedup is by position, not vertex index,
-/// because flat-shaded corners are duplicated per face and their
-/// shared edges must not draw twice.
+/// Feature edges for wireframe and selection outlines: the
+/// edges a person would draw, never triangulation diagonals.
+/// A cube is its 12 edges; round kinds get rims, seams, and
+/// great circles so the outline reads without a triangle net.
 pub fn wireframe_edges(kind: PrimitiveKind) -> Vec<(Vec3, Vec3)> {
-    let mesh = primitive_mesh(kind);
-    // Exact bit keys; +0.0 folds -0.0 so mirrored corners match.
-    let key = |p: Vec3| {
-        let bits = |v: f32| if v == 0.0 { 0 } else { v.to_bits() };
-        (bits(p.x), bits(p.y), bits(p.z))
-    };
-    let mut seen = HashSet::new();
     let mut edges = Vec::new();
-    for triangle in mesh.indices.as_chunks::<3>().0 {
-        for (a, b) in [
-            (triangle[0], triangle[1]),
-            (triangle[1], triangle[2]),
-            (triangle[2], triangle[0]),
-        ] {
-            let (pa, pb) = (mesh.positions[a as usize], mesh.positions[b as usize]);
-            let (ka, kb) = (key(pa), key(pb));
-            if seen.insert((ka.min(kb), ka.max(kb))) {
-                edges.push((pa, pb));
+    let circle = |edges: &mut Vec<(Vec3, Vec3)>, point: &dyn Fn(f32) -> Vec3| {
+        const SEGMENTS: usize = 32;
+        for step in 0..SEGMENTS {
+            let a = TAU * step as f32 / SEGMENTS as f32;
+            let b = TAU * (step + 1) as f32 / SEGMENTS as f32;
+            edges.push((point(a), point(b)));
+        }
+    };
+    match kind {
+        PrimitiveKind::Cube => {
+            let corners: Vec<Vec3> = [-1.0, 1.0]
+                .into_iter()
+                .flat_map(|x| {
+                    [-1.0, 1.0]
+                        .into_iter()
+                        .flat_map(move |y| [-1.0, 1.0].into_iter().map(move |z| Vec3::new(x, y, z)))
+                })
+                .collect();
+            for (i, a) in corners.iter().enumerate() {
+                for b in &corners[i + 1..] {
+                    // Neighbours differ on exactly one axis.
+                    if (*a - *b).abs().element_sum() == 2.0 {
+                        edges.push((*a, *b));
+                    }
+                }
+            }
+        }
+        PrimitiveKind::Plane => {
+            let corners = [
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+            ];
+            for i in 0..4 {
+                edges.push((corners[i], corners[(i + 1) % 4]));
+            }
+        }
+        PrimitiveKind::Sphere => {
+            circle(&mut edges, &|a| Vec3::new(a.cos(), a.sin(), 0.0));
+            circle(&mut edges, &|a| Vec3::new(a.cos(), 0.0, a.sin()));
+            circle(&mut edges, &|a| Vec3::new(0.0, a.cos(), a.sin()));
+        }
+        PrimitiveKind::Cylinder => {
+            circle(&mut edges, &|a| Vec3::new(a.cos(), a.sin(), 1.0));
+            circle(&mut edges, &|a| Vec3::new(a.cos(), a.sin(), -1.0));
+            for step in 0..4 {
+                let p = ring_point(step * ROUND_SEGMENTS / 4, 1.0, 0.0);
+                edges.push((p.with_z(-1.0), p.with_z(1.0)));
+            }
+        }
+        PrimitiveKind::Cone => {
+            circle(&mut edges, &|a| Vec3::new(a.cos(), a.sin(), -1.0));
+            for step in 0..4 {
+                let p = ring_point(step * ROUND_SEGMENTS / 4, 1.0, -1.0);
+                edges.push((p, Vec3::Z));
+            }
+        }
+        PrimitiveKind::Torus => {
+            // Outer, inner, top, and bottom equators.
+            for (radius, z) in [(1.0, 0.0), (0.5, 0.0), (0.75, 0.25), (0.75, -0.25)] {
+                circle(&mut edges, &move |a| {
+                    Vec3::new(radius * a.cos(), radius * a.sin(), z)
+                });
             }
         }
     }
@@ -322,6 +367,8 @@ fn torus() -> MeshData {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -403,8 +450,10 @@ mod tests {
     #[test]
     fn wireframe_edges_are_unique() {
         let edges = wireframe_edges(PrimitiveKind::Cube);
-        // 12 cube edges + 6 face diagonals from triangulation.
-        assert_eq!(edges.len(), 18);
+        // Exactly the 12 cube edges: no face diagonals, so the
+        // selection outline never draws triangulation lines.
+        assert_eq!(edges.len(), 12);
+        assert_eq!(wireframe_edges(PrimitiveKind::Plane).len(), 4);
         // No zero-length or duplicated edges (either direction).
         assert!(edges.iter().all(|(a, b)| a != b));
         let key = |p: &Vec3| (p.x.to_bits(), p.y.to_bits(), p.z.to_bits());

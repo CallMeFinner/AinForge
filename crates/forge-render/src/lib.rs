@@ -61,6 +61,7 @@ struct Uniforms {
     model: [[f32; 4]; 4],
     tint: [f32; 4],
     light: [f32; 4],
+    camera: [f32; 4],
 }
 
 /// Uniform slots per frame, selected by dynamic offset: slot 0 is
@@ -85,8 +86,8 @@ pub const MAX_RENDERABLE_OBJECTS: usize = MAX_SLOTS - 2;
 
 /// Solid face color: light gray, so the black theme reads from the
 /// objects themselves. Edge lines are a touch brighter.
-const FACE_COLOR: [f32; 3] = [0.78, 0.80, 0.83];
-const EDGE_COLOR: [f32; 3] = [0.85, 0.87, 0.90];
+const FACE_COLOR: [f32; 3] = [0.68, 0.70, 0.73];
+const EDGE_COLOR: [f32; 3] = [0.78, 0.80, 0.83];
 
 /// GPU buffers for one primitive kind, built once at startup.
 struct PrimitiveBuffers {
@@ -179,7 +180,7 @@ impl Renderer {
                         compilation_options: Default::default(),
                         targets: &[Some(wgpu::ColorTargetState {
                             format: surface_format,
-                            blend: None,
+                            blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
                     }),
@@ -245,37 +246,40 @@ impl Renderer {
         scene: &FrameScene,
     ) {
         let view_proj = camera.view_proj(aspect).to_cols_array_2d();
+        let eye = camera.eye();
         // light.x is sun strength; a hidden sun flattens shading.
         let sun = if scene.sun_visible { 1.0 } else { 0.0 };
-        let write_slot = |slot: usize, model: Mat4, tint: [f32; 4], light: [f32; 4]| {
+        // Stage every uniform slot, then upload once. Per-object
+        // write_buffer calls were a measurable frame cost on the
+        // phone; one batched upload of a few hundred bytes is not.
+        let mut staging: Vec<u8> = Vec::with_capacity(4 * SLOT as usize);
+        let push_slot = |staging: &mut Vec<u8>, model: Mat4, tint: [f32; 4], light: [f32; 4]| {
             let uniforms = Uniforms {
                 view_proj,
                 model: model.to_cols_array_2d(),
                 tint,
                 light,
+                camera: [eye.x, eye.y, eye.z, 0.0],
             };
-            queue.write_buffer(
-                &self.uniforms,
-                slot as u64 * SLOT,
-                bytemuck::bytes_of(&uniforms),
+            staging.extend_from_slice(bytemuck::bytes_of(&uniforms));
+            staging.resize(
+                staging.len() + (SLOT as usize - std::mem::size_of::<Uniforms>()),
+                0,
             );
         };
 
-        // Slot 0: grid and axes, unlit (light.y) at full color.
-        write_slot(
-            0,
+        // Slot 0: grid and axes, unlit with distance fade.
+        push_slot(
+            &mut staging,
             Mat4::IDENTITY,
-            [1.0, 1.0, 1.0, 1.0],
-            [0.0, 1.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0, 0.85],
+            [0.0, 1.0, 1.0, 0.0],
         );
 
-        // Assign slots and upload uniforms first: one slot per
-        // object, plus an extra slot for each selection outline.
-        // Objects past the slot cap are skipped (see MAX_SLOTS).
-        // `assignments[i]` is (object slot, outline slot or
-        // u32::MAX when the object is not selected / out of slots).
-        let mut assignments = [(0u32, u32::MAX); MAX_SLOTS];
-        let mut drawn = 0usize;
+        // Assign slots: object, optional outline, optional
+        // contact shadow. Objects past the cap are skipped.
+        // (object slot, outline slot, shadow slot); u32::MAX = none.
+        let mut assignments: Vec<(u32, u32, u32)> = Vec::with_capacity(scene.objects.len());
         let mut next_slot = 1usize;
         for object in &scene.objects {
             if next_slot >= MAX_SLOTS {
@@ -283,15 +287,13 @@ impl Renderer {
             }
             let slot = next_slot;
             next_slot += 1;
-            // Solid faces take sun shading; wireframe edges are
-            // unlit so they read at full gray.
             let unlit = if scene.shading == Shading::Wireframe {
                 1.0
             } else {
                 0.0
             };
-            write_slot(
-                slot,
+            push_slot(
+                &mut staging,
                 object.model,
                 [1.0, 1.0, 1.0, 1.0],
                 [sun, unlit, 0.0, 0.0],
@@ -301,36 +303,75 @@ impl Renderer {
             if object.selected && next_slot < MAX_SLOTS {
                 outline_slot = next_slot as u32;
                 next_slot += 1;
-                // Outline is the same edges scaled a hair about the
-                // object origin, so it reads as a selection shell
-                // instead of z-fighting the faces. Forge orange
-                // #FF8A3D, selection only, unlit.
+                // Outline is the feature edges scaled a hair about
+                // the object origin. Forge orange #FF8A3D.
                 let outline_model = object.model * Mat4::from_scale(Vec3::splat(1.02));
-                write_slot(
-                    outline_slot as usize,
+                push_slot(
+                    &mut staging,
                     outline_model,
                     [1.0, 0.541, 0.239, 1.0],
                     [0.0, 1.0, 0.0, 0.0],
                 );
             }
-            assignments[drawn] = (slot as u32, outline_slot);
-            drawn += 1;
-        }
 
-        // Grid first, then objects with their outlines on top.
+            // Blob contact shadow: a dark quad on the floor under
+            // the object, fading as it lifts. Cheap grounding so
+            // objects do not look like they float; real shadow
+            // maps arrive with lights in Phase 3.
+            let mut shadow_slot = u32::MAX;
+            if scene.shading == Shading::Solid && next_slot < MAX_SLOTS {
+                let center = object.model.transform_point3(Vec3::ZERO);
+                let half_z = object.model.transform_vector3(Vec3::Z).length();
+                let bottom = center.z - half_z;
+                let alpha = 0.42 * (1.0 - bottom / 4.0).clamp(0.0, 1.0);
+                if alpha > 0.02 {
+                    let radius = object
+                        .model
+                        .transform_vector3(Vec3::X)
+                        .length()
+                        .max(object.model.transform_vector3(Vec3::Y).length())
+                        * 1.25;
+                    shadow_slot = next_slot as u32;
+                    next_slot += 1;
+                    let shadow_model = Mat4::from_scale_rotation_translation(
+                        Vec3::new(radius, radius, 1.0),
+                        glam::Quat::IDENTITY,
+                        Vec3::new(center.x, center.y, 0.02),
+                    );
+                    push_slot(
+                        &mut staging,
+                        shadow_model,
+                        [0.0, 0.0, 0.0, alpha],
+                        [0.0, 1.0, 0.0, 0.0],
+                    );
+                }
+            }
+            assignments.push((slot as u32, outline_slot, shadow_slot));
+        }
+        queue.write_buffer(&self.uniforms, 0, &staging);
+
+        // Grid first, then shadows, objects, outlines on top.
         pass.set_pipeline(&self.line_pipeline);
         pass.set_bind_group(0, &self.bind_group, &[0]);
         pass.set_vertex_buffer(0, self.grid_vertices.slice(..));
         pass.draw(0..self.grid_vertex_count, 0..1);
 
-        for (object, &(slot, outline_slot)) in scene.objects.iter().zip(&assignments[..drawn]) {
+        let plane = &self.primitives[kind_index(PrimitiveKind::Plane)];
+        for &(_, _, shadow_slot) in &assignments {
+            if shadow_slot != u32::MAX {
+                pass.set_pipeline(&self.solid_double_sided_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[shadow_slot * SLOT as u32]);
+                pass.set_vertex_buffer(0, plane.vertices.slice(..));
+                pass.set_index_buffer(plane.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..plane.index_count, 0, 0..1);
+            }
+        }
+
+        for (object, &(slot, outline_slot, _)) in scene.objects.iter().zip(&assignments) {
             let buffers = &self.primitives[kind_index(object.kind)];
             let offset = slot * SLOT as u32;
             match scene.shading {
                 Shading::Solid => {
-                    // The flat Plane has no inside, so it draws
-                    // double-sided; closed kinds keep back-face
-                    // culling.
                     if matches!(object.kind, PrimitiveKind::Plane) {
                         pass.set_pipeline(&self.solid_double_sided_pipeline);
                     } else {
@@ -434,7 +475,7 @@ fn index_buffer(device: &wgpu::Device, indices: &[u32]) -> wgpu::Buffer {
 /// green so orientation is readable at a glance.
 fn grid_lines() -> Vec<Vertex> {
     const HALF: i32 = 10;
-    let gray = [0.30, 0.32, 0.36];
+    let gray = [0.15, 0.17, 0.20];
     let mut verts = Vec::new();
     let mut push = |a: Vec3, b: Vec3, color: [f32; 3]| {
         for p in [a, b] {
@@ -447,8 +488,8 @@ fn grid_lines() -> Vec<Vertex> {
     };
     for i in -HALF..=HALF {
         let f = i as f32;
-        let x_color = if i == 0 { [0.35, 0.75, 0.35] } else { gray };
-        let y_color = if i == 0 { [0.85, 0.32, 0.32] } else { gray };
+        let x_color = if i == 0 { [0.28, 0.60, 0.28] } else { gray };
+        let y_color = if i == 0 { [0.68, 0.26, 0.26] } else { gray };
         // Line along Y at x=i (the i=0 line is the Y axis, green).
         push(
             Vec3::new(f, -HALF as f32, 0.0),
