@@ -1,4 +1,6 @@
-//! Viewport render-resolution quality tiers.
+//! Viewport quality tiers: render resolution plus shadow map
+//! size. Tiers scale cost, never features: every tier shades
+//! the same materials and lights, with smaller shadow maps.
 //!
 //! Only the 3D viewport scales; the egui shell always renders at
 //! native resolution so text and touch targets stay sharp. The
@@ -45,13 +47,23 @@ impl Quality {
         }
     }
 
-    /// Honest menu label: name plus the actual scale, so nobody
-    /// has to guess what a tier costs or saves.
+    /// Shadow map edge size. Two maps at High is 32 MiB of
+    /// depth; Balanced 8 MiB; Performance 2 MiB.
+    pub fn shadow_map_size(self) -> u32 {
+        match self {
+            Self::High => 2048,
+            Self::Balanced => 1024,
+            Self::Performance => 512,
+        }
+    }
+
+    /// Honest menu label: name plus the actual scale and shadow
+    /// size, so nobody has to guess what a tier costs or saves.
     pub fn label(self) -> &'static str {
         match self {
-            Self::High => "High 100%",
-            Self::Balanced => "Balanced 75%",
-            Self::Performance => "Performance 60%",
+            Self::High => "High 100% · shadow 2048",
+            Self::Balanced => "Balanced 75% · shadow 1024",
+            Self::Performance => "Performance 60% · shadow 512",
         }
     }
 
@@ -133,6 +145,13 @@ mod tests {
         // Pixel counts: balanced is 56%, performance 36%.
         assert!((Quality::Balanced.scale().powi(2) - 0.5625).abs() < 1e-6);
         assert!((Quality::Performance.scale().powi(2) - 0.36).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shadow_sizes_are_the_documented_tiers() {
+        assert_eq!(Quality::Performance.shadow_map_size(), 512);
+        assert_eq!(Quality::Balanced.shadow_map_size(), 1024);
+        assert_eq!(Quality::High.shadow_map_size(), 2048);
     }
 
     #[test]

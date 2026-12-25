@@ -1,42 +1,58 @@
-//! `.aforge` project files: JSON, format version 2.
+//! `.aforge` project files: JSON, format version 3.
 //!
-//! Shape: `{"format":"aforge","version":2,"name":...,"camera":
+//! Shape: `{"format":"aforge","version":3,"name":...,"camera":
 //! {target,yaw,pitch,distance},"selected":id|null,"next_id":n,
+//! "next_material_id":n,"materials":[{id,name,base_color,
+//! metallic,roughness,emissive,emissive_strength,texture?}],
 //! "objects":[{id,name,kind,location,rotation_deg,scale,visible,
-//! parent,edited_mesh?,modifiers?}]}` where `kind` is a primitive
-//! label ("Cube", ...) or "Camera"/"SunLight". Version 2 adds the
-//! optional per-object `edited_mesh` (`{vertices:[[x,y,z],...],
-//! faces:[[i,...],...]}`) and `modifiers` stack from edit mode;
-//! both are omitted when empty, so a pristine project stays the
-//! same size. Version 1 files (no edit-mode fields) still load,
-//! with every object a pristine primitive; saving always writes
-//! version 2.
+//! parent,edited_mesh?,modifiers?,material_slots?,light?}]}`
+//! where `kind` is a primitive label ("Cube", ...), "Camera", or
+//! "Light" (with a `light` object naming Sun/Point/Spot and its
+//! parameters). A material texture is `{format:"png"|"jpeg",
+//! data:"<base64>"}` — the encoded image bytes, capped at
+//! 1024px / 1 MiB by the material module. Edited meshes carry
+//! optional `face_materials` slot indices parallel to `faces`.
+//!
+//! Version 2 added the optional per-object `edited_mesh` and
+//! `modifiers`; version 1 has neither. Both still load: their
+//! `"SunLight"` fixture migrates to a real sun light with the
+//! old fixed direction, every mesh gets slot 0 of a fresh
+//! default material, and saving always writes version 3.
+//! Material/light fields in a version 1/2 file are rejected
+//! rather than half-read, same as edit-mode data in version 1.
 //!
 //! The `format` tag and a supported `version` are required — a
 //! file without them (including `{}`) is rejected rather than
 //! guessed at. Other missing fields fall back to sensible
-//! defaults so hand-edited files still open. Scene invariants are
-//! validated on both load and save (exactly one Camera and one
-//! Sun fixture, fixtures unparented, meshes never parented under
-//! fixtures, unique IDs, existing acyclic parents, finite floats,
-//! positive scale), so a file this build writes always loads, and
-//! a damaged file fails with a reason instead of opening as a
+//! defaults so hand-edited files still open. Scene invariants
+//! are validated on both load and save (exactly one Camera,
+//! lights parented only under meshes, meshes never parented
+//! under fixtures, unique IDs, existing acyclic parents, finite
+//! floats, positive scale, material slots and face indices
+//! pointing at real materials, light/material parameters in
+//! range), so a file this build writes always loads, and a
+//! damaged file fails with a reason instead of opening as a
 //! broken scene. Camera distance/pitch are the exception: they
 //! are clamped into the orbit camera's valid range on load.
 
 use std::collections::HashSet;
 
+use base64::Engine as _;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 use crate::camera::{OrbitCamera, MAX_DISTANCE, MAX_PITCH, MIN_DISTANCE};
 use crate::edit_mesh::EditMesh;
+use crate::material::{Light, LightKind, Material, MaterialId, TextureData, TextureFormat};
 use crate::modifiers::{Axis, Modifier, ModifierKind};
-use crate::scene::{ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform};
+use crate::scene::{
+    ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform, MAX_MATERIAL_SLOTS,
+};
 
 const FORMAT_NAME: &str = "aforge";
-/// Written by save. Load also accepts version 1 (pre-edit-mode).
-const FORMAT_VERSION: u32 = 2;
+/// Written by save. Load also accepts version 1 (pre-edit-mode)
+/// and version 2 (pre-materials), migrating both.
+const FORMAT_VERSION: u32 = 3;
 const OLDEST_SUPPORTED_VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile file from exhausting the
 /// phone: a cloud project is at most 1 MiB, so a mesh past these
@@ -44,6 +60,8 @@ const OLDEST_SUPPORTED_VERSION: u32 = 1;
 const MAX_MESH_VERTICES: usize = 100_000;
 const MAX_MESH_FACES: usize = 100_000;
 const MAX_MODIFIERS_PER_OBJECT: usize = 16;
+const MAX_MATERIALS: usize = 256;
+const MAX_LIGHTS: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -62,8 +80,74 @@ struct ProjectFile {
     selected: Option<u32>,
     #[serde(default)]
     next_id: u32,
+    /// Version 3 material library; absent in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    materials: Vec<MaterialFile>,
+    #[serde(default)]
+    next_material_id: u32,
     #[serde(default)]
     objects: Vec<ObjectFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct MaterialFile {
+    id: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_base_color")]
+    base_color: [f32; 4],
+    #[serde(default)]
+    metallic: f32,
+    #[serde(default = "default_roughness")]
+    roughness: f32,
+    #[serde(default)]
+    emissive: [f32; 3],
+    #[serde(default = "default_visible_f32")]
+    emissive_strength: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    texture: Option<TextureFile>,
+}
+
+fn default_base_color() -> [f32; 4] {
+    Material::default_gray(MaterialId(0)).base_color
+}
+fn default_roughness() -> f32 {
+    Material::default_gray(MaterialId(0)).roughness
+}
+fn default_visible_f32() -> f32 {
+    1.0
+}
+
+#[derive(Serialize, Deserialize)]
+struct TextureFile {
+    format: String,
+    /// Base64 of the encoded PNG/JPEG bytes.
+    data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LightFile {
+    kind: String,
+    #[serde(default = "default_light_color")]
+    color: [f32; 3],
+    #[serde(default = "default_visible_f32")]
+    strength: f32,
+    #[serde(default = "default_light_radius")]
+    radius: f32,
+    #[serde(default = "default_light_cone")]
+    cone_deg: f32,
+    #[serde(default)]
+    cast_shadow: bool,
+}
+
+fn default_light_color() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_light_radius() -> f32 {
+    12.0
+}
+fn default_light_cone() -> f32 {
+    45.0
 }
 
 fn default_name() -> String {
@@ -129,12 +213,22 @@ struct ObjectFile {
     edited_mesh: Option<MeshFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     modifiers: Vec<ModifierFile>,
+    /// Version 3 material slot IDs (meshes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    material_slots: Vec<u32>,
+    /// Version 3 light parameters (lights only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    light: Option<LightFile>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct MeshFile {
     vertices: Vec<[f32; 3]>,
     faces: Vec<Vec<u32>>,
+    /// Version 3 material slot per face; omitted when every
+    /// face is slot 0.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    face_materials: Vec<u16>,
 }
 
 /// One modifier in the stack. The `type` tag names the kind;
@@ -227,10 +321,29 @@ fn default_visible() -> bool {
 
 /// Scene invariants shared by load and save. Keeping one checker
 /// means save can never write a file load would reject.
-fn validate_objects(objects: &[SceneObject]) -> Result<(), String> {
+fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(), String> {
+    if materials.is_empty() || materials.len() > MAX_MATERIALS {
+        return Err(format!(
+            "project must contain 1 to {MAX_MATERIALS} materials, found {}",
+            materials.len()
+        ));
+    }
+    let mut seen_materials = HashSet::new();
+    for material in materials {
+        if !seen_materials.insert(material.id) {
+            return Err(format!(
+                "duplicate material id {} in project",
+                material.id.0
+            ));
+        }
+        if material.id.0 == u32::MAX {
+            return Err("material id is too large in project".to_string());
+        }
+        material.validate()?;
+    }
     let mut seen_ids = HashSet::new();
     let mut cameras = 0;
-    let mut suns = 0;
+    let mut lights = 0;
     for object in objects {
         if !seen_ids.insert(object.id) {
             return Err(format!("duplicate object id {} in project", object.id.0));
@@ -240,7 +353,7 @@ fn validate_objects(objects: &[SceneObject]) -> Result<(), String> {
         }
         match object.kind {
             ObjectKind::Camera => cameras += 1,
-            ObjectKind::SunLight => suns += 1,
+            ObjectKind::Light(_) => lights += 1,
             ObjectKind::Mesh(_) => {}
         }
         let transform = &object.transform;
@@ -263,17 +376,68 @@ fn validate_objects(objects: &[SceneObject]) -> Result<(), String> {
                 object.id.0, object.name, transform.scale
             ));
         }
-        if !object.is_mesh() && object.parent.is_some() {
+        if matches!(object.kind, ObjectKind::Camera) && object.parent.is_some() {
             return Err(format!(
-                "fixture object {} ({:?}) must not have a parent in project",
+                "camera object {} ({:?}) must not have a parent in project",
                 object.id.0, object.name
             ));
         }
         if !object.is_mesh() && (object.edited_mesh.is_some() || !object.modifiers.is_empty()) {
             return Err(format!(
-                "fixture object {} ({:?}) must not have an edited mesh or modifiers in project",
+                "non-mesh object {} ({:?}) must not have an edited mesh or modifiers in project",
                 object.id.0, object.name
             ));
+        }
+        // Material slots: meshes hold 1..=cap real materials,
+        // everything else holds none.
+        if object.is_mesh() {
+            if object.material_slots.is_empty() || object.material_slots.len() > MAX_MATERIAL_SLOTS
+            {
+                return Err(format!(
+                    "mesh object {} ({:?}) must have 1 to {MAX_MATERIAL_SLOTS} material slots in project",
+                    object.id.0, object.name
+                ));
+            }
+            for slot in &object.material_slots {
+                if !seen_materials.contains(slot) {
+                    return Err(format!(
+                        "object {} ({:?}) material slot {} does not exist in project",
+                        object.id.0, object.name, slot.0
+                    ));
+                }
+            }
+        } else if !object.material_slots.is_empty() {
+            return Err(format!(
+                "non-mesh object {} ({:?}) must not have material slots in project",
+                object.id.0, object.name
+            ));
+        }
+        // Light parameters exactly on light objects, kind agreeing.
+        match (object.light_kind(), &object.light) {
+            (Some(kind), Some(light)) if light.kind == kind => {
+                light.validate().map_err(|error| {
+                    format!("light object {} ({:?}): {error}", object.id.0, object.name)
+                })?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "object {} ({:?}) light parameters do not match its kind in project",
+                    object.id.0, object.name
+                ));
+            }
+        }
+        if let Some(mesh) = &object.edited_mesh {
+            if mesh
+                .face_materials
+                .iter()
+                .any(|&slot| slot as usize >= object.material_slots.len())
+            {
+                return Err(format!(
+                    "object {} ({:?}) has a face material slot out of range in project",
+                    object.id.0, object.name
+                ));
+            }
         }
         if let Some(mesh) = &object.edited_mesh {
             validate_edited_mesh(object, mesh)?;
@@ -300,9 +464,9 @@ fn validate_objects(objects: &[SceneObject]) -> Result<(), String> {
             "project must contain exactly one Camera fixture, found {cameras}"
         ));
     }
-    if suns != 1 {
+    if lights > MAX_LIGHTS {
         return Err(format!(
-            "project must contain exactly one Sun fixture, found {suns}"
+            "project has {lights} lights, over the {MAX_LIGHTS} cap"
         ));
     }
     // Parents must exist, be meshes, and chains must terminate.
@@ -383,7 +547,7 @@ fn clamped_camera(camera: &OrbitCamera) -> OrbitCamera {
 /// write NaN/inf as `null`, which load then rejects — validating
 /// first is what makes the failure honest and immediate.
 pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<String, String> {
-    validate_objects(scene.objects())?;
+    validate_objects(scene.objects(), scene.materials())?;
     validate_camera(camera)?;
     let camera = clamped_camera(camera);
     // A stale selection is written as null, matching load.
@@ -403,6 +567,24 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
         },
         selected,
         next_id: scene.next_id(),
+        materials: scene
+            .materials()
+            .iter()
+            .map(|material| MaterialFile {
+                id: material.id.0,
+                name: material.name.clone(),
+                base_color: material.base_color,
+                metallic: material.metallic,
+                roughness: material.roughness,
+                emissive: material.emissive,
+                emissive_strength: material.emissive_strength,
+                texture: material.texture.as_ref().map(|texture| TextureFile {
+                    format: texture.format.label().to_string(),
+                    data: base64::engine::general_purpose::STANDARD.encode(&texture.encoded),
+                }),
+            })
+            .collect(),
+        next_material_id: scene.next_material_id(),
         objects: scene
             .objects()
             .iter()
@@ -412,7 +594,7 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                 kind: match object.kind {
                     ObjectKind::Mesh(kind) => kind.label().to_string(),
                     ObjectKind::Camera => "Camera".to_string(),
-                    ObjectKind::SunLight => "SunLight".to_string(),
+                    ObjectKind::Light(_) => "Light".to_string(),
                 },
                 location: object.transform.location.to_array(),
                 rotation_deg: object.transform.rotation_deg.to_array(),
@@ -422,8 +604,18 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                 edited_mesh: object.edited_mesh.as_ref().map(|mesh| MeshFile {
                     vertices: mesh.vertices.iter().map(|v| v.to_array()).collect(),
                     faces: mesh.faces.clone(),
+                    face_materials: mesh.face_materials.clone(),
                 }),
                 modifiers: object.modifiers.iter().map(ModifierFile::from).collect(),
+                material_slots: object.material_slots.iter().map(|id| id.0).collect(),
+                light: object.light.map(|light| LightFile {
+                    kind: light.kind.label().to_string(),
+                    color: light.color,
+                    strength: light.strength,
+                    radius: light.radius,
+                    cone_deg: light.cone_deg,
+                    cast_shadow: light.cast_shadow,
+                }),
             })
             .collect(),
     };
@@ -452,32 +644,158 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
         Some(version) => version,
     };
 
+    // Material library. Versions 1/2 predate materials: they
+    // migrate to one default material every mesh slots into.
+    // A version 3 file must carry its library.
+    if version < 3 && !file.materials.is_empty() {
+        return Err(format!("project has materials but is version {version}"));
+    }
+    let mut materials: Vec<Material> = Vec::with_capacity(file.materials.len());
+    for material in &file.materials {
+        let texture = match &material.texture {
+            Some(texture) => {
+                let format = TextureFormat::from_label(&texture.format).ok_or_else(|| {
+                    format!("unknown texture format {:?} in project", texture.format)
+                })?;
+                // Reject absurd base64 before decoding it: the
+                // encoded cap is 1 MiB, so ~1.4M chars is max.
+                if texture.data.len() > 1_500_000 {
+                    return Err("texture data is over the per-texture cap in project".to_string());
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(&texture.data)
+                    .map_err(|_| "texture data is not valid base64 in project".to_string())?;
+                let decoded = TextureData::from_encoded(bytes)?;
+                if decoded.format != format {
+                    return Err("texture format does not match its data in project".to_string());
+                }
+                Some(decoded)
+            }
+            None => None,
+        };
+        materials.push(Material {
+            id: MaterialId(material.id),
+            name: if material.name.is_empty() {
+                "Material".to_string()
+            } else {
+                material.name.clone()
+            },
+            base_color: material.base_color,
+            metallic: material.metallic,
+            roughness: material.roughness,
+            emissive: material.emissive,
+            emissive_strength: material.emissive_strength,
+            texture,
+        });
+    }
+    if version < 3 {
+        materials.push(Material::default_gray(MaterialId(0)));
+    } else if materials.is_empty() {
+        return Err("version 3 project has no materials".to_string());
+    }
+    let default_material = materials[0].id;
+
     let mut objects = Vec::with_capacity(file.objects.len());
     for object in &file.objects {
+        // "SunLight" is the pre-Phase-3 fixture kind; it
+        // migrates to a real sun light below.
+        let legacy_sun = object.kind == "SunLight";
         let kind = match object.kind.as_str() {
             "Camera" => ObjectKind::Camera,
-            "SunLight" => ObjectKind::SunLight,
+            "SunLight" => ObjectKind::Light(LightKind::Sun),
+            "Light" => {
+                let light = object.light.as_ref().ok_or_else(|| {
+                    format!(
+                        "light object {} has no light parameters in project",
+                        object.id
+                    )
+                })?;
+                let light_kind = LightKind::from_label(&light.kind)
+                    .ok_or_else(|| format!("unknown light kind {:?} in project", light.kind))?;
+                ObjectKind::Light(light_kind)
+            }
             label => match PrimitiveKind::from_label(label) {
                 Some(kind) => ObjectKind::Mesh(kind),
                 None => return Err(format!("unknown object kind {label:?} in project")),
             },
         };
-        // Edit-mode fields exist only from version 2. A version 1
-        // file carrying them is not a file this format wrote, so
-        // it is rejected rather than half-read.
+        // Edit-mode fields exist only from version 2, material
+        // and light fields only from version 3. An older file
+        // carrying them is not a file this format wrote, so it
+        // is rejected rather than half-read.
         if version < 2 && (object.edited_mesh.is_some() || !object.modifiers.is_empty()) {
             return Err(format!(
                 "object {} has edit-mode data but the project is version {version}",
                 object.id
             ));
         }
+        let face_materials_present = object
+            .edited_mesh
+            .as_ref()
+            .is_some_and(|mesh| !mesh.face_materials.is_empty());
+        if version < 3
+            && (!object.material_slots.is_empty()
+                || object.light.is_some()
+                || face_materials_present)
+        {
+            return Err(format!(
+                "object {} has material/light data but the project is version {version}",
+                object.id
+            ));
+        }
         let edited_mesh = object.edited_mesh.as_ref().map(|mesh| EditMesh {
             vertices: mesh.vertices.iter().map(|v| Vec3::from_array(*v)).collect(),
             faces: mesh.faces.clone(),
+            face_materials: mesh.face_materials.clone(),
         });
         let mut modifiers = Vec::with_capacity(object.modifiers.len());
         for modifier in &object.modifiers {
             modifiers.push(Modifier::try_from(modifier)?);
+        }
+        let material_slots: Vec<MaterialId> = if matches!(kind, ObjectKind::Mesh(_)) {
+            if object.material_slots.is_empty() {
+                // Pre-material file (or a hand-edited v3 mesh):
+                // slot into the first library material.
+                vec![default_material]
+            } else {
+                object
+                    .material_slots
+                    .iter()
+                    .map(|id| MaterialId(*id))
+                    .collect()
+            }
+        } else {
+            object
+                .material_slots
+                .iter()
+                .map(|id| MaterialId(*id))
+                .collect()
+        };
+        let light = match (&object.light, kind) {
+            (Some(light), ObjectKind::Light(light_kind)) => Some(Light {
+                kind: light_kind,
+                color: light.color,
+                strength: light.strength,
+                radius: light.radius,
+                cone_deg: light.cone_deg,
+                cast_shadow: light.cast_shadow,
+            }),
+            (None, ObjectKind::Light(light_kind)) if legacy_sun => {
+                Some(Light::default_for(light_kind))
+            }
+            _ => None,
+        };
+        let mut transform = Transform {
+            location: Vec3::from_array(object.location),
+            rotation_deg: Vec3::from_array(object.rotation_deg),
+            scale: Vec3::from_array(object.scale),
+        };
+        if legacy_sun {
+            // The old fixture's rotation meant nothing; the sun
+            // direction was fixed in the shader. Give the
+            // migrated sun that same direction so the project
+            // lights exactly as it did before.
+            transform.rotation_deg = crate::scene::sun_transform(transform.location).rotation_deg;
         }
         objects.push(SceneObject {
             id: ObjectId(object.id),
@@ -487,25 +805,28 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
                 object.name.clone()
             },
             kind,
-            transform: Transform {
-                location: Vec3::from_array(object.location),
-                rotation_deg: Vec3::from_array(object.rotation_deg),
-                scale: Vec3::from_array(object.scale),
-            },
+            transform,
             visible: object.visible,
             parent: object.parent.map(ObjectId),
             edited_mesh,
             modifiers,
+            material_slots,
+            light,
         });
     }
-    validate_objects(&objects)?;
+    validate_objects(&objects, &materials)?;
 
     // A stale selection is dropped, not an error.
     let selected = file
         .selected
         .map(ObjectId)
         .filter(|id| objects.iter().any(|o| o.id == *id));
-    let scene = Scene::from_parts(objects, selected, file.next_id);
+    let next_material_id = if version < 3 {
+        1
+    } else {
+        file.next_material_id
+    };
+    let scene = Scene::from_parts(objects, materials, selected, file.next_id, next_material_id);
     let camera = OrbitCamera {
         target: Vec3::from_array(file.camera.target),
         yaw: file.camera.yaw,
@@ -604,23 +925,24 @@ mod tests {
     }
 
     #[test]
-    fn exactly_one_camera_and_one_sun_required() {
+    fn exactly_one_camera_required_lights_are_free() {
         let missing_camera = r#"{"format":"aforge","version":1,"objects":[
             {"id":0,"kind":"Cube"},{"id":2,"kind":"SunLight"}]}"#;
         let error = load_json(missing_camera).expect_err("missing camera refused");
         assert!(error.contains("Camera"), "{error}");
+        // No lights at all is a valid scene now (ambient only),
+        // and so are several suns.
         let missing_sun = r#"{"format":"aforge","version":1,"objects":[
             {"id":0,"kind":"Cube"},{"id":1,"kind":"Camera"}]}"#;
-        let error = load_json(missing_sun).expect_err("missing sun refused");
-        assert!(error.contains("Sun"), "{error}");
+        let (_, scene, _) = load_json(missing_sun).expect("no-light scene loads");
+        assert_eq!(scene.lights().count(), 0);
         assert!(
             load_json(&valid_file(r#",{"id":3,"kind":"Camera"}"#)).is_err(),
             "second camera"
         );
-        assert!(
-            load_json(&valid_file(r#",{"id":3,"kind":"SunLight"}"#)).is_err(),
-            "second sun"
-        );
+        let (_, scene, _) =
+            load_json(&valid_file(r#",{"id":3,"kind":"SunLight"}"#)).expect("second sun loads");
+        assert_eq!(scene.lights().count(), 2);
         assert!(
             load_json(r#"{"format":"aforge","version":1,"objects":[]}"#).is_err(),
             "no objects at all"
@@ -644,11 +966,13 @@ mod tests {
             {"id":1,"kind":"Camera","parent":0},
             {"id":2,"kind":"SunLight"}]}"#;
         assert!(load_json(camera_parented).is_err(), "camera parented");
+        // A light parented under a mesh is legal (lamp on an
+        // object); a mesh under a light is not.
         let sun_parented = r#"{"format":"aforge","version":1,"objects":[
             {"id":0,"kind":"Cube"},
             {"id":1,"kind":"Camera"},
             {"id":2,"kind":"SunLight","parent":0}]}"#;
-        assert!(load_json(sun_parented).is_err(), "sun parented");
+        assert!(load_json(sun_parented).is_ok(), "sun parented under mesh");
         // Mesh under mesh is the legal case.
         assert!(load_json(&valid_file(r#",{"id":3,"kind":"Sphere","parent":0}"#)).is_ok());
     }
@@ -778,7 +1102,7 @@ mod tests {
         scene.get_mut(ObjectId(0)).unwrap().transform.scale = Vec3::ZERO;
         assert!(save_json("Bad", &scene, &camera).is_err(), "zero scale");
 
-        let empty = Scene::from_parts(Vec::new(), None, 0);
+        let empty = Scene::from_parts(Vec::new(), Vec::new(), None, 0, 0);
         assert!(
             save_json("Bad", &empty, &camera).is_err(),
             "missing fixtures"
@@ -797,7 +1121,7 @@ mod tests {
         assert!(load_json(&text).is_ok());
     }
     #[test]
-    fn version2_round_trip_edited_mesh_and_modifiers() {
+    fn edited_mesh_and_modifiers_round_trip() {
         use crate::modifiers::{Axis, Modifier, ModifierKind};
         let mut scene = Scene::starter();
         scene
@@ -818,7 +1142,7 @@ mod tests {
         object.modifiers.push(Modifier::solidify(-0.2));
 
         let text = save_json("Edited", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 2"#), "{text}");
+        assert!(text.contains(r#""version": 3"#), "{text}");
         assert!(text.contains(r#""edited_mesh""#));
         assert!(text.contains(r#""type": "Mirror""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
@@ -847,9 +1171,21 @@ mod tests {
         assert_eq!(name, "Old");
         assert!(!scene.get(ObjectId(0)).unwrap().is_edited());
         assert!(scene.get(ObjectId(0)).unwrap().modifiers.is_empty());
-        // Re-saving upgrades to version 2 and still loads.
+        // Migration: default material, cube slotted into it, and
+        // the fixture is a real sun light with the old direction.
+        assert_eq!(scene.materials().len(), 1);
+        assert_eq!(
+            scene.get(ObjectId(0)).unwrap().material_slots,
+            vec![MaterialId(0)]
+        );
+        let sun = scene.get(ObjectId(2)).unwrap();
+        assert_eq!(sun.light_kind(), Some(LightKind::Sun));
+        let (_, direction) = scene.light_world(ObjectId(2)).expect("sun");
+        let toward_sun = Vec3::new(0.45, -0.35, 0.82).normalize();
+        assert!((direction + toward_sun).length() < 1e-4, "dir {direction}");
+        // Re-saving upgrades to version 3 and still loads.
         let saved = save_json(&name, &scene, &OrbitCamera::starter()).expect("resaves");
-        assert!(saved.contains(r#""version": 2"#));
+        assert!(saved.contains(r#""version": 3"#));
         assert!(load_json(&saved).is_ok());
         // Pristine objects omit the edit-mode fields entirely.
         assert!(!saved.contains("edited_mesh"));
@@ -929,5 +1265,127 @@ mod tests {
             vec![vec![0, 1, 2]],
         ));
         assert!(save_json("Bad", &scene, &OrbitCamera::starter()).is_err());
+    }
+
+    #[test]
+    fn version3_round_trip_materials_lights_texture() {
+        use crate::material::{encode_png, MATERIAL_PRESETS};
+        let mut scene = Scene::starter();
+        // Gold in slot 1, assigned to two faces; textured slot 0.
+        let gold = scene.add_material();
+        {
+            let material = scene.material_mut(gold).unwrap();
+            material.name = "Gold".to_string();
+            material.apply_preset(MATERIAL_PRESETS.iter().find(|p| p.label == "Gold").unwrap());
+        }
+        let png = encode_png(2, 2, &[255, 0, 0, 255].repeat(4)).expect("png");
+        scene.material_mut(MaterialId(0)).unwrap().texture =
+            Some(TextureData::import(&png).expect("texture"));
+        assert_eq!(scene.add_material_slot(ObjectId(0), gold), Some(1));
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .assign_face_material(&[0, 2], 1)
+            .expect("assign");
+        let point = scene.add_light(LightKind::Point);
+        scene
+            .get_mut(point)
+            .unwrap()
+            .light
+            .as_mut()
+            .unwrap()
+            .strength = 2.5;
+        let spot = scene.add_light(LightKind::Spot);
+        assert!(scene.set_parent(spot, Some(ObjectId(0))));
+
+        let text = save_json("V3", &scene, &OrbitCamera::starter()).expect("saves");
+        assert!(text.contains(r#""version": 3"#));
+        assert!(text.contains(r#""face_materials""#));
+        assert!(text.contains(r#""kind": "Light""#));
+        let (_, loaded, _) = load_json(&text).expect("loads");
+        assert_eq!(loaded.materials(), scene.materials(), "library round trip");
+        assert_eq!(loaded.next_material_id(), scene.next_material_id());
+        for (want, got) in scene.objects().iter().zip(loaded.objects()) {
+            assert_eq!(want.kind, got.kind);
+            assert_eq!(want.material_slots, got.material_slots);
+            assert_eq!(want.light, got.light);
+            assert_eq!(want.edited_mesh, got.edited_mesh);
+            assert_eq!(want.parent, got.parent);
+        }
+        // The texture survived byte-for-byte.
+        let texture = loaded.materials()[0].texture.as_ref().expect("texture");
+        assert_eq!(texture.encoded, png);
+    }
+
+    #[test]
+    fn version3_damage_rejected() {
+        let base = |objects: &str, materials: &str| {
+            format!(
+                r#"{{"format":"aforge","version":3,"materials":{materials},"objects":[
+                    {{"id":0,"kind":"Cube","material_slots":[0]}},
+                    {{"id":1,"kind":"Camera"}}
+                    {objects}]}}"#
+            )
+        };
+        let one_material = r#"[{"id":0,"name":"Material"}]"#;
+        assert!(load_json(&base("", one_material)).is_ok(), "base loads");
+        // Dangling slot, duplicate material, no materials.
+        let dangling =
+            base("", one_material).replace(r#""material_slots":[0]"#, r#""material_slots":[7]"#);
+        assert!(load_json(&dangling).is_err(), "dangling slot");
+        assert!(
+            load_json(&base("", r#"[{"id":0},{"id":0}]"#)).is_err(),
+            "duplicate material id"
+        );
+        assert!(load_json(&base("", "[]")).is_err(), "no materials");
+        // Out-of-range material and light parameters.
+        assert!(
+            load_json(&base("", r#"[{"id":0,"metallic":2}]"#)).is_err(),
+            "metallic over 1"
+        );
+        assert!(
+            load_json(&base(
+                r#",{"id":2,"kind":"Light","light":{"kind":"Spot","cone_deg":120}}"#,
+                one_material
+            ))
+            .is_err(),
+            "cone over range"
+        );
+        assert!(
+            load_json(&base(r#",{"id":2,"kind":"Light"}"#, one_material)).is_err(),
+            "light without parameters"
+        );
+        assert!(
+            load_json(&base(
+                r#",{"id":2,"kind":"Light","light":{"kind":"Laser"}}"#,
+                one_material
+            ))
+            .is_err(),
+            "unknown light kind"
+        );
+        // Face slot past the object's slots.
+        let face_oob = format!(
+            r#"{{"format":"aforge","version":3,"materials":{one_material},"objects":[
+                {{"id":0,"kind":"Cube","material_slots":[0],
+                  "edited_mesh":{{"vertices":[[0,0,0],[1,0,0],[0,1,0]],
+                                  "faces":[[0,1,2]],"face_materials":[3]}}}},
+                {{"id":1,"kind":"Camera"}}]}}"#
+        );
+        assert!(load_json(&face_oob).is_err(), "face slot out of range");
+        // Bad texture payloads.
+        for texture in [
+            r#"{"format":"png","data":"!!!not-base64!!!"}"#,
+            r#"{"format":"gif","data":"R0lGODlh"}"#,
+            r#"{"format":"jpeg","data":"iVBORw0KGgo="}"#,
+        ] {
+            let materials = format!(r#"[{{"id":0,"texture":{texture}}}]"#);
+            assert!(load_json(&base("", &materials)).is_err(), "{texture}");
+        }
+        // Material data in a version 2 file is rejected.
+        let v2 = r#"{"format":"aforge","version":2,
+            "materials":[{"id":0}],
+            "objects":[{"id":0,"kind":"Cube"},{"id":1,"kind":"Camera"},
+                       {"id":2,"kind":"SunLight"}]}"#;
+        assert!(load_json(v2).is_err(), "materials in v2");
     }
 }

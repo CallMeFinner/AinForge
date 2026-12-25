@@ -51,6 +51,11 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # the lockfile transitively) is the smaller decoder. Builds for
 # arm64 + armv7 with no native toolchain.
 png = "0.18"
+# Material textures (forge-core): JPEG decode, base64 embedding in
+# .aforge v3. Both pure Rust, already in the lockfile transitively
+# (image/ureq), build for arm64 + armv7 with no native toolchain.
+zune-jpeg = "0.5"
+base64 = "0.23"
 
 [profile.release]
 # Phone builds: size and speed both matter, panic=abort keeps the .so small.

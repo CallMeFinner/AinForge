@@ -336,6 +336,12 @@ impl App {
         let (x, y, w, h) = self.viewport_px();
         let ndc_x = ((pos.0 - x as f64) / w as f64) as f32 * 2.0 - 1.0;
         let ndc_y = 1.0 - ((pos.1 - y as f64) / h as f64) as f32 * 2.0;
+        // Light icons first: they are small screen-space
+        // targets and a mesh behind one should not steal the tap.
+        if let Some(light) = self.editor.pick_light_icon(self.to_points(pos)) {
+            self.editor.scene.selected = Some(light);
+            return;
+        }
         let ray = self.editor.camera.ray(ndc_x, ndc_y, w / h);
         self.editor.scene.selected = self.editor.scene.pick(ray);
     }
@@ -396,6 +402,28 @@ impl App {
         // hides its children too. The editor builds the list so
         // edited/modified objects come from its revision-keyed
         // evaluated-mesh cache.
+        // Render-button job: one offscreen frame on the GPU,
+        // then the editor saves the PNG. Runs before the normal
+        // frame so the status lands in the same redraw.
+        if let Some(request) = self.editor.take_render_request() {
+            let render_scene = self.editor.render_frame_scene(request.quality);
+            let result = gpu.render_png(
+                &self.editor.camera,
+                &render_scene,
+                request.width,
+                request.height,
+            );
+            self.editor.finish_render(result);
+        }
+        // Publish job: 512px thumbnail render, then the editor
+        // checks caps and uploads on a background thread.
+        if self.editor.take_publish_thumbnail_request() {
+            let quality = self.editor.quality;
+            let render_scene = self.editor.render_frame_scene(quality);
+            let result = gpu.render_thumbnail_png(&self.editor.camera, &render_scene);
+            self.editor.finish_publish_thumbnail(result);
+        }
+
         let frame_scene = self.editor.frame_scene();
         gpu.draw(
             &window,

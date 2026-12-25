@@ -1,9 +1,11 @@
-//! Scene objects: primitives, camera and sun fixtures, parenting.
+//! Scene objects: primitives, lights, and the camera fixture,
+//! plus the scene-level material library.
 //!
 //! Z is up everywhere in forge-core. An object's `transform` is
 //! local to its parent; world transforms compose up the parent
-//! chain. Only meshes can be parented or have children — the
-//! camera and sun are fixtures that always sit at the root.
+//! chain. Meshes and lights can be parented under meshes (a
+//! lamp bolted to a moving object); only meshes can have
+//! children, and the camera fixture always sits at the root.
 
 use std::collections::{HashMap, HashSet};
 
@@ -11,7 +13,13 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 
 use crate::camera::{ray_aabb, Ray};
 use crate::edit_mesh::{EditError, EditMesh};
+use crate::material::{Light, LightKind, Material, MaterialId};
 use crate::modifiers::{evaluate, Modifier};
+
+/// Most material slots one object may hold. Face material
+/// indices are `u16`, so this is a UI sanity cap, not a format
+/// limit.
+pub const MAX_MATERIAL_SLOTS: usize = 64;
 
 /// Stable handle to a scene object. IDs are never reused within a
 /// scene, so undo snapshots and save files can refer to them.
@@ -71,7 +79,7 @@ impl PrimitiveKind {
 pub enum ObjectKind {
     Mesh(PrimitiveKind),
     Camera,
-    SunLight,
+    Light(LightKind),
 }
 
 /// Local transform. Rotation is Euler XYZ in degrees because that
@@ -143,11 +151,29 @@ pub struct SceneObject {
     /// Non-destructive modifier stack, evaluated over the base
     /// mesh (edited mesh if present, else the primitive).
     pub modifiers: Vec<Modifier>,
+    /// Material slots: indices into the scene material library.
+    /// Meshes always hold at least one; edit-mesh faces name a
+    /// slot by index. Empty for camera and lights.
+    pub material_slots: Vec<MaterialId>,
+    /// Light parameters, present exactly when `kind` is
+    /// [`ObjectKind::Light`].
+    pub light: Option<Light>,
 }
 
 impl SceneObject {
     pub fn is_mesh(&self) -> bool {
         matches!(self.kind, ObjectKind::Mesh(_))
+    }
+
+    pub fn is_light(&self) -> bool {
+        matches!(self.kind, ObjectKind::Light(_))
+    }
+
+    pub fn light_kind(&self) -> Option<LightKind> {
+        match self.kind {
+            ObjectKind::Light(kind) => Some(kind),
+            _ => None,
+        }
     }
 
     pub fn primitive(&self) -> Option<PrimitiveKind> {
@@ -258,8 +284,31 @@ fn transform_finite(transform: &Transform) -> bool {
 #[derive(Clone, Debug)]
 pub struct Scene {
     objects: Vec<SceneObject>,
+    /// Scene-level material library. Never empty: the editor
+    /// refuses to remove the last material, and project load
+    /// migrates pre-material files by creating the default.
+    materials: Vec<Material>,
     pub selected: Option<ObjectId>,
     next_id: u32,
+    next_material_id: u32,
+}
+
+/// Transform for a sun at `location` shining from the direction
+/// the pre-Phase-3 fixed sun used, so migrated and new projects
+/// light the same way. A light points along its local -Z, so
+/// the local +Z axis aims back toward the sun position
+/// direction `normalize(0.45, -0.35, 0.82)`.
+pub(crate) fn sun_transform(location: Vec3) -> Transform {
+    let z_axis = Vec3::new(0.45, -0.35, 0.82).normalize();
+    let x_axis = Vec3::Y.cross(z_axis).normalize();
+    let y_axis = z_axis.cross(x_axis);
+    let matrix = Mat4::from_cols(
+        x_axis.extend(0.0),
+        y_axis.extend(0.0),
+        z_axis.extend(0.0),
+        location.extend(1.0),
+    );
+    Transform::from_matrix(matrix)
 }
 
 impl Default for Scene {
@@ -270,8 +319,8 @@ impl Default for Scene {
 
 impl Scene {
     /// The scene a new project opens with: cube resting on the
-    /// grid, one camera, one sun. Same starting point as the
-    /// reference apps.
+    /// grid, one camera, one sun, one default material. Same
+    /// starting point as the reference apps.
     pub fn starter() -> Self {
         let objects = vec![
             SceneObject {
@@ -283,6 +332,8 @@ impl Scene {
                 parent: None,
                 edited_mesh: None,
                 modifiers: Vec::new(),
+                material_slots: vec![MaterialId(0)],
+                light: None,
             },
             SceneObject {
                 id: ObjectId(1),
@@ -293,39 +344,182 @@ impl Scene {
                 parent: None,
                 edited_mesh: None,
                 modifiers: Vec::new(),
+                material_slots: Vec::new(),
+                light: None,
             },
             SceneObject {
                 id: ObjectId(2),
                 name: "Sun Light".to_string(),
-                kind: ObjectKind::SunLight,
-                transform: Transform::at(Vec3::new(4.0, -3.0, 8.0)),
+                kind: ObjectKind::Light(LightKind::Sun),
+                transform: sun_transform(Vec3::new(4.0, -3.0, 8.0)),
                 visible: true,
                 parent: None,
                 edited_mesh: None,
                 modifiers: Vec::new(),
+                material_slots: Vec::new(),
+                light: Some(Light::default_for(LightKind::Sun)),
             },
         ];
         Self {
             selected: Some(ObjectId(0)),
             objects,
+            materials: vec![Material::default_gray(MaterialId(0))],
             next_id: 3,
+            next_material_id: 1,
         }
     }
 
     /// Rebuild a scene from loaded parts (project files). `next_id`
     /// is raised past the largest existing ID if needed so new
     /// objects can never collide with loaded ones.
-    pub fn from_parts(objects: Vec<SceneObject>, selected: Option<ObjectId>, next_id: u32) -> Self {
+    pub fn from_parts(
+        objects: Vec<SceneObject>,
+        materials: Vec<Material>,
+        selected: Option<ObjectId>,
+        next_id: u32,
+        next_material_id: u32,
+    ) -> Self {
         let floor = objects
             .iter()
             .map(|o| o.id.0.saturating_add(1))
             .max()
             .unwrap_or(0);
+        let material_floor = materials
+            .iter()
+            .map(|m| m.id.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         Self {
             objects,
+            materials,
             selected,
             next_id: next_id.max(floor),
+            next_material_id: next_material_id.max(material_floor),
         }
+    }
+
+    pub fn materials(&self) -> &[Material] {
+        &self.materials
+    }
+
+    pub fn material(&self, id: MaterialId) -> Option<&Material> {
+        self.materials.iter().find(|m| m.id == id)
+    }
+
+    pub fn material_mut(&mut self, id: MaterialId) -> Option<&mut Material> {
+        self.materials.iter_mut().find(|m| m.id == id)
+    }
+
+    /// The ID the next added material will get. Saved in
+    /// project files so IDs stay unique across save/load.
+    pub fn next_material_id(&self) -> u32 {
+        self.next_material_id
+    }
+
+    /// Add a default-gray material with a fresh ID and a unique
+    /// name, returning the ID. The caller records history.
+    pub fn add_material(&mut self) -> MaterialId {
+        let id = MaterialId(self.next_material_id);
+        self.next_material_id += 1;
+        let mut material = Material::default_gray(id);
+        material.name = self.unique_material_name("Material");
+        self.materials.push(material);
+        id
+    }
+
+    fn unique_material_name(&self, base: &str) -> String {
+        if !self.materials.iter().any(|m| m.name == base) {
+            return base.to_string();
+        }
+        let mut n = 2;
+        loop {
+            let candidate = format!("{base} {n}");
+            if !self.materials.iter().any(|m| m.name == candidate) {
+                return candidate;
+            }
+            n += 1;
+        }
+    }
+
+    /// How many object slots reference a material.
+    pub fn material_use_count(&self, id: MaterialId) -> usize {
+        self.objects
+            .iter()
+            .flat_map(|o| o.material_slots.iter())
+            .filter(|slot| **slot == id)
+            .count()
+    }
+
+    /// Remove a material from the library. Refused (false) when
+    /// it is the last material or any object slot still uses it:
+    /// slots must never dangle.
+    pub fn remove_material(&mut self, id: MaterialId) -> bool {
+        if self.materials.len() <= 1 || self.material_use_count(id) > 0 {
+            return false;
+        }
+        let before = self.materials.len();
+        self.materials.retain(|m| m.id != id);
+        self.materials.len() != before
+    }
+
+    /// Point one slot of a mesh at a library material.
+    pub fn set_slot_material(
+        &mut self,
+        object: ObjectId,
+        slot: usize,
+        material: MaterialId,
+    ) -> bool {
+        if self.material(material).is_none() {
+            return false;
+        }
+        match self.get_mut(object) {
+            Some(object) if object.is_mesh() && slot < object.material_slots.len() => {
+                object.material_slots[slot] = material;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Append a slot to a mesh, returning its index.
+    pub fn add_material_slot(&mut self, object: ObjectId, material: MaterialId) -> Option<usize> {
+        self.material(material)?;
+        let object = self.get_mut(object)?;
+        if !object.is_mesh() || object.material_slots.len() >= MAX_MATERIAL_SLOTS {
+            return None;
+        }
+        object.material_slots.push(material);
+        Some(object.material_slots.len() - 1)
+    }
+
+    /// Remove one slot from a mesh, remapping face material
+    /// indices: faces on the removed slot fall back to slot 0,
+    /// faces past it shift down. Refused for the last slot.
+    pub fn remove_material_slot(&mut self, object: ObjectId, slot: usize) -> bool {
+        let Some(object) = self.get_mut(object) else {
+            return false;
+        };
+        if !object.is_mesh()
+            || object.material_slots.len() <= 1
+            || slot >= object.material_slots.len()
+        {
+            return false;
+        }
+        object.material_slots.remove(slot);
+        if let Some(mesh) = &mut object.edited_mesh {
+            for face_slot in &mut mesh.face_materials {
+                let index = *face_slot as usize;
+                *face_slot = if index == slot {
+                    0
+                } else if index > slot {
+                    (index - 1) as u16
+                } else {
+                    *face_slot
+                };
+            }
+            mesh.normalize_face_materials();
+        }
+        true
     }
 
     /// The ID the next added object will get. Saved in project
@@ -349,9 +543,20 @@ impl Scene {
             .map(|o| o.id.0.saturating_add(1))
             .max()
             .unwrap_or(0);
+        let material_floor = snapshot
+            .materials
+            .iter()
+            .map(|m| m.id.0.saturating_add(1))
+            .max()
+            .unwrap_or(0);
         let next_id = self.next_id.max(snapshot.next_id).max(floor);
+        let next_material_id = self
+            .next_material_id
+            .max(snapshot.next_material_id)
+            .max(material_floor);
         *self = snapshot;
         self.next_id = next_id;
+        self.next_material_id = next_material_id;
     }
 
     pub fn objects(&self) -> &[SceneObject] {
@@ -370,12 +575,48 @@ impl Scene {
         self.selected.and_then(|id| self.get(id))
     }
 
-    pub fn sun_visible(&self) -> bool {
-        self.objects
-            .iter()
-            .find(|o| o.kind == ObjectKind::SunLight)
-            .map(|o| o.visible)
-            .unwrap_or(true)
+    /// Every light object, in scene order. Visibility and the
+    /// renderer's light cap are the caller's concern.
+    pub fn lights(&self) -> impl Iterator<Item = &SceneObject> {
+        self.objects.iter().filter(|o| o.is_light())
+    }
+
+    /// World rotation as a quaternion, composing the parent
+    /// chain's rotations only (scales ignored, so a light under
+    /// a scaled parent still points where its rotation says).
+    pub fn world_rotation(&self, id: ObjectId) -> Quat {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(id);
+        while let Some(current_id) = current {
+            if !seen.insert(current_id) {
+                break;
+            }
+            match self.get(current_id) {
+                Some(object) => {
+                    chain.push(object.transform.rotation_quat());
+                    current = object.parent;
+                }
+                None => break,
+            }
+        }
+        let mut rotation = Quat::IDENTITY;
+        for quat in chain.iter().rev() {
+            rotation *= *quat;
+        }
+        rotation
+    }
+
+    /// World position and shine direction of a light: the
+    /// direction is local -Z rotated into world space, like
+    /// desktop editors. `None` for non-lights and missing objects.
+    pub fn light_world(&self, id: ObjectId) -> Option<(Vec3, Vec3)> {
+        let object = self.get(id)?;
+        if !object.is_light() {
+            return None;
+        }
+        let direction = (self.world_rotation(id) * Vec3::NEG_Z).normalize_or_zero();
+        Some((self.world_location(id), direction))
     }
 
     fn fresh_id(&mut self) -> ObjectId {
@@ -403,6 +644,12 @@ impl Scene {
     pub fn add_primitive(&mut self, kind: PrimitiveKind) -> ObjectId {
         let id = self.fresh_id();
         let name = self.unique_name(kind.label());
+        // New meshes start on the first library material.
+        let material = self
+            .materials
+            .first()
+            .map(|m| m.id)
+            .unwrap_or(MaterialId(0));
         self.objects.push(SceneObject {
             id,
             name,
@@ -412,6 +659,35 @@ impl Scene {
             parent: None,
             edited_mesh: None,
             modifiers: Vec::new(),
+            material_slots: vec![material],
+            light: None,
+        });
+        self.selected = Some(id);
+        id
+    }
+
+    /// Add a light above the grid, selected. Sun gets the
+    /// starter direction; spot points straight down (rotation
+    /// zero aims local -Z at the floor); point direction does
+    /// not matter until it is switched to spot/sun later.
+    pub fn add_light(&mut self, kind: LightKind) -> ObjectId {
+        let id = self.fresh_id();
+        let name = self.unique_name(kind.label());
+        let transform = match kind {
+            LightKind::Sun => sun_transform(Vec3::new(4.0, -3.0, 8.0)),
+            LightKind::Point | LightKind::Spot => Transform::at(Vec3::new(0.0, 0.0, 5.0)),
+        };
+        self.objects.push(SceneObject {
+            id,
+            name,
+            kind: ObjectKind::Light(kind),
+            transform,
+            visible: true,
+            parent: None,
+            edited_mesh: None,
+            modifiers: Vec::new(),
+            material_slots: Vec::new(),
+            light: Some(Light::default_for(kind)),
         });
         self.selected = Some(id);
         id
@@ -452,13 +728,15 @@ impl Scene {
         depth
     }
 
-    /// Copy a mesh and its whole subtree with fresh IDs. The copy
-    /// keeps the original's parent and transforms, is named
-    /// `"<name> copy"` (uniquified), and becomes the selection.
-    /// Fixtures cannot be duplicated.
+    /// Copy a mesh or light and its whole subtree with fresh
+    /// IDs. The copy keeps the original's parent and transforms,
+    /// is named `"<name> copy"` (uniquified), and becomes the
+    /// selection. Material slots copy by reference (shared
+    /// library materials, like desktop editors). The camera fixture
+    /// cannot be duplicated.
     pub fn duplicate(&mut self, id: ObjectId) -> Option<ObjectId> {
         let root = self.get(id)?;
-        if !root.is_mesh() {
+        if !(root.is_mesh() || root.is_light()) {
             return None;
         }
         let root_name = self.unique_name(&format!("{} copy", root.name));
@@ -492,11 +770,13 @@ impl Scene {
         new_root
     }
 
-    /// Delete a mesh and its subtree. Camera/sun fixtures are
-    /// refused so a scene always keeps them.
+    /// Delete a mesh or light and its subtree. The camera
+    /// fixture is refused so a scene always keeps it; lights
+    /// are ordinary objects now and can all be deleted (the
+    /// viewport falls back to ambient light plus blob shadows).
     pub fn delete(&mut self, id: ObjectId) -> bool {
         match self.get(id) {
-            Some(object) if object.is_mesh() => {}
+            Some(object) if object.is_mesh() || object.is_light() => {}
             _ => return false,
         }
         let doomed: HashSet<ObjectId> = self.subtree_ids(id).into_iter().collect();
@@ -678,7 +958,7 @@ impl Scene {
     /// rejection changes nothing.
     pub fn set_parent(&mut self, id: ObjectId, parent: Option<ObjectId>) -> bool {
         match self.get(id) {
-            Some(object) if object.is_mesh() => {}
+            Some(object) if object.is_mesh() || object.is_light() => {}
             _ => return false,
         }
         if let Some(parent_id) = parent {
@@ -794,7 +1074,14 @@ mod tests {
         assert_eq!(cube.name, "Cube");
         assert_eq!(cube.primitive(), Some(PrimitiveKind::Cube));
         assert!(close(cube.transform.location, Vec3::new(0.0, 0.0, 1.0)));
-        assert!(scene.sun_visible());
+        assert_eq!(scene.materials().len(), 1);
+        assert_eq!(cube.material_slots, vec![MaterialId(0)]);
+        // The starter sun shines from the old fixed direction:
+        // toward-sun is normalize(0.45, -0.35, 0.82), so the
+        // shine direction is its negation.
+        let (_, direction) = scene.light_world(ObjectId(2)).expect("sun light");
+        let toward_sun = Vec3::new(0.45, -0.35, 0.82).normalize();
+        assert!(close(direction, -toward_sun), "sun dir {direction}");
         let mut ids: Vec<u32> = scene.objects().iter().map(|o| o.id.0).collect();
         ids.sort_unstable();
         ids.dedup();
@@ -908,14 +1195,13 @@ mod tests {
     }
 
     #[test]
-    fn delete_removes_subtree_but_not_fixtures() {
+    fn delete_removes_subtree_but_not_camera() {
         let mut scene = Scene::starter();
         let child = scene.add_primitive(PrimitiveKind::Sphere);
         assert!(scene.set_parent(child, Some(ObjectId(0))));
         scene.selected = Some(child);
 
         assert!(!scene.delete(ObjectId(1)), "camera fixture");
-        assert!(!scene.delete(ObjectId(2)), "sun fixture");
         assert!(!scene.delete(ObjectId(99)), "missing");
 
         assert!(scene.delete(ObjectId(0)));
@@ -923,6 +1209,67 @@ mod tests {
         assert!(scene.get(child).is_none(), "child went with parent");
         assert_eq!(scene.selected, None);
         assert_eq!(scene.objects().len(), 2);
+        // Lights are ordinary objects: the sun deletes too.
+        assert!(scene.delete(ObjectId(2)), "sun light deletes");
+        assert_eq!(scene.objects().len(), 1);
+    }
+
+    #[test]
+    fn lights_add_duplicate_parent_and_point() {
+        let mut scene = Scene::starter();
+        let spot = scene.add_light(LightKind::Spot);
+        let object = scene.get(spot).expect("spot added");
+        assert_eq!(object.name, "Spot");
+        assert!(object.light.is_some());
+        assert_eq!(scene.selected, Some(spot));
+        // Rotation zero aims a spot straight down (-Z).
+        let (position, direction) = scene.light_world(spot).expect("spot world");
+        assert!(close(position, Vec3::new(0.0, 0.0, 5.0)));
+        assert!(close(direction, Vec3::NEG_Z), "spot dir {direction}");
+        // Duplicate and parent under a mesh both work for lights.
+        let copy = scene.duplicate(spot).expect("light duplicates");
+        assert_eq!(scene.get(copy).unwrap().name, "Spot copy");
+        assert!(scene.set_parent(spot, Some(ObjectId(0))));
+        assert_eq!(scene.depth(spot), 1);
+        // The camera still refuses both.
+        assert_eq!(scene.duplicate(ObjectId(1)), None);
+        assert!(!scene.set_parent(ObjectId(1), Some(ObjectId(0))));
+        assert_eq!(scene.lights().count(), 3);
+    }
+
+    #[test]
+    fn material_library_and_slots() {
+        let mut scene = Scene::starter();
+        let second = scene.add_material();
+        assert_eq!(scene.material(second).unwrap().name, "Material 2");
+        assert_eq!(scene.next_material_id(), 2);
+        // In-use and last materials refuse removal.
+        assert!(!scene.remove_material(MaterialId(0)), "in use by cube");
+        // Slot add / assign / remove with face remap.
+        let slot = scene.add_material_slot(ObjectId(0), second).expect("slot");
+        assert_eq!(slot, 1);
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .assign_face_material(&[0, 1], 1)
+            .expect("assign");
+        assert!(!scene.remove_material(second), "now in use");
+        assert!(scene.remove_material_slot(ObjectId(0), 1));
+        let mesh = scene
+            .get(ObjectId(0))
+            .unwrap()
+            .edited_mesh
+            .as_ref()
+            .unwrap();
+        assert_eq!(mesh.face_material(0), 0, "removed slot falls back to 0");
+        assert!(scene.remove_material(second), "unused now");
+        assert!(!scene.remove_material(MaterialId(0)), "last material");
+        // New primitives land on the first library material.
+        let sphere = scene.add_primitive(PrimitiveKind::Sphere);
+        assert_eq!(
+            scene.get(sphere).unwrap().material_slots,
+            vec![MaterialId(0)]
+        );
     }
 
     #[test]
@@ -984,7 +1331,7 @@ mod tests {
         let sun = scene
             .objects()
             .iter()
-            .find(|o| matches!(o.kind, ObjectKind::SunLight))
+            .find(|o| o.is_light())
             .map(|o| o.id)
             .expect("sun");
         assert_eq!(scene.world_aabb(sun), None);

@@ -19,7 +19,7 @@ use std::fmt;
 
 use glam::Vec3;
 
-use crate::mesh::MeshData;
+use crate::mesh::{box_uv, MeshData};
 use crate::scene::PrimitiveKind;
 
 /// Why an edit was rejected. The mesh is unchanged on error.
@@ -67,11 +67,92 @@ pub enum MergeMode {
 pub struct EditMesh {
     pub vertices: Vec<Vec3>,
     pub faces: Vec<Vec<u32>>,
+    /// Material slot index per face, parallel to `faces`.
+    /// Empty means every face is slot 0 — the common case stays
+    /// allocation-free and a pristine primitive compares equal
+    /// to an untouched edit conversion. Operators carry the
+    /// slot of the face they split or extend; new faces from
+    /// fill/bevel inherit a neighbouring face's slot.
+    pub face_materials: Vec<u16>,
 }
 
 impl EditMesh {
     pub fn new(vertices: Vec<Vec3>, faces: Vec<Vec<u32>>) -> Self {
-        Self { vertices, faces }
+        Self {
+            vertices,
+            faces,
+            face_materials: Vec::new(),
+        }
+    }
+
+    /// Material slot of one face (0 when not recorded).
+    pub fn face_material(&self, face: usize) -> u16 {
+        self.face_materials.get(face).copied().unwrap_or(0)
+    }
+
+    /// Materialize the parallel slot list so individual faces
+    /// can be assigned. No-op when already materialized.
+    pub fn ensure_face_materials(&mut self) {
+        if self.face_materials.is_empty() && !self.faces.is_empty() {
+            self.face_materials = vec![0; self.faces.len()];
+        }
+    }
+
+    /// Collapse an all-slot-0 list back to empty, keeping the
+    /// pristine-comparison and save-size properties above.
+    pub fn normalize_face_materials(&mut self) {
+        if self.face_materials.iter().all(|&slot| slot == 0) {
+            self.face_materials.clear();
+        }
+    }
+
+    /// Assign a material slot to the selected faces (Mat panel
+    /// "Assign"). The caller records history.
+    pub fn assign_face_material(&mut self, selection: &[u32], slot: u16) -> Result<(), EditError> {
+        let selected = self.check_faces(selection)?;
+        self.ensure_face_materials();
+        for face in selected {
+            self.face_materials[face] = slot;
+        }
+        self.normalize_face_materials();
+        Ok(())
+    }
+
+    /// Record a pushed face's slot, but only when the parallel
+    /// list is materialized (empty stays empty = all slot 0).
+    fn push_face_material(&mut self, slot: u16) {
+        if !self.face_materials.is_empty() {
+            self.face_materials.push(slot);
+        }
+    }
+
+    /// Keep the faces `keep(index, face)` accepts, carrying
+    /// their material slots along.
+    fn retain_faces(&mut self, keep: impl Fn(usize, &[u32]) -> bool) {
+        if self.face_materials.is_empty() {
+            let mut index = 0;
+            self.faces.retain(|face| {
+                let kept = keep(index, face);
+                index += 1;
+                kept
+            });
+        } else {
+            let mut kept_faces = Vec::with_capacity(self.faces.len());
+            let mut kept_materials = Vec::with_capacity(self.faces.len());
+            for (index, (face, slot)) in self
+                .faces
+                .drain(..)
+                .zip(self.face_materials.drain(..))
+                .enumerate()
+            {
+                if keep(index, &face) {
+                    kept_faces.push(face);
+                    kept_materials.push(slot);
+                }
+            }
+            self.faces = kept_faces;
+            self.face_materials = kept_materials;
+        }
     }
 
     /// Editable version of a primitive, with shared vertices so
@@ -248,6 +329,9 @@ impl EditMesh {
             if !vertex.is_finite() {
                 return Err(invalid("mesh has a non-finite vertex"));
             }
+        }
+        if !self.face_materials.is_empty() && self.face_materials.len() != self.faces.len() {
+            return Err(invalid("mesh face material count does not match faces"));
         }
         for face in &self.faces {
             if face.len() < 3 {
@@ -473,12 +557,17 @@ impl EditMesh {
             let normal = self.face_normal(index);
             let base = mesh.positions.len() as u32;
             for &vertex in face {
-                mesh.positions.push(self.vertices[vertex as usize]);
+                let position = self.vertices[vertex as usize];
+                mesh.positions.push(position);
                 mesh.normals.push(normal);
+                // Per-face box projection: the face normal picks
+                // the projection plane for the whole face.
+                mesh.uvs.push(box_uv(position, normal));
             }
             for i in 1..face.len() as u32 - 1 {
                 mesh.indices
                     .extend_from_slice(&[base, base + i, base + i + 1]);
+                mesh.triangle_materials.push(self.face_material(index));
             }
         }
         mesh
@@ -542,6 +631,7 @@ impl EditMesh {
     ) -> Result<T, EditError> {
         let mut work = self.clone();
         let result = op(&mut work)?;
+        work.normalize_face_materials();
         work.validate()?;
         *self = work;
         Ok(result)
@@ -551,9 +641,22 @@ impl EditMesh {
     /// then remove vertices no face uses, renumbering the rest in
     /// their original order.
     fn compact(&mut self) {
-        self.faces.retain(|face| {
-            face.len() >= 3 && face.iter().collect::<HashSet<_>>().len() == face.len()
-        });
+        if self.face_materials.is_empty() {
+            self.faces.retain(|face| {
+                face.len() >= 3 && face.iter().collect::<HashSet<_>>().len() == face.len()
+            });
+        } else {
+            let mut kept_faces = Vec::with_capacity(self.faces.len());
+            let mut kept_materials = Vec::with_capacity(self.faces.len());
+            for (face, slot) in self.faces.drain(..).zip(self.face_materials.drain(..)) {
+                if face.len() >= 3 && face.iter().collect::<HashSet<_>>().len() == face.len() {
+                    kept_faces.push(face);
+                    kept_materials.push(slot);
+                }
+            }
+            self.faces = kept_faces;
+            self.face_materials = kept_materials;
+        }
         // Preserve original vertex order for the survivors so
         // indices stay as stable as compaction allows.
         let mut order: Vec<u32> = self
@@ -763,7 +866,7 @@ impl EditMesh {
     /// the selected faces touching it, so a non-planar region
     /// extrudes along its local normals. Negative distance
     /// extrudes inward; zero is allowed (walls are degenerate
-    /// until the cap is moved, as in Blender). Returns the cap
+    /// until the cap is moved, as in desktop editors). Returns the cap
     /// face indices, which keep the selected faces' indices.
     pub fn extrude_faces(
         &mut self,
@@ -784,11 +887,20 @@ impl EditMesh {
                     directed.insert((face[i], face[(i + 1) % face.len()]));
                 }
             }
-            let boundary: Vec<(u32, u32)> = directed
-                .iter()
-                .filter(|&&(a, b)| !directed.contains(&(b, a)))
-                .copied()
-                .collect();
+            // Boundary edges with the selected face that owns
+            // each one, so side walls inherit its material slot.
+            let mut boundary: Vec<(u32, u32, usize)> = Vec::new();
+            for &face in &selected {
+                let corners = &mesh.faces[face];
+                for i in 0..corners.len() {
+                    let (a, b) = (corners[i], corners[(i + 1) % corners.len()]);
+                    if !directed.contains(&(b, a))
+                        && !boundary.iter().any(|&(x, y, _)| x == a && y == b)
+                    {
+                        boundary.push((a, b, face));
+                    }
+                }
+            }
             // Per-vertex averaged selected-face normal.
             let mut normals: HashMap<u32, Vec3> = HashMap::new();
             for &face in &selected {
@@ -812,8 +924,10 @@ impl EditMesh {
                     *vertex = duplicates[vertex];
                 }
             }
-            for (a, b) in boundary {
+            for (a, b, face) in boundary {
+                let slot = mesh.face_material(face);
                 mesh.faces.push(vec![a, b, duplicates[&b], duplicates[&a]]);
+                mesh.push_face_material(slot);
             }
             Ok(selected.iter().map(|&f| f as u32).collect())
         })
@@ -822,7 +936,7 @@ impl EditMesh {
     /// Inset each selected face individually: a smaller copy of
     /// the face appears `thickness` inside it, joined by a ring
     /// of quads. Neighbouring selected faces inset separately
-    /// (Blender's "individual" mode), so a shared edge gets two
+    /// (the reference editor's "individual" mode), so a shared edge gets two
     /// rings. Faces are treated as planar; a bent n-gon's inner
     /// face lies in its centroid plane. Returns the inner face
     /// indices (the selected faces' own indices).
@@ -850,9 +964,10 @@ impl EditMesh {
                     .map_err(|_| invalid("inset thickness is too large for a selected face"))?;
                 inners.push((face, inner.iter().map(|&p| frame.unproject(p)).collect()));
             }
-            let mut walls = Vec::new();
+            let mut walls: Vec<(Vec<u32>, u16)> = Vec::new();
             for (face, positions) in inners {
                 let original = mesh.faces[face].clone();
+                let slot = mesh.face_material(face);
                 let mut inner_indices = Vec::with_capacity(positions.len());
                 for position in positions {
                     inner_indices.push(mesh.vertices.len() as u32);
@@ -860,16 +975,22 @@ impl EditMesh {
                 }
                 for i in 0..original.len() {
                     let next = (i + 1) % original.len();
-                    walls.push(vec![
-                        original[i],
-                        original[next],
-                        inner_indices[next],
-                        inner_indices[i],
-                    ]);
+                    walls.push((
+                        vec![
+                            original[i],
+                            original[next],
+                            inner_indices[next],
+                            inner_indices[i],
+                        ],
+                        slot,
+                    ));
                 }
                 mesh.faces[face] = inner_indices;
             }
-            mesh.faces.extend(walls);
+            for (wall, slot) in walls {
+                mesh.faces.push(wall);
+                mesh.push_face_material(slot);
+            }
             Ok(selected.iter().map(|&f| f as u32).collect())
         })
     }
@@ -921,6 +1042,11 @@ impl EditMesh {
             // corner_of[face][corner] = new vertex index.
             let mut corner_of: Vec<Vec<u32>> = Vec::with_capacity(mesh.faces.len());
             let mut faces: Vec<Vec<u32>> = Vec::with_capacity(mesh.faces.len());
+            // Rebuilt faces keep their slot; bevel quads and
+            // corner fills inherit a neighbouring face's slot.
+            let mut materials: Vec<u16> = (0..mesh.faces.len())
+                .map(|face| mesh.face_material(face))
+                .collect();
             for face_index in 0..mesh.faces.len() {
                 let face = mesh.faces[face_index].clone();
                 let offsets: Vec<f32> = (0..face.len())
@@ -996,6 +1122,7 @@ impl EditMesh {
                 }
                 bevel_faces.push(faces.len() as u32);
                 faces.push(quad);
+                materials.push(mesh.face_material(f));
             }
             // Corner fill where bevels meet at a vertex.
             let touched: BTreeSet<u32> = selected.iter().flat_map(|&(a, b)| [a, b]).collect();
@@ -1084,9 +1211,19 @@ impl EditMesh {
                     points.reverse();
                 }
                 faces.push(points);
+                let slot = mesh
+                    .faces
+                    .iter()
+                    .position(|face| face.contains(&vertex))
+                    .map(|face| mesh.face_material(face))
+                    .unwrap_or(0);
+                materials.push(slot);
             }
             mesh.vertices = vertices;
             mesh.faces = faces;
+            if !mesh.face_materials.is_empty() {
+                mesh.face_materials = materials;
+            }
             mesh.split_t_junctions();
             if !mesh.degenerate_faces().is_empty() {
                 return Err(invalid("bevel width produces a degenerate face"));
@@ -1145,7 +1282,7 @@ impl EditMesh {
     /// cuts are spaced evenly and `factor` is ignored beyond
     /// validation. Every face in the ring must be a quad — a
     /// triangle or n-gon in the ring is an honest error, as in
-    /// Blender where the loop simply stops. Returns the new
+    /// the reference editor where the loop simply stops. Returns the new
     /// vertex indices, ring edge by ring edge.
     pub fn loop_cut(
         &mut self,
@@ -1298,13 +1435,14 @@ impl EditMesh {
             // Split each ring quad into strips between its entry
             // and exit cut lines.
             let ring_faces: HashSet<usize> = ring.iter().map(|q| q.face).collect();
-            let mut faces: Vec<Vec<u32>> = mesh
-                .faces
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !ring_faces.contains(index))
-                .map(|(_, face)| face.clone())
-                .collect();
+            let mut faces: Vec<Vec<u32>> = Vec::new();
+            let mut materials: Vec<u16> = Vec::new();
+            for (index, face) in mesh.faces.iter().enumerate() {
+                if !ring_faces.contains(&index) {
+                    faces.push(face.clone());
+                    materials.push(mesh.face_material(index));
+                }
+            }
             for quad in &ring {
                 let corners = mesh.faces[quad.face].clone();
                 // Rotate so the quad reads [p, q, s, r] with the
@@ -1361,9 +1499,13 @@ impl EditMesh {
                             entry_line[i + 1],
                         ]);
                     }
+                    materials.push(mesh.face_material(quad.face));
                 }
             }
             mesh.faces = faces;
+            if !mesh.face_materials.is_empty() {
+                mesh.face_materials = materials;
+            }
             Ok(created)
         })
     }
@@ -1544,33 +1686,44 @@ impl EditMesh {
             }) {
                 return Err(unsupported("a face already fills this loop"));
             }
+            // The filled face inherits the rim faces' slot when
+            // they all agree, else slot 0.
+            let mut rim_slots: Vec<u16> = Vec::new();
+            for (index, face) in mesh.faces.iter().enumerate() {
+                let touches_rim = (0..face.len()).any(|i| {
+                    let edge = (face[i], face[(i + 1) % face.len()]);
+                    selected.contains(&(edge.0.min(edge.1), edge.0.max(edge.1)))
+                });
+                if touches_rim {
+                    rim_slots.push(mesh.face_material(index));
+                }
+            }
+            let slot = match rim_slots.first() {
+                Some(&first) if rim_slots.iter().all(|&s| s == first) => first,
+                _ => 0,
+            };
             mesh.faces.push(loop_vertices);
+            mesh.push_face_material(slot);
             Ok(mesh.faces.len() as u32 - 1)
         })
     }
 
-    /// Delete selected faces. Vertices stay (Blender's
+    /// Delete selected faces. Vertices stay (the reference editor's
     /// delete-faces), so the hole can be filled back.
     pub fn delete_faces(&mut self, selection: &[u32]) -> Result<(), EditError> {
         let selected = self.check_faces(selection)?;
         self.commit(|mesh| {
-            mesh.faces = mesh
-                .faces
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| !selected.contains(index))
-                .map(|(_, face)| face.clone())
-                .collect();
+            mesh.retain_faces(|index, _| !selected.contains(&index));
             Ok(())
         })
     }
 
     /// Delete selected edges: every face using one goes too
-    /// (Blender's delete-edges). Vertices stay.
+    /// (the reference editor's delete-edges). Vertices stay.
     pub fn delete_edges(&mut self, selection: &[(u32, u32)]) -> Result<(), EditError> {
         let selected = self.check_edges(selection)?;
         self.commit(|mesh| {
-            mesh.faces.retain(|face| {
+            mesh.retain_faces(|_, face| {
                 !(0..face.len()).any(|i| {
                     let a = face[i];
                     let b = face[(i + 1) % face.len()];
@@ -1586,8 +1739,7 @@ impl EditMesh {
     pub fn delete_vertices(&mut self, selection: &[u32]) -> Result<(), EditError> {
         let selected = self.check_vertices(selection)?;
         self.commit(|mesh| {
-            mesh.faces
-                .retain(|face| !face.iter().any(|v| selected.contains(v)));
+            mesh.retain_faces(|_, face| !face.iter().any(|v| selected.contains(v)));
             mesh.compact();
             Ok(())
         })
@@ -2205,5 +2357,42 @@ mod tests {
         inward.extrude_faces(&[top], -3.0).expect("extrude in");
         let all: Vec<u32> = (0..inward.faces.len() as u32).collect();
         assert!(inward.faces_intersect(&all));
+    }
+    #[test]
+    fn face_materials_survive_operators() {
+        // Assign slot 1 to the top face; every operator that
+        // splits or extends faces keeps slots aligned.
+        let mut mesh = cube();
+        mesh.assign_face_material(&[0], 1).expect("assign");
+        assert_eq!(mesh.face_materials.len(), 6);
+        assert_eq!(mesh.face_material(0), 1);
+        // Extrude: cap keeps slot 1, walls inherit it.
+        mesh.extrude_faces(&[0], 0.5).expect("extrude");
+        assert_eq!(mesh.face_materials.len(), mesh.faces.len());
+        assert_eq!(mesh.face_material(0), 1);
+        assert!(
+            mesh.face_materials[6..].iter().all(|&slot| slot == 1),
+            "walls inherit: {:?}",
+            mesh.face_materials
+        );
+        // Inset, loop cut, bevel, delete keep the invariant.
+        mesh.inset_faces(&[0], 0.1).expect("inset");
+        assert_eq!(mesh.face_materials.len(), mesh.faces.len());
+        let edge = mesh.edges()[0];
+        let _ = mesh.loop_cut(edge, 1, 0.5);
+        assert_eq!(mesh.face_materials.len(), mesh.faces.len());
+        mesh.delete_faces(&[0]).expect("delete");
+        assert_eq!(mesh.face_materials.len(), mesh.faces.len());
+        mesh.validate().expect("still valid");
+        // Assigning everything back to 0 collapses to empty.
+        let all: Vec<u32> = (0..mesh.faces.len() as u32).collect();
+        mesh.assign_face_material(&all, 0).expect("reset");
+        assert!(mesh.face_materials.is_empty());
+        // to_mesh_data carries per-triangle slots and UVs.
+        mesh.assign_face_material(&[0], 2).expect("assign 2");
+        let data = mesh.to_mesh_data();
+        assert_eq!(data.uvs.len(), data.positions.len());
+        assert_eq!(data.triangle_materials.len(), data.indices.len() / 3);
+        assert_eq!(data.triangle_material(0), 2);
     }
 }

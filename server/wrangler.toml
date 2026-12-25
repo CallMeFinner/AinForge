@@ -8,6 +8,11 @@ compatibility_date = "2025-06-01"
 [vars]
 DISCORD_CLIENT_ID = "1017696251510272060"
 REDIRECT_URI = "https://ainforge.kaizenkurosakiyt.workers.dev/auth/discord/callback"
+# Gallery moderation admin: set this to kaizen's Discord user ID before
+# deploying the gallery. The placeholder matches no real Discord ID, so
+# moderation endpoints stay closed (403) until it is replaced. A Discord
+# user ID is not a secret; it is config, not a credential.
+ADMIN_DISCORD_ID = "REPLACE_WITH_KAIZEN_DISCORD_ID"
 
 [[d1_databases]]
 binding = "DB"

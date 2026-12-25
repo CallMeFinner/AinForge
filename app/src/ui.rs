@@ -20,16 +20,21 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, Sense, Stroke
 use forge_core::history::History;
 use forge_core::mesh::MeshData;
 use forge_core::{
-    Axis, EditMesh, MergeMode, Modifier, ModifierKind, ObjectId, ObjectKind, OrbitCamera,
-    PrimitiveKind, Scene,
+    Axis, EditMesh, LightKind, MaterialId, MergeMode, Modifier, ModifierKind, ObjectId, ObjectKind,
+    OrbitCamera, PrimitiveKind, Scene, TextureData, MATERIAL_PRESETS,
 };
-use forge_render::{DrawObject, DynamicMesh, EditOverlay, FrameScene, Shading};
+use forge_render::{
+    DrawObject, DynamicMesh, EditOverlay, FrameScene, RenderLight, RenderMaterial, Shading,
+    MAX_LIGHTS, MAX_SHADOW_LIGHTS,
+};
 use glam::{EulerRot, Vec3};
 
 use crate::avatar::avatar_key;
 use crate::cloud::{
-    CloudError, CloudEvent, CloudProject, CloudService, DownloadedProject, ProjectVersion, Session,
-    MAX_CLOUD_PROJECTS, MAX_CLOUD_PROJECT_BYTES,
+    AdminReport, CloudError, CloudEvent, CloudProject, CloudService, DownloadedProject,
+    GalleryDownload, GalleryItem, ProjectVersion, Session, MAX_CLOUD_PROJECTS,
+    MAX_CLOUD_PROJECT_BYTES, MAX_GALLERY_ITEMS_PER_USER, MAX_GALLERY_PAYLOAD_BYTES,
+    MAX_GALLERY_PUBLISHES_PER_DAY, MAX_GALLERY_THUMBNAIL_BYTES,
 };
 use crate::quality::Quality;
 
@@ -80,7 +85,19 @@ pub enum RightPanel {
     Tree,
     Props,
     Mods,
+    Mat,
     Files,
+    Gallery,
+}
+
+/// One pending Render-button job for the app loop, which owns
+/// the GPU. The editor builds the scene; the app renders and
+/// hands the PNG (or error) back to `finish_render`.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderRequest {
+    pub width: u32,
+    pub height: u32,
+    pub quality: Quality,
 }
 
 /// Editor mode, switched from the top-bar pill. Edit mode works
@@ -95,7 +112,7 @@ pub enum Mode {
 /// Persistent edit-mode tools. The mesh operators (extrude,
 /// inset, ...) are momentary actions on the rail, not tools:
 /// tapping one runs it with a default value and the redo panel
-/// adjusts the number, which is the Blender workflow sized for
+/// adjusts the number, which is the desktop-editor workflow sized for
 /// thumbs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditTool {
@@ -300,7 +317,7 @@ struct GizmoDrag {
     edit_vertices: Vec<u32>,
 }
 
-/// Blender-style redo panel shown after a gizmo drag. Adjusting the
+/// editor-style redo panel shown after a gizmo drag. Adjusting the
 /// value recomputes the transform from the pre-drag snapshot and
 /// amends the history entry the drag just recorded.
 struct RedoPanel {
@@ -334,6 +351,24 @@ enum ConfirmAction {
         id: String,
         name: String,
         version: u64,
+    },
+    /// Downloaded gallery copy waiting on discarding unsaved
+    /// work (kept in `Editor::pending_gallery_open`).
+    OpenGalleryCopy {
+        name: String,
+    },
+    DeleteGalleryItem {
+        id: String,
+        name: String,
+    },
+    BlockCreator {
+        user_id: String,
+        username: String,
+    },
+    /// Moderator remove is terminal (payload cleared).
+    AdminRemoveItem {
+        item_id: String,
+        name: String,
     },
 }
 
@@ -469,7 +504,72 @@ pub struct Editor {
     /// finished, success or failure), so `ensure_avatar` spawns
     /// at most one load per avatar instead of one per frame.
     avatar_attempted: Option<String>,
+    // -- materials / lights / render (Phase 3A) --------------------
+    /// Active material slot index on the selected mesh.
+    active_slot: usize,
+    /// Material open in the Mat panel editor. Falls back to the
+    /// first library material when stale.
+    active_material: Option<MaterialId>,
+    material_name_edit: String,
+    material_name_for: Option<MaterialId>,
+    /// Image files found in the texture folders (see
+    /// `refresh_texture_files`); tap one to import.
+    texture_files: Vec<PathBuf>,
+    texture_path_edit: String,
+    show_render: bool,
+    /// Index into RENDER_RESOLUTIONS.
+    render_resolution: usize,
+    render_quality: Quality,
+    render_request: Option<RenderRequest>,
+    // -- gallery (Phase 3B) ----------------------------------------
+    /// Public models loaded so far (newest first). Browsing
+    /// works signed out; liked/following flags need a session.
+    gallery_items: Vec<GalleryItem>,
+    gallery_total: u64,
+    gallery_loaded: bool,
+    gallery_busy: bool,
+    /// A like/follow/report/block/delete/download is in flight.
+    gallery_action_busy: bool,
+    gallery_status: String,
+    /// A list fetch was attempted for this account state;
+    /// stops the panel refetching every frame after a failure.
+    gallery_fetch_attempted: bool,
+    /// Item open in the detail view, by id.
+    gallery_selected: Option<String>,
+    /// Decoded thumbnail textures by item id, capped in
+    /// `upload_gallery_thumbnail`.
+    gallery_textures: HashMap<String, egui::TextureHandle>,
+    gallery_report_open: bool,
+    gallery_report_reason: String,
+    /// Gallery copy waiting on the unsaved-work confirmation:
+    /// (title, .aforge JSON).
+    pending_gallery_open: Option<(String, String)>,
+    show_publish: bool,
+    publish_title: String,
+    publish_description: String,
+    publish_busy: bool,
+    publish_status: String,
+    /// App loop: render the 512px thumbnail, then
+    /// `finish_publish_thumbnail` uploads.
+    publish_thumbnail_request: bool,
+    /// Payload captured at Publish tap, so edits during the
+    /// thumbnail render/upload cannot change what publishes.
+    pending_publish_payload: Option<String>,
+    // -- moderation (admin only; section shows only on a 200
+    // from the queue probe, 403 hides it) ----------------------
+    admin_reports: Vec<AdminReport>,
+    admin_visible: bool,
+    admin_checked: bool,
+    admin_busy: bool,
+    admin_status: String,
 }
+
+/// Render dialog resolutions (16:9).
+const RENDER_RESOLUTIONS: [(&str, u32, u32); 3] = [
+    ("720p", 1280, 720),
+    ("1080p", 1920, 1080),
+    ("1440p", 2560, 1440),
+];
 
 impl Default for Editor {
     fn default() -> Self {
@@ -549,6 +649,40 @@ impl Editor {
             avatar_texture: None,
             avatar_key: None,
             avatar_attempted: None,
+            active_slot: 0,
+            active_material: None,
+            material_name_edit: String::new(),
+            material_name_for: None,
+            texture_files: Vec::new(),
+            texture_path_edit: String::new(),
+            show_render: false,
+            render_resolution: 1,
+            render_quality: Quality::platform_default(),
+            render_request: None,
+            gallery_items: Vec::new(),
+            gallery_total: 0,
+            gallery_loaded: false,
+            gallery_busy: false,
+            gallery_action_busy: false,
+            gallery_status: String::new(),
+            gallery_fetch_attempted: false,
+            gallery_selected: None,
+            gallery_textures: HashMap::new(),
+            gallery_report_open: false,
+            gallery_report_reason: String::new(),
+            pending_gallery_open: None,
+            show_publish: false,
+            publish_title: String::new(),
+            publish_description: String::new(),
+            publish_busy: false,
+            publish_status: String::new(),
+            publish_thumbnail_request: false,
+            pending_publish_payload: None,
+            admin_reports: Vec::new(),
+            admin_visible: false,
+            admin_checked: false,
+            admin_busy: false,
+            admin_status: String::new(),
         };
         if let Some(dir) = editor.projects_dir() {
             let _ = std::fs::create_dir_all(&dir);
@@ -662,12 +796,17 @@ impl Editor {
     fn set_panel(&mut self, panel: Option<RightPanel>) {
         // Leaving Props or Mods commits a parameter edit in
         // progress instead of dropping or merging it.
-        let leaving_editor_panel =
-            matches!(self.panel, Some(RightPanel::Props | RightPanel::Mods)) && panel != self.panel;
+        let leaving_editor_panel = matches!(
+            self.panel,
+            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat)
+        ) && panel != self.panel;
         if leaving_editor_panel {
             self.commit_pending_edits();
         }
-        if matches!(panel, Some(RightPanel::Props | RightPanel::Mods)) {
+        if matches!(
+            panel,
+            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat)
+        ) {
             self.op_redo = None;
         }
         self.panel = panel;
@@ -1073,7 +1212,28 @@ impl Editor {
         self.pending_cloud_open = None;
         self.versions_for = None;
         self.cloud_versions.clear();
+        self.reset_gallery_account_state();
         self.account_status = message;
+    }
+
+    /// Account changed (sign-in/out): gallery results spawned
+    /// under the old epoch are dropped by the service, so
+    /// clear the busy flags they would have cleared, forget
+    /// admin state, and let the panel refetch with the new
+    /// account's liked/following/block state. Loaded public
+    /// items stay on screen until the refresh lands.
+    fn reset_gallery_account_state(&mut self) {
+        self.gallery_busy = false;
+        self.gallery_action_busy = false;
+        self.gallery_fetch_attempted = false;
+        self.publish_busy = false;
+        self.publish_thumbnail_request = false;
+        self.pending_publish_payload = None;
+        self.admin_reports.clear();
+        self.admin_visible = false;
+        self.admin_checked = false;
+        self.admin_busy = false;
+        self.admin_status.clear();
     }
 
     /// A 401 from any cloud call means the stored token is dead:
@@ -1210,8 +1370,20 @@ impl Editor {
             }
         };
         if data.len() > MAX_CLOUD_PROJECT_BYTES {
+            // Textures embed as base64, so they are usually why
+            // a project crosses the limit; say so plainly.
+            let texture_note = if self
+                .scene
+                .materials()
+                .iter()
+                .any(|material| material.texture.is_some())
+            {
+                " Embedded textures count toward the limit."
+            } else {
+                ""
+            };
             self.cloud_status = format!(
-                "Project is {:.1} MiB — over the {} MiB cloud limit. It is still saved locally.",
+                "Project is {:.1} MiB — over the {} MiB cloud limit. It is still saved locally.{texture_note}",
                 data.len() as f32 / (1024.0 * 1024.0),
                 MAX_CLOUD_PROJECT_BYTES / (1024 * 1024)
             );
@@ -1317,6 +1489,389 @@ impl Editor {
         }
     }
 
+    // -- gallery (Phase 3B) --------------------------------------
+    // Browse/download work signed out. Publish, like, follow,
+    // report, block, and delete need a session; the buttons say
+    // so and open the account panel instead of failing quietly.
+    // There are no direct messages anywhere in this panel.
+
+    fn gallery_token(&self) -> Option<String> {
+        self.session.as_ref().map(|session| session.token.clone())
+    }
+
+    /// True when signed in; otherwise explains and opens the
+    /// account panel.
+    fn require_sign_in(&mut self, action: &str) -> bool {
+        if self.session.is_some() {
+            return true;
+        }
+        self.gallery_status =
+            format!("Sign in with Discord to {action}. Browsing works signed out.");
+        self.status = self.gallery_status.clone();
+        self.show_account = true;
+        false
+    }
+
+    fn refresh_gallery(&mut self, append: bool) {
+        if self.gallery_busy {
+            return;
+        }
+        self.gallery_busy = true;
+        self.gallery_fetch_attempted = true;
+        self.gallery_status = if append {
+            "Loading more models…".to_string()
+        } else {
+            "Loading gallery…".to_string()
+        };
+        let offset = if append { self.gallery_items.len() } else { 0 };
+        self.cloud
+            .gallery_list(self.gallery_token(), offset, append);
+    }
+
+    fn open_gallery_detail(&mut self, id: String) {
+        self.gallery_selected = Some(id.clone());
+        self.gallery_report_open = false;
+        self.gallery_report_reason.clear();
+        // Fresh like/follow state for the detail view; the list
+        // copy stays on screen until it lands.
+        self.cloud.gallery_detail(self.gallery_token(), id);
+    }
+
+    fn selected_gallery_item(&self) -> Option<&GalleryItem> {
+        let id = self.gallery_selected.as_ref()?;
+        self.gallery_items.iter().find(|item| &item.id == id)
+    }
+
+    fn upload_gallery_thumbnail(&mut self, ctx: &egui::Context, item: &GalleryItem) {
+        let Some(image) = &item.thumbnail else {
+            return;
+        };
+        // Cap cached textures: past 80, keep only textures for
+        // items still in the list.
+        if self.gallery_textures.len() >= 80 && !self.gallery_textures.contains_key(&item.id) {
+            let keep: Vec<String> = self.gallery_items.iter().map(|i| i.id.clone()).collect();
+            self.gallery_textures.retain(|id, _| keep.contains(id));
+        }
+        self.gallery_textures.insert(
+            item.id.clone(),
+            ctx.load_texture(
+                format!("gallery-{}", item.id),
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.rgba,
+                ),
+                egui::TextureOptions::LINEAR,
+            ),
+        );
+    }
+
+    fn gallery_action(&mut self, status: &str) -> Option<String> {
+        if self.gallery_action_busy {
+            return None;
+        }
+        let token = self.gallery_token()?;
+        self.gallery_action_busy = true;
+        self.gallery_status = status.to_string();
+        Some(token)
+    }
+
+    fn toggle_gallery_like(&mut self, item: &GalleryItem) {
+        if !self.require_sign_in("like models") {
+            return;
+        }
+        let Some(token) = self.gallery_action("Updating like…") else {
+            return;
+        };
+        self.cloud
+            .gallery_like(token, item.id.clone(), !item.liked_by_me);
+    }
+
+    fn toggle_gallery_follow(&mut self, item: &GalleryItem) {
+        if !self.require_sign_in("follow creators") {
+            return;
+        }
+        let Some(token) = self.gallery_action("Updating follow…") else {
+            return;
+        };
+        self.cloud
+            .user_follow(token, item.creator.id.clone(), !item.following_creator);
+    }
+
+    fn send_gallery_report(&mut self, item: &GalleryItem) {
+        if !self.require_sign_in("report models") {
+            return;
+        }
+        let reason = self.gallery_report_reason.trim().to_string();
+        if reason.is_empty() || reason.chars().count() > 500 {
+            self.gallery_status = "Report reason must be 1-500 characters.".to_string();
+            return;
+        }
+        let Some(token) = self.gallery_action("Sending report…") else {
+            return;
+        };
+        self.cloud.gallery_report(token, item.id.clone(), reason);
+    }
+
+    fn block_gallery_creator(&mut self, user_id: String) {
+        if !self.require_sign_in("block creators") {
+            return;
+        }
+        let Some(token) = self.gallery_action("Blocking creator…") else {
+            return;
+        };
+        self.cloud.user_block(token, user_id, true);
+    }
+
+    fn delete_gallery_item(&mut self, id: String) {
+        if !self.require_sign_in("delete your models") {
+            return;
+        }
+        let Some(token) = self.gallery_action("Deleting model…") else {
+            return;
+        };
+        self.cloud.gallery_delete(token, id);
+    }
+
+    fn download_gallery_item(&mut self, item: &GalleryItem) {
+        if self.gallery_action_busy {
+            return;
+        }
+        self.gallery_action_busy = true;
+        self.gallery_status = format!("Downloading {}…", item.title);
+        self.cloud
+            .gallery_download(self.gallery_token(), item.id.clone(), item.title.clone());
+    }
+
+    /// Downloaded payload arrived. `.aforge` opens as a new
+    /// project copy (confirm first if it would discard unsaved
+    /// work); GLB saves to Downloads — the editor cannot
+    /// import GLB yet, and the status says so.
+    fn receive_gallery_download(&mut self, title: String, download: GalleryDownload) {
+        match download.format.as_str() {
+            "aforge" => {
+                let Some(payload) = download.payload else {
+                    self.gallery_status = "The downloaded model was damaged.".to_string();
+                    return;
+                };
+                if self.has_unsaved_work() {
+                    self.pending_gallery_open = Some((title.clone(), payload));
+                    self.confirm = Some(ConfirmAction::OpenGalleryCopy { name: title });
+                } else {
+                    self.open_gallery_copy(title, payload);
+                }
+            }
+            "glb" => {
+                let Some(bytes) = download.glb_bytes else {
+                    self.gallery_status = "The downloaded model was damaged.".to_string();
+                    return;
+                };
+                let file_name = self.unique_export_name(&file_stem(&title), "glb");
+                match crate::downloads::save_export(&file_name, &bytes, "model/gltf-binary") {
+                    Ok(location) => {
+                        self.exported_names.push(file_name);
+                        self.gallery_status = format!(
+                            "Saved GLB to {location}. AinForge cannot import GLB \
+                             into the editor yet."
+                        );
+                    }
+                    Err(error) => {
+                        self.gallery_status = format!("GLB download save failed: {error}");
+                    }
+                }
+                self.status = self.gallery_status.clone();
+            }
+            other => {
+                self.gallery_status = format!("Gallery format {other} is not supported yet.");
+            }
+        }
+    }
+
+    fn open_gallery_copy(&mut self, title: String, payload: String) {
+        match forge_core::project::load_json(&payload) {
+            Ok((name, scene, camera)) => {
+                let name = if title.trim().is_empty() { name } else { title };
+                self.apply_loaded_project(name, scene, camera, None, None);
+                // A copy, not a saved file of yours yet.
+                self.unsaved = true;
+                self.gallery_status = format!(
+                    "Opened a copy of {}. Save Project to keep it as your own file.",
+                    self.project_name
+                );
+                self.status = self.gallery_status.clone();
+            }
+            Err(error) => {
+                self.gallery_status = format!("Gallery model is damaged: {error}");
+                self.status = self.gallery_status.clone();
+            }
+        }
+    }
+
+    // -- publish --------------------------------------------------
+
+    fn open_publish_dialog(&mut self) {
+        if self.publish_title.trim().is_empty() {
+            self.publish_title = self.project_name.clone();
+        }
+        self.publish_status.clear();
+        self.show_publish = true;
+    }
+
+    /// Validate locally (title, description, payload cap) so
+    /// the common failures never need a round trip, then ask
+    /// the app loop for the 512px thumbnail render.
+    fn start_publish(&mut self) {
+        if self.publish_busy {
+            return;
+        }
+        if !self.require_sign_in("publish models") {
+            self.publish_status = self.gallery_status.clone();
+            return;
+        }
+        let title = self.publish_title.trim().to_string();
+        if title.is_empty() || title.chars().count() > 80 {
+            self.publish_status = "Title must be 1-80 characters.".to_string();
+            return;
+        }
+        if self.publish_description.trim().chars().count() > 500 {
+            self.publish_status = "Description must be 500 characters or less.".to_string();
+            return;
+        }
+        self.commit_pending_edits();
+        let payload = match forge_core::project::save_json(&title, &self.scene, &self.camera) {
+            Ok(payload) => payload,
+            Err(error) => {
+                self.publish_status = format!("Publish failed: {error}");
+                return;
+            }
+        };
+        if payload.len() > MAX_GALLERY_PAYLOAD_BYTES {
+            let texture_note = if self
+                .scene
+                .materials()
+                .iter()
+                .any(|material| material.texture.is_some())
+            {
+                " Embedded textures are usually why — a texture project can \
+                 pass the 1 MiB cloud limit and still be too large to publish."
+            } else {
+                ""
+            };
+            self.publish_status = format!(
+                "Project is {} KiB — over the {} KiB gallery limit, so it cannot \
+                 be published yet.{texture_note}",
+                payload.len() / 1024,
+                MAX_GALLERY_PAYLOAD_BYTES / 1024
+            );
+            return;
+        }
+        self.pending_publish_payload = Some(payload);
+        self.publish_busy = true;
+        self.publish_status = "Rendering thumbnail…".to_string();
+        self.publish_thumbnail_request = true;
+    }
+
+    /// App loop: take a pending publish-thumbnail job, if any.
+    pub fn take_publish_thumbnail_request(&mut self) -> bool {
+        std::mem::take(&mut self.publish_thumbnail_request)
+    }
+
+    /// App loop: hand back the rendered 512px thumbnail (or
+    /// error). Checks the thumbnail cap, then uploads on a
+    /// background thread.
+    pub fn finish_publish_thumbnail(&mut self, result: Result<Vec<u8>, String>) {
+        let Some(payload) = self.pending_publish_payload.take() else {
+            self.publish_busy = false;
+            return;
+        };
+        let png = match result {
+            Ok(png) => png,
+            Err(error) => {
+                self.publish_busy = false;
+                self.publish_status = format!("Thumbnail render failed: {error}");
+                return;
+            }
+        };
+        if png.len() > MAX_GALLERY_THUMBNAIL_BYTES {
+            self.publish_busy = false;
+            self.publish_status = format!(
+                "Thumbnail is {} KiB — over the {} KiB gallery limit, so publish \
+                 stopped before upload.",
+                png.len() / 1024,
+                MAX_GALLERY_THUMBNAIL_BYTES / 1024
+            );
+            return;
+        }
+        let Some(token) = self.gallery_token() else {
+            self.publish_busy = false;
+            self.publish_status = "Sign in with Discord to publish models.".to_string();
+            return;
+        };
+        self.publish_status = "Uploading to gallery…".to_string();
+        self.cloud.gallery_publish(
+            token,
+            self.publish_title.trim().to_string(),
+            self.publish_description.trim().to_string(),
+            png,
+            payload,
+        );
+    }
+
+    // -- moderation ------------------------------------------------
+
+    /// Probe the admin queue once per sign-in. The app cannot
+    /// know the server's ADMIN_DISCORD_ID, so a 200 shows the
+    /// section and a 403 hides it — no client-side guessing.
+    fn fetch_admin_reports(&mut self) {
+        let Some(token) = self.gallery_token() else {
+            return;
+        };
+        if self.admin_busy {
+            return;
+        }
+        self.admin_busy = true;
+        self.admin_checked = true;
+        self.cloud.admin_reports(token);
+    }
+
+    fn admin_moderate(&mut self, item_id: String, action: &str) {
+        let Some(token) = self.gallery_token() else {
+            return;
+        };
+        if self.admin_busy {
+            return;
+        }
+        self.admin_busy = true;
+        self.admin_status = format!("Sending {action}…");
+        self.cloud
+            .admin_moderate(token, item_id, action.to_string());
+    }
+
+    fn admin_dismiss(&mut self, report_id: String) {
+        let Some(token) = self.gallery_token() else {
+            return;
+        };
+        if self.admin_busy {
+            return;
+        }
+        self.admin_busy = true;
+        self.admin_status = "Dismissing report…".to_string();
+        self.cloud.admin_dismiss(token, report_id);
+    }
+
+    /// Gallery/admin failures land in the gallery status; a
+    /// 401 means the session died and signs out locally.
+    fn handle_gallery_error(&mut self, error: &CloudError) {
+        if error.is_unauthorized() {
+            let message = error.to_string();
+            self.sign_out_locally(message.clone());
+            self.gallery_status = message.clone();
+            self.status = message;
+        } else {
+            self.gallery_status = error.to_string();
+            self.status = error.to_string();
+        }
+    }
+
     /// Drains finished background cloud work. Called once per
     /// frame from `show`; every branch updates honest status
     /// text, nothing blocks. `ctx` is for uploading the avatar
@@ -1363,6 +1918,7 @@ impl Editor {
                             // previous account, then fetch fresh.
                             self.cloud.invalidate_pending();
                             self.cloud_fetch_attempted = false;
+                            self.reset_gallery_account_state();
                             self.persist_session();
                             self.refresh_cloud_projects();
                         }
@@ -1567,6 +2123,263 @@ impl Editor {
                         Err(error) => self.handle_cloud_error(&error),
                     }
                 }
+                CloudEvent::GalleryPage { append, result } => {
+                    self.gallery_busy = false;
+                    match result {
+                        Ok(page) => {
+                            self.gallery_total = page.total;
+                            self.gallery_loaded = true;
+                            if append {
+                                for item in page.items {
+                                    if !self.gallery_items.iter().any(|i| i.id == item.id) {
+                                        self.upload_gallery_thumbnail(ctx, &item);
+                                        self.gallery_items.push(item);
+                                    }
+                                }
+                            } else {
+                                self.gallery_items = page.items;
+                                for item in self.gallery_items.clone() {
+                                    self.upload_gallery_thumbnail(ctx, &item);
+                                }
+                                let keep: Vec<String> =
+                                    self.gallery_items.iter().map(|i| i.id.clone()).collect();
+                                self.gallery_textures.retain(|id, _| keep.contains(id));
+                                if let Some(selected) = &self.gallery_selected {
+                                    if !keep.contains(selected) {
+                                        self.gallery_selected = None;
+                                    }
+                                }
+                            }
+                            self.gallery_status = format!(
+                                "{} of {} published model{}",
+                                self.gallery_items.len(),
+                                self.gallery_total,
+                                if self.gallery_total == 1 { "" } else { "s" }
+                            );
+                        }
+                        Err(error) => self.handle_gallery_error(&error),
+                    }
+                }
+                CloudEvent::GalleryDetail(result) => match result {
+                    Ok(item) => {
+                        let item = *item;
+                        self.upload_gallery_thumbnail(ctx, &item);
+                        match self.gallery_items.iter_mut().find(|i| i.id == item.id) {
+                            Some(slot) => *slot = item,
+                            None => self.gallery_items.insert(0, item),
+                        }
+                    }
+                    Err(error) => {
+                        // Gone (removed/blocked): drop it locally
+                        // instead of showing a dead detail page.
+                        if error.is_not_found() {
+                            if let Some(selected) = self.gallery_selected.take() {
+                                self.gallery_items.retain(|i| i.id != selected);
+                                self.gallery_textures.remove(&selected);
+                            }
+                        }
+                        self.handle_gallery_error(&error);
+                    }
+                },
+                CloudEvent::GalleryPublished(result) => {
+                    self.publish_busy = false;
+                    match result {
+                        Ok(item) => {
+                            let item = *item;
+                            self.upload_gallery_thumbnail(ctx, &item);
+                            if !self.gallery_items.iter().any(|i| i.id == item.id) {
+                                self.gallery_items.insert(0, item.clone());
+                                self.gallery_total += 1;
+                            }
+                            self.gallery_loaded = true;
+                            self.gallery_selected = Some(item.id.clone());
+                            self.show_publish = false;
+                            self.publish_description.clear();
+                            self.set_panel(Some(RightPanel::Gallery));
+                            self.gallery_status =
+                                format!("Published {} to the gallery", item.title);
+                            self.status = self.gallery_status.clone();
+                        }
+                        Err(error) => {
+                            self.publish_status = error.to_string();
+                            self.handle_gallery_error(&error);
+                        }
+                    }
+                }
+                CloudEvent::GalleryDownloaded { title, result } => {
+                    self.gallery_action_busy = false;
+                    match result {
+                        Ok(download) => self.receive_gallery_download(title, *download),
+                        Err(error) => self.handle_gallery_error(&error),
+                    }
+                }
+                CloudEvent::GalleryDeleted { id, result } => {
+                    self.gallery_action_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.gallery_items.retain(|i| i.id != id);
+                            self.gallery_textures.remove(&id);
+                            self.gallery_total = self.gallery_total.saturating_sub(1);
+                            if self.gallery_selected.as_deref() == Some(id.as_str()) {
+                                self.gallery_selected = None;
+                            }
+                            self.gallery_status = "Model deleted from the gallery".to_string();
+                            self.status = self.gallery_status.clone();
+                        }
+                        Err(error) => self.handle_gallery_error(&error),
+                    }
+                }
+                CloudEvent::GalleryLiked { id, result } => {
+                    self.gallery_action_busy = false;
+                    match result {
+                        Ok((liked, like_count)) => {
+                            if let Some(item) = self.gallery_items.iter_mut().find(|i| i.id == id) {
+                                item.liked_by_me = liked;
+                                item.like_count = like_count;
+                            }
+                            self.gallery_status = if liked {
+                                "Liked".to_string()
+                            } else {
+                                "Like removed".to_string()
+                            };
+                        }
+                        Err(error) => self.handle_gallery_error(&error),
+                    }
+                }
+                CloudEvent::GalleryReported(result) => {
+                    self.gallery_action_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.gallery_report_open = false;
+                            self.gallery_report_reason.clear();
+                            self.gallery_status =
+                                "Report sent to moderation. Thank you — blocking the \
+                                 creator also hides their models from you."
+                                    .to_string();
+                            self.status = self.gallery_status.clone();
+                        }
+                        Err(error) => self.handle_gallery_error(&error),
+                    }
+                }
+                CloudEvent::UserFollowed { user_id, result } => {
+                    self.gallery_action_busy = false;
+                    match result {
+                        Ok((following, follower_count)) => {
+                            let mut username = String::new();
+                            for item in self
+                                .gallery_items
+                                .iter_mut()
+                                .filter(|i| i.creator.id == user_id)
+                            {
+                                item.following_creator = following;
+                                username = item.creator.username.clone();
+                            }
+                            self.gallery_status = if following {
+                                format!("Following {username} · {follower_count} follower(s)")
+                            } else {
+                                format!("Unfollowed {username}")
+                            };
+                        }
+                        Err(error) => self.handle_gallery_error(&error),
+                    }
+                }
+                CloudEvent::UserBlocked { user_id, result } => {
+                    self.gallery_action_busy = false;
+                    match result {
+                        Ok(true) => {
+                            let username = self
+                                .gallery_items
+                                .iter()
+                                .find(|i| i.creator.id == user_id)
+                                .map(|i| i.creator.username.clone())
+                                .unwrap_or_default();
+                            self.gallery_items.retain(|i| i.creator.id != user_id);
+                            self.gallery_selected = None;
+                            self.gallery_status = format!(
+                                "Blocked {username}. Their models are hidden from you. \
+                                 AinForge has no direct messages."
+                            );
+                            self.status = self.gallery_status.clone();
+                        }
+                        Ok(false) => {
+                            self.gallery_status = "Creator unblocked".to_string();
+                        }
+                        Err(error) => self.handle_gallery_error(&error),
+                    }
+                }
+                CloudEvent::AdminReports(result) => {
+                    self.admin_busy = false;
+                    match result {
+                        Ok(reports) => {
+                            self.admin_visible = true;
+                            self.admin_reports = reports;
+                            self.admin_status = format!(
+                                "{} open report{}",
+                                self.admin_reports.len(),
+                                if self.admin_reports.len() == 1 {
+                                    ""
+                                } else {
+                                    "s"
+                                }
+                            );
+                        }
+                        Err(error) if error.is_unauthorized() => {
+                            self.handle_gallery_error(&error);
+                        }
+                        Err(_) => {
+                            // 403 (not admin), 404 (gallery not
+                            // deployed), offline: no section.
+                            // The gallery list error already
+                            // explains server problems.
+                            self.admin_visible = false;
+                            self.admin_reports.clear();
+                        }
+                    }
+                }
+                CloudEvent::AdminModerated {
+                    item_id,
+                    action,
+                    result,
+                } => {
+                    self.admin_busy = false;
+                    match result {
+                        Ok(status) => {
+                            // Hide/remove action the item's open
+                            // reports server-side; mirror that.
+                            if action == "hide" || action == "remove" {
+                                self.admin_reports.retain(|r| r.item_id != item_id);
+                                self.gallery_items.retain(|i| i.id != item_id);
+                                self.gallery_textures.remove(&item_id);
+                                if self.gallery_selected.as_deref() == Some(item_id.as_str()) {
+                                    self.gallery_selected = None;
+                                }
+                            }
+                            self.admin_status = format!("Model {status}");
+                            self.status = self.admin_status.clone();
+                        }
+                        Err(error) => {
+                            self.admin_status = error.to_string();
+                            if error.is_unauthorized() {
+                                self.handle_gallery_error(&error);
+                            }
+                        }
+                    }
+                }
+                CloudEvent::AdminDismissed { report_id, result } => {
+                    self.admin_busy = false;
+                    match result {
+                        Ok(()) => {
+                            self.admin_reports.retain(|r| r.id != report_id);
+                            self.admin_status = "Report dismissed".to_string();
+                        }
+                        Err(error) => {
+                            self.admin_status = error.to_string();
+                            if error.is_unauthorized() {
+                                self.handle_gallery_error(&error);
+                            }
+                        }
+                    }
+                }
                 CloudEvent::Avatar { key, image } => {
                     // Only the avatar the current session wants
                     // may land; a download for a previous
@@ -1602,6 +2415,20 @@ impl Editor {
     fn selected_mesh(&self) -> Option<ObjectId> {
         let id = self.scene.selected?;
         self.scene.get(id).filter(|o| o.is_mesh()).map(|o| o.id)
+    }
+
+    fn selected_light(&self) -> Option<ObjectId> {
+        let id = self.scene.selected?;
+        self.scene.get(id).filter(|o| o.is_light()).map(|o| o.id)
+    }
+
+    /// Material open in the Mat panel: the chosen one while it
+    /// exists, else the first library material.
+    fn active_material_id(&self) -> Option<MaterialId> {
+        match self.active_material {
+            Some(id) if self.scene.material(id).is_some() => Some(id),
+            _ => self.scene.materials().first().map(|m| m.id),
+        }
     }
 
     // -- edit mode -------------------------------------------------
@@ -1659,7 +2486,7 @@ impl Editor {
             .unwrap_or_default();
         let has_modifiers = self.scene.get(id).is_some_and(|o| o.has_active_modifiers());
         // Converting a pristine primitive is not a history entry
-        // (Blender mode switches are not undoable and the shape
+        // (mode switches are not undoable and the shape
         // does not change); leaving edit mode with an untouched
         // mesh restores the pristine primitive, so a look inside
         // edit mode never changes save/export behavior.
@@ -2071,7 +2898,7 @@ impl Editor {
     }
 
     /// Bounded self-intersection check after operators that
-    /// move geometry. Warns, never blocks (Blender does not
+    /// move geometry. Warns, never blocks (desktop editors do not
     /// block either); the check itself skips large meshes.
     fn intersection_warning(&self, id: ObjectId, kind: OpKind) -> Option<&'static str> {
         if !matches!(kind, OpKind::Extrude | OpKind::Inset | OpKind::Bevel) {
@@ -2309,6 +3136,7 @@ impl Editor {
                 continue;
             };
             let cage = edit_id == Some(id);
+            let material_slots = object.material_slots.clone();
             let needs_dynamic = cage || object.is_edited() || object.has_active_modifiers();
             if !needs_dynamic {
                 objects.push(DrawObject {
@@ -2320,6 +3148,7 @@ impl Editor {
                     half_extents: kind.half_extents(),
                     overlay: None,
                     ghost: None,
+                    material_slots,
                 });
                 continue;
             }
@@ -2366,12 +3195,91 @@ impl Editor {
                 half_extents,
                 overlay,
                 ghost,
+                material_slots,
             });
         }
         FrameScene {
             objects,
-            sun_visible: self.scene.sun_visible(),
+            materials: self
+                .scene
+                .materials()
+                .iter()
+                .map(RenderMaterial::from)
+                .collect(),
+            lights: self.render_lights(),
             shading: self.shading,
+            shadow_map_size: self.quality.shadow_map_size(),
+            show_grid: true,
+        }
+    }
+
+    /// Effectively-visible lights in scene order, world space.
+    /// The renderer shades with the first MAX_LIGHTS and gives
+    /// shadow maps to the first MAX_SHADOW_LIGHTS casters.
+    fn render_lights(&self) -> Vec<RenderLight> {
+        let mut lights = Vec::new();
+        for object in self.scene.objects() {
+            let (Some(kind), Some(light)) = (object.light_kind(), object.light) else {
+                continue;
+            };
+            if !self.scene.effectively_visible(object.id) {
+                continue;
+            }
+            let Some((position, direction)) = self.scene.light_world(object.id) else {
+                continue;
+            };
+            lights.push(RenderLight {
+                kind,
+                position,
+                direction,
+                color: light.color,
+                strength: light.strength,
+                radius: light.radius,
+                cone_deg: light.cone_deg,
+                cast_shadow: light.cast_shadow,
+            });
+        }
+        lights
+    }
+
+    /// Scene for a Render PNG / thumbnail: same materials and
+    /// lights, solid shading, no grid, selection, overlay or
+    /// ghost. Uses the viewport camera (camera-object render
+    /// is Phase 4, and the dialog says so).
+    pub fn render_frame_scene(&mut self, quality: Quality) -> FrameScene {
+        let mut scene = self.frame_scene();
+        scene.shading = Shading::Solid;
+        scene.show_grid = false;
+        scene.shadow_map_size = quality.shadow_map_size();
+        for object in &mut scene.objects {
+            object.selected = false;
+            object.overlay = None;
+            object.ghost = None;
+        }
+        scene
+    }
+
+    /// App loop: take a pending render job, if any.
+    pub fn take_render_request(&mut self) -> Option<RenderRequest> {
+        self.render_request.take()
+    }
+
+    /// App loop: hand back the rendered PNG (or error). Saves
+    /// through the same Downloads route as exports.
+    pub fn finish_render(&mut self, result: Result<Vec<u8>, String>) {
+        match result {
+            Ok(png) => {
+                let stem = format!("{}-render", file_stem(&self.project_name));
+                let file_name = self.unique_export_name(&stem, "png");
+                match crate::downloads::save_export(&file_name, &png, "image/png") {
+                    Ok(location) => {
+                        self.exported_names.push(file_name);
+                        self.status = format!("Rendered to {location}");
+                    }
+                    Err(error) => self.status = format!("Render save failed: {error}"),
+                }
+            }
+            Err(error) => self.status = format!("Render failed: {error}"),
         }
     }
 
@@ -2518,6 +3426,370 @@ impl Editor {
         }
     }
 
+    // -- materials / textures --------------------------------------
+
+    /// Pending-snapshot bookkeeping shared by the Mat and light
+    /// editors: `frame_before` is cloned before widgets mutate
+    /// locals; the first change captures it, and the panel
+    /// commits once the pointer/focus interaction ends.
+    fn note_pending_change(&mut self, label: &str, frame_before: &Option<Scene>) {
+        if self.pending_edit.is_none() {
+            self.pending_edit = frame_before.clone();
+            self.pending_label = label.to_string();
+        }
+        self.pending_edit_changed = true;
+        self.revision += 1;
+    }
+
+    /// Commits a material/light pending edit when the user is
+    /// no longer interacting. Called at the top of those
+    /// editors each frame.
+    fn commit_pending_when_idle(&mut self, interacting: bool) {
+        if !interacting
+            && self.pending_edit.is_some()
+            && matches!(self.pending_label.as_str(), "Edit material" | "Edit light")
+        {
+            self.commit_pending_edits();
+        }
+    }
+
+    fn new_material(&mut self) {
+        self.commit_pending_edits();
+        if self.scene.materials().len() >= 256 {
+            self.status = "Material limit reached (256)".to_string();
+            return;
+        }
+        let mut id = None;
+        self.mutate("Add material", |scene| {
+            id = Some(scene.add_material());
+        });
+        self.active_material = id;
+        self.status = "Material added — pick a preset or color".to_string();
+    }
+
+    fn delete_active_material(&mut self) {
+        self.commit_pending_edits();
+        let Some(id) = self.active_material_id() else {
+            return;
+        };
+        let name = self
+            .scene
+            .material(id)
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
+        if self.scene.materials().len() <= 1 {
+            self.status = "The last material cannot be deleted".to_string();
+            return;
+        }
+        let uses = self.scene.material_use_count(id);
+        if uses > 0 {
+            self.status = format!(
+                "{name} is used by {uses} slot{} — reassign those slots first",
+                if uses == 1 { "" } else { "s" }
+            );
+            return;
+        }
+        self.mutate(&format!("Delete material {name}"), |scene| {
+            scene.remove_material(id);
+        });
+        self.active_material = None;
+        self.status = format!("Deleted material {name}");
+    }
+
+    fn add_slot(&mut self) {
+        self.commit_pending_edits();
+        let Some(mesh_id) = self.selected_mesh() else {
+            self.status = "Select a mesh first, then add a slot".to_string();
+            return;
+        };
+        let Some(material_id) = self.active_material_id() else {
+            return;
+        };
+        let slots = self
+            .scene
+            .get(mesh_id)
+            .map(|o| o.material_slots.len())
+            .unwrap_or(0);
+        if slots >= forge_core::MAX_MATERIAL_SLOTS {
+            self.status = format!("Slot limit reached ({})", forge_core::MAX_MATERIAL_SLOTS);
+            return;
+        }
+        let mut added = false;
+        self.mutate("Add material slot", |scene| {
+            added = scene.add_material_slot(mesh_id, material_id).is_some();
+        });
+        if added {
+            self.active_slot = slots;
+            self.status = format!("Slot {} added", slots + 1);
+        }
+    }
+
+    fn remove_active_slot(&mut self) {
+        self.commit_pending_edits();
+        let Some(mesh_id) = self.selected_mesh() else {
+            self.status = "Select a mesh first".to_string();
+            return;
+        };
+        let slots = self
+            .scene
+            .get(mesh_id)
+            .map(|o| o.material_slots.len())
+            .unwrap_or(0);
+        if slots <= 1 {
+            self.status = "A mesh keeps at least one material slot".to_string();
+            return;
+        }
+        let slot = self.active_slot.min(slots - 1);
+        let mut removed = false;
+        self.mutate("Remove material slot", |scene| {
+            removed = scene.remove_material_slot(mesh_id, slot);
+        });
+        if removed {
+            self.active_slot = slot.saturating_sub(1);
+            self.status = format!("Slot {} removed — its faces moved to slot 1", slot + 1);
+        }
+    }
+
+    fn use_material_in_active_slot(&mut self) {
+        self.commit_pending_edits();
+        let Some(mesh_id) = self.selected_mesh() else {
+            self.status = "Select a mesh first, then use the material in its slot".to_string();
+            return;
+        };
+        let Some(material_id) = self.active_material_id() else {
+            return;
+        };
+        let slots = self
+            .scene
+            .get(mesh_id)
+            .map(|o| o.material_slots.len())
+            .unwrap_or(0);
+        if slots == 0 {
+            return;
+        }
+        let slot = self.active_slot.min(slots - 1);
+        self.mutate("Set slot material", |scene| {
+            scene.set_slot_material(mesh_id, slot, material_id);
+        });
+        let name = self
+            .scene
+            .material(material_id)
+            .map(|m| m.name.clone())
+            .unwrap_or_default();
+        self.status = format!("Slot {} is now {name}", slot + 1);
+    }
+
+    /// Assigns the active slot to the faces the edit selection
+    /// touches (derived faces, so Vertex/Edge selections assign
+    /// their containing faces and the status says how many).
+    fn assign_slot_to_selection(&mut self) {
+        self.commit_pending_edits();
+        if self.mode != Mode::Edit {
+            self.status = "Enter Edit mode and select faces, then assign the slot".to_string();
+            return;
+        }
+        let Some((mesh_id, mesh)) = self.edit_mesh() else {
+            self.status = "Select a mesh to edit first".to_string();
+            return;
+        };
+        let faces: Vec<u32> = derived_faces(&mesh, &self.edit_selection, self.select_mode)
+            .into_iter()
+            .collect();
+        if faces.is_empty() {
+            self.status = format!(
+                "Select {} first, then assign the slot",
+                self.select_mode.label()
+            );
+            return;
+        }
+        let slots = self
+            .scene
+            .get(mesh_id)
+            .map(|o| o.material_slots.len())
+            .unwrap_or(0);
+        if slots == 0 {
+            return;
+        }
+        let slot = self.active_slot.min(slots - 1);
+        let count = faces.len();
+        let mut assigned = false;
+        self.mutate("Assign face material", |scene| {
+            if let Some(edit_mesh) = scene.ensure_editable(mesh_id) {
+                assigned = edit_mesh.assign_face_material(&faces, slot as u16).is_ok();
+            }
+        });
+        if assigned {
+            self.status = format!(
+                "Slot {} assigned to {count} face{}",
+                slot + 1,
+                if count == 1 { "" } else { "s" }
+            );
+        } else {
+            self.status = "Assign failed — selection no longer matches the mesh".to_string();
+        }
+    }
+
+    /// Folders the texture list reads. NativeActivity has no
+    /// Java code (hasCode=false), so ACTION_OPEN_DOCUMENT has
+    /// no result callback to receive the picked image; the
+    /// honest route is a folder the user copies images into
+    /// plus a typed path. The app-specific external folder is
+    /// reachable from any file manager without permissions.
+    fn texture_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = &self.data_dir {
+            dirs.push(dir.join("textures"));
+        }
+        dirs.push(PathBuf::from("textures"));
+        #[cfg(target_os = "android")]
+        {
+            dirs.push(PathBuf::from(
+                "/storage/emulated/0/Android/data/com.ainsoft.forge/files/Download/AinForge/textures",
+            ));
+            dirs.push(PathBuf::from(
+                "/storage/emulated/0/Download/AinForge/textures",
+            ));
+        }
+        dirs.dedup();
+        dirs
+    }
+
+    fn refresh_texture_files(&mut self, announce: bool) {
+        // Create the folders we own so there is somewhere to
+        // copy images into from a file manager.
+        for dir in self.texture_dirs() {
+            let _ = std::fs::create_dir_all(&dir);
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        for dir in self.texture_dirs() {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_image =
+                        path.extension()
+                            .and_then(|ext| ext.to_str())
+                            .is_some_and(|ext| {
+                                matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg")
+                            });
+                    if is_image && !files.contains(&path) {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+        files.sort();
+        self.texture_files = files;
+        if announce {
+            self.status = if self.texture_files.is_empty() {
+                "No images found — copy PNG/JPG files into Download/AinForge/textures, then Refresh"
+                    .to_string()
+            } else {
+                format!(
+                    "{} image{} found — tap one to use it",
+                    self.texture_files.len(),
+                    if self.texture_files.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                )
+            };
+        }
+    }
+
+    fn import_texture(&mut self, path: PathBuf) {
+        self.commit_pending_edits();
+        let Some(material_id) = self.active_material_id() else {
+            return;
+        };
+        // Bound the read before allocating: import caps the
+        // source at 32 MiB, so a bigger file is refused here
+        // with the same message shape.
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.len() > 32 * 1024 * 1024 => {
+                self.status = "Image is over 32 MiB — pick a smaller file".to_string();
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                self.status = format!("Cannot read {}: {error}", path.display());
+                return;
+            }
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.status = format!("Cannot read {}: {error}", path.display());
+                return;
+            }
+        };
+        self.status = "Importing texture…".to_string();
+        match TextureData::import(&bytes) {
+            Ok(texture) => {
+                let (width, height, format, size) = (
+                    texture.width,
+                    texture.height,
+                    texture.format.label(),
+                    texture.encoded.len(),
+                );
+                self.mutate("Set texture", |scene| {
+                    if let Some(material) = scene.material_mut(material_id) {
+                        material.texture = Some(texture);
+                    }
+                });
+                let exif_note = if format == "jpeg" {
+                    " JPEG rotation (EXIF) is not applied."
+                } else {
+                    ""
+                };
+                self.status = format!(
+                    "Texture {width}x{height} {format}, {} KiB embedded.{exif_note}",
+                    size / 1024
+                );
+            }
+            Err(error) => self.status = format!("Texture import failed: {error}"),
+        }
+    }
+
+    fn clear_texture(&mut self) {
+        self.commit_pending_edits();
+        let Some(material_id) = self.active_material_id() else {
+            return;
+        };
+        self.mutate("Clear texture", |scene| {
+            if let Some(material) = scene.material_mut(material_id) {
+                material.texture = None;
+            }
+        });
+        self.status = "Texture cleared".to_string();
+    }
+
+    /// Tap pick for light icons (screen space, thumb radius).
+    /// Checked before mesh picking in the app loop; the gizmo
+    /// press still wins because it runs on press, not tap.
+    pub fn pick_light_icon(&self, pos: Pos2) -> Option<ObjectId> {
+        if self.mode != Mode::Object {
+            return None;
+        }
+        let mut best: Option<(ObjectId, f32)> = None;
+        for object in self.scene.objects() {
+            if !object.is_light() || !self.scene.effectively_visible(object.id) {
+                continue;
+            }
+            let Some(screen) = self.project_to_screen(self.scene.world_location(object.id)) else {
+                continue;
+            };
+            if !self.viewport_rect.contains(screen) {
+                continue;
+            }
+            let distance = (screen - pos).length();
+            if distance <= 36.0 && best.is_none_or(|(_, d)| distance < d) {
+                best = Some((object.id, distance));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
     /// Status suffix when the scene is near the renderable
     /// object cap, so the limit is visible before it bites.
     fn cap_warning(&self) -> Option<String> {
@@ -2565,6 +3837,27 @@ impl Editor {
         }
     }
 
+    fn add_light(&mut self, kind: LightKind) {
+        if self.mode == Mode::Edit {
+            self.exit_edit();
+        }
+        self.commit_pending_edits();
+        if self.scene.lights().count() >= 64 {
+            self.status = "Light limit reached (64) — delete a light first".to_string();
+            return;
+        }
+        self.mutate(&format!("Add {} Light", kind.label()), |scene| {
+            let id = scene.add_light(kind);
+            scene.selected = Some(id);
+        });
+        self.show_add = false;
+        self.status = match kind {
+            LightKind::Point => "Point light added — point lights do not cast shadows".to_string(),
+            LightKind::Sun => "Sun light added — rotate it to aim the shadows".to_string(),
+            LightKind::Spot => "Spot light added — rotate it to aim the cone".to_string(),
+        };
+    }
+
     fn duplicate_selected(&mut self) {
         // Object actions leave edit mode first: the selection
         // indices belong to the object being edited.
@@ -2572,11 +3865,16 @@ impl Editor {
             self.exit_edit();
         }
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.selected_mesh().or_else(|| self.selected_light()) else {
             return;
         };
-        let subtree = self.scene.subtree_ids(id).len();
-        if self.mesh_count() + subtree > forge_render::MAX_RENDERABLE_OBJECTS {
+        let subtree_meshes = self
+            .scene
+            .subtree_ids(id)
+            .iter()
+            .filter(|&&child| self.scene.get(child).is_some_and(|o| o.is_mesh()))
+            .count();
+        if self.mesh_count() + subtree_meshes > forge_render::MAX_RENDERABLE_OBJECTS {
             self.status = format!(
                 "Object limit reached ({}/{}) — duplicate would not fit",
                 self.mesh_count(),
@@ -2611,7 +3909,7 @@ impl Editor {
             self.exit_edit();
         }
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.selected_mesh().or_else(|| self.selected_light()) else {
             return;
         };
         let name = self
@@ -2733,7 +4031,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 // -- gizmo -----------------------------------------------------------
 //
 // The gizmo is drawn in the egui overlay, projected from world
-// space each frame. Move uses world axes (Blender's global
+// space each frame. Move uses world axes (the reference editor's global
 // orientation) through set_world_location, exact under
 // parenting. Rotate and Scale use the object's local axes —
 // the directions its rotation_deg / scale components actually
@@ -2877,7 +4175,7 @@ enum OpOutcome {
 impl OpOutcome {
     /// Status line naming what is selected now, so an operator
     /// never silently swaps the selection (bevel from a face
-    /// selection selects the new bevel faces, Blender-style).
+    /// selection selects the new bevel faces, editor-style).
     fn describe(&self, kind: OpKind) -> String {
         match (kind, self) {
             (OpKind::Bevel, OpOutcome::Faces(faces)) => {
@@ -3193,7 +4491,18 @@ impl Editor {
         if !self.active_tool().is_transform() {
             return None;
         }
-        let id = self.selected_mesh()?;
+        // Object mode gizmos serve meshes and lights (move /
+        // rotate aim a sun or spot). Scale does nothing to a
+        // light, so it gets no gizmo; the rail tap explains.
+        let id = if self.mode == Mode::Edit {
+            self.selected_mesh()?
+        } else {
+            let id = self.selected_mesh().or_else(|| self.selected_light())?;
+            if self.active_tool() == Tool::Scale && self.selected_light() == Some(id) {
+                return None;
+            }
+            id
+        };
         if !self.scene.effectively_visible(id) {
             return None;
         }
@@ -3724,7 +5033,9 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
                 RightPanel::Tree => tree_panel(ui, editor),
                 RightPanel::Props => props_panel(ui, editor),
                 RightPanel::Mods => mods_panel(ui, editor),
+                RightPanel::Mat => mat_panel(ui, editor),
                 RightPanel::Files => files_panel(ui, editor),
+                RightPanel::Gallery => gallery_panel(ui, editor),
             }
         }
         viewport(ui, editor);
@@ -3734,6 +5045,12 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     op_redo_panel(ctx, editor);
     if editor.show_add {
         add_panel(ctx, editor);
+    }
+    if editor.show_render {
+        render_dialog(ctx, editor);
+    }
+    if editor.show_publish {
+        publish_dialog(ctx, editor);
     }
     if editor.show_menu {
         menu_panel(ctx, editor);
@@ -3831,6 +5148,11 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 let can_redo = editor.history.can_redo();
                 if icon_button(ui, Icon::Redo, !can_redo).clicked() && can_redo {
                     editor.redo();
+                }
+                ui.add_space(10.0);
+                if button(ui, "Render", 92.0, true, editor.show_render).clicked() {
+                    editor.show_render = !editor.show_render;
+                    editor.render_quality = editor.quality;
                 }
 
                 // Right side: account, shading toggle, FPS.
@@ -4073,12 +5395,24 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     editor.show_add = !editor.show_add;
                 }
                 ui.add_space(2.0);
-                if button(ui, "Duplicate", 132.0, mesh_selected, false).clicked() && mesh_selected {
-                    editor.duplicate_selected();
+                let duplicatable = mesh_selected || editor.selected_light().is_some();
+                if button(ui, "Duplicate", 132.0, duplicatable, false).clicked() {
+                    if duplicatable {
+                        editor.duplicate_selected();
+                    } else {
+                        editor.status =
+                            "Select a mesh or light to duplicate (the camera is single)"
+                                .to_string();
+                    }
                 }
                 ui.add_space(2.0);
-                if button(ui, "Delete", 108.0, mesh_selected, false).clicked() && mesh_selected {
-                    editor.delete_selected();
+                if button(ui, "Delete", 108.0, duplicatable, false).clicked() {
+                    if duplicatable {
+                        editor.delete_selected();
+                    } else {
+                        editor.status =
+                            "Select a mesh or light to delete (the camera stays)".to_string();
+                    }
                 }
                 ui.add_space(2.0);
                 if button(ui, "Reset View", 132.0, true, false).clicked() {
@@ -4202,6 +5536,10 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                             editor.redo_panel = None;
                         }
                         editor.tool = tool;
+                        if tool == Tool::Scale && editor.selected_light().is_some() {
+                            editor.status =
+                                "Lights have no scale — Move and Rotate work on them".to_string();
+                        }
                     }
                 });
                 ui.add_space(8.0);
@@ -4223,7 +5561,9 @@ fn right_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                 (RightPanel::Tree, "Tree", Icon::Tree),
                 (RightPanel::Props, "Props", Icon::Props),
                 (RightPanel::Mods, "Mods", Icon::Mods),
+                (RightPanel::Mat, "Mat", Icon::Mat),
                 (RightPanel::Files, "Files", Icon::Files),
+                (RightPanel::Gallery, "Gallery", Icon::Gallery),
             ] {
                 let active = editor.panel == Some(panel);
                 ui.horizontal(|ui| {
@@ -4234,6 +5574,9 @@ fn right_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                         if editor.panel == Some(RightPanel::Files) {
                             editor.refresh_files();
                             editor.save_as_name = editor.project_name.clone();
+                        }
+                        if editor.panel == Some(RightPanel::Mat) {
+                            editor.refresh_texture_files(false);
                         }
                     }
                 });
@@ -4256,9 +5599,13 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 }
                 None => {
                     ui.label(
-                        egui::RichText::new(format!("{} objects", editor.mesh_count()))
-                            .size(13.0)
-                            .color(MUTED),
+                        egui::RichText::new(format!(
+                            "{} meshes · {} lights",
+                            editor.mesh_count(),
+                            editor.scene.lights().count()
+                        ))
+                        .size(13.0)
+                        .color(MUTED),
                     );
                     ui.add_space(6.0);
                 }
@@ -4450,28 +5797,35 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                         ui.add_space(6.0);
                         name_editor(ui, editor, id);
                         ui.add_space(10.0);
-                        transform_editor(ui, editor, id);
+                        transform_editor(ui, editor, id, true);
                         ui.add_space(10.0);
                         visible_checkbox(ui, editor, id);
                         ui.add_space(10.0);
                         parent_picker(ui, editor, id);
                     }
-                    ObjectKind::SunLight => {
+                    ObjectKind::Light(light_kind) => {
                         ui.label(
-                            egui::RichText::new(object.name.clone())
-                                .size(18.0)
-                                .strong()
-                                .color(ORANGE),
+                            egui::RichText::new(format!("{} Light", light_kind.label()))
+                                .size(12.5)
+                                .color(MUTED),
                         );
+                        ui.add_space(6.0);
+                        name_editor(ui, editor, id);
                         ui.add_space(10.0);
-                        visible_checkbox(ui, editor, id);
-                        ui.add_space(8.0);
+                        transform_editor(ui, editor, id, false);
                         ui.label(
                             egui::RichText::new(
-                                "Sun direction and strength become editable in Phase 3 (lights).",
+                                "Rotation aims sun/spot (shines along -Z).                                  Scale does not affect lights.",
                             )
+                            .size(12.0)
                             .color(MUTED),
                         );
+                        ui.add_space(10.0);
+                        light_editor(ui, editor, id);
+                        ui.add_space(10.0);
+                        visible_checkbox(ui, editor, id);
+                        ui.add_space(10.0);
+                        parent_picker(ui, editor, id);
                     }
                     ObjectKind::Camera => {
                         ui.label(
@@ -4483,7 +5837,7 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                         ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new(
-                                "Camera position and lens become editable in Phase 3 (lights and render).",
+                                "Render uses the viewport camera for now.                                  Camera-object position and lens arrive in Phase 4.",
                             )
                             .color(MUTED),
                         );
@@ -4932,6 +6286,677 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
         });
 }
 
+/// Linear RGBA to a display swatch color.
+fn swatch_color(rgba: [f32; 4]) -> Color32 {
+    let [r, g, b, a] = egui::Rgba::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
+        .to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// One 48-tall slider row with its label above. Returns changed.
+fn labeled_slider(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+) -> bool {
+    ui.label(egui::RichText::new(label).color(MUTED).size(13.0));
+    ui.add_sized(
+        [ui.available_width(), 48.0],
+        egui::Slider::new(value, range).fixed_decimals(2),
+    )
+    .changed()
+}
+
+/// Material panel (right rail Mat): slots on the selected mesh,
+/// the scene material library, PBR fields, presets, texture.
+/// Every change is one undo entry; sliders/colors use the
+/// pending-snapshot pattern and commit when interaction ends.
+fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
+    egui::Panel::right("ainforge_mat")
+        .exact_size(224.0)
+        .resizable(false)
+        .frame(Frame::new().fill(BG).inner_margin(14.0))
+        .show(ui, |ui| {
+            panel_title(ui, "Materials");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let interacting = ui.input(|input| input.pointer.any_down())
+                    || ui.ctx().memory(|memory| memory.focused().is_some());
+                editor.commit_pending_when_idle(interacting);
+                let frame_before = if interacting || editor.pending_edit.is_some() {
+                    Some(editor.scene.clone())
+                } else {
+                    None
+                };
+
+                // -- slots on the selected mesh --
+                match editor.selected_mesh() {
+                    Some(mesh_id) => {
+                        let (name, slots) = editor
+                            .scene
+                            .get(mesh_id)
+                            .map(|o| (o.name.clone(), o.material_slots.clone()))
+                            .unwrap_or_default();
+                        ui.label(
+                            egui::RichText::new(format!("Slots · {}", truncate(&name, 18)))
+                                .size(13.0)
+                                .color(MUTED),
+                        );
+                        ui.add_space(4.0);
+                        for (index, material_id) in slots.iter().enumerate() {
+                            let material = editor.scene.material(*material_id);
+                            let (label, color) = match material {
+                                Some(material) => (
+                                    format!("{} · {}", index + 1, truncate(&material.name, 16)),
+                                    swatch_color(material.base_color),
+                                ),
+                                None => (format!("{} · missing", index + 1), LINE),
+                            };
+                            let active = editor.active_slot == index;
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 48.0),
+                                Sense::click(),
+                            );
+                            ui.painter()
+                                .rect_filled(rect, egui::CornerRadius::same(9), PANEL);
+                            if active {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    egui::CornerRadius::same(9),
+                                    Stroke::new(1.2, ORANGE),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            let swatch = Rect::from_min_size(
+                                pos2(rect.left() + 8.0, rect.center().y - 11.0),
+                                vec2(22.0, 22.0),
+                            );
+                            ui.painter()
+                                .rect_filled(swatch, egui::CornerRadius::same(5), color);
+                            ui.painter().text(
+                                pos2(rect.left() + 40.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(14.0),
+                                if active { TEXT } else { MUTED },
+                            );
+                            if response.clicked() {
+                                editor.active_slot = index;
+                                editor.active_material = Some(*material_id);
+                            }
+                            ui.add_space(4.0);
+                        }
+                        ui.horizontal(|ui| {
+                            if button(ui, "+ Slot", 94.0, true, false).clicked() {
+                                editor.add_slot();
+                            }
+                            if button(ui, "Remove", 94.0, slots.len() > 1, false).clicked() {
+                                editor.remove_active_slot();
+                            }
+                        });
+                        ui.add_space(4.0);
+                        if button(
+                            ui,
+                            "Assign slot to selected faces",
+                            ui.available_width(),
+                            editor.mode == Mode::Edit,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            editor.assign_slot_to_selection();
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Edit mode: select faces, tap Assign. \
+                                 UVs are box-projected.",
+                            )
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            egui::RichText::new(
+                                "Select a mesh to see its material slots. \
+                                 The library below still edits.",
+                            )
+                            .size(12.5)
+                            .color(MUTED),
+                        );
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.label(egui::RichText::new("Library").size(13.0).color(MUTED));
+                ui.add_space(4.0);
+                let active_id = editor.active_material_id();
+                let materials: Vec<(MaterialId, String, [f32; 4], bool, usize)> = editor
+                    .scene
+                    .materials()
+                    .iter()
+                    .map(|material| {
+                        (
+                            material.id,
+                            material.name.clone(),
+                            material.base_color,
+                            material.texture.is_some(),
+                            editor.scene.material_use_count(material.id),
+                        )
+                    })
+                    .collect();
+                for (id, name, base_color, has_texture, uses) in materials {
+                    let active = active_id == Some(id);
+                    let (rect, response) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, egui::CornerRadius::same(9), PANEL);
+                    if active {
+                        ui.painter().rect_stroke(
+                            rect,
+                            egui::CornerRadius::same(9),
+                            Stroke::new(1.2, ORANGE),
+                            StrokeKind::Inside,
+                        );
+                    }
+                    let swatch = Rect::from_min_size(
+                        pos2(rect.left() + 8.0, rect.center().y - 11.0),
+                        vec2(22.0, 22.0),
+                    );
+                    ui.painter().rect_filled(
+                        swatch,
+                        egui::CornerRadius::same(5),
+                        swatch_color(base_color),
+                    );
+                    ui.painter().text(
+                        pos2(rect.left() + 40.0, rect.center().y),
+                        Align2::LEFT_CENTER,
+                        format!(
+                            "{}{} · {uses} slot{}",
+                            truncate(&name, 13),
+                            if has_texture { " (tex)" } else { "" },
+                            if uses == 1 { "" } else { "s" }
+                        ),
+                        FontId::proportional(13.5),
+                        if active { TEXT } else { MUTED },
+                    );
+                    if response.clicked() {
+                        editor.commit_pending_edits();
+                        editor.active_material = Some(id);
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.horizontal(|ui| {
+                    if button(ui, "+ New", 94.0, true, false).clicked() {
+                        editor.new_material();
+                    }
+                    if button(ui, "Delete", 94.0, true, false).clicked() {
+                        editor.delete_active_material();
+                    }
+                });
+                ui.add_space(4.0);
+                if button(
+                    ui,
+                    "Use in active slot",
+                    ui.available_width(),
+                    editor.selected_mesh().is_some(),
+                    false,
+                )
+                .clicked()
+                {
+                    editor.use_material_in_active_slot();
+                }
+
+                // -- active material fields --
+                let Some(material_id) = editor.active_material_id() else {
+                    return;
+                };
+                let Some(material) = editor.scene.material(material_id).cloned() else {
+                    return;
+                };
+                ui.add_space(12.0);
+                // Name (same commit pattern as object rename).
+                if editor.material_name_for != Some(material_id) {
+                    editor.material_name_edit = material.name.clone();
+                    editor.material_name_for = Some(material_id);
+                }
+                ui.label(egui::RichText::new("Name").color(MUTED).size(13.0));
+                let name_response = ui.add_sized(
+                    [ui.available_width(), 48.0],
+                    egui::TextEdit::singleline(&mut editor.material_name_edit),
+                );
+                if name_response.lost_focus() {
+                    let new_name = editor.material_name_edit.trim().to_string();
+                    if new_name.is_empty() {
+                        editor.status = "Material name cannot be empty".to_string();
+                    } else if new_name != material.name {
+                        editor.commit_pending_edits();
+                        editor.mutate("Rename material", |scene| {
+                            if let Some(material) = scene.material_mut(material_id) {
+                                material.name = new_name;
+                            }
+                        });
+                    }
+                    editor.material_name_edit = editor
+                        .scene
+                        .material(material_id)
+                        .map(|m| m.name.clone())
+                        .unwrap_or_default();
+                }
+
+                // Local copies; write back on change so the
+                // pending snapshot stays the pre-edit scene.
+                let mut base_color = material.base_color;
+                let mut metallic = material.metallic;
+                let mut roughness = material.roughness;
+                let mut emissive = [
+                    material.emissive[0],
+                    material.emissive[1],
+                    material.emissive[2],
+                    1.0,
+                ];
+                let mut emissive_strength = material.emissive_strength;
+                let mut changed = false;
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Base color").color(MUTED).size(13.0));
+                    changed |= ui
+                        .color_edit_button_rgba_unmultiplied(&mut base_color)
+                        .changed();
+                });
+                changed |= labeled_slider(ui, "Metallic", &mut metallic, 0.0..=1.0);
+                changed |= labeled_slider(ui, "Roughness", &mut roughness, 0.0..=1.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Emissive").color(MUTED).size(13.0));
+                    changed |= ui
+                        .color_edit_button_rgba_unmultiplied(&mut emissive)
+                        .changed();
+                });
+                let strength_max = emissive_strength.max(10.0);
+                changed |= labeled_slider(
+                    ui,
+                    "Emissive strength",
+                    &mut emissive_strength,
+                    0.0..=strength_max,
+                );
+                if changed {
+                    if let Some(material) = editor.scene.material_mut(material_id) {
+                        material.base_color = base_color.map(|v| v.clamp(0.0, 1.0));
+                        material.metallic = metallic.clamp(0.0, 1.0);
+                        material.roughness = roughness.clamp(0.0, 1.0);
+                        material.emissive = [
+                            emissive[0].clamp(0.0, 1.0),
+                            emissive[1].clamp(0.0, 1.0),
+                            emissive[2].clamp(0.0, 1.0),
+                        ];
+                        material.emissive_strength = emissive_strength.clamp(0.0, 100.0);
+                    }
+                    editor.note_pending_change("Edit material", &frame_before);
+                }
+
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Presets").color(MUTED).size(13.0));
+                ui.add_space(4.0);
+                let short_labels = ["Plastic", "Metal", "Gold", "Glass", "Neon", "Clay"];
+                for (row, presets) in MATERIAL_PRESETS.chunks(2).enumerate() {
+                    ui.horizontal(|ui| {
+                        for (column, preset) in presets.iter().enumerate() {
+                            if button(ui, short_labels[row * 2 + column], 94.0, true, false)
+                                .clicked()
+                            {
+                                editor.commit_pending_edits();
+                                let preset = *preset;
+                                editor.mutate(&format!("Preset {}", preset.label), |scene| {
+                                    if let Some(material) = scene.material_mut(material_id) {
+                                        material.apply_preset(&preset);
+                                    }
+                                });
+                                editor.status = if preset.label == "Glass" {
+                                    "Glass preset — transparent blend, no refraction".to_string()
+                                } else {
+                                    format!("{} preset applied", preset.label)
+                                };
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
+                // -- texture --
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new("Texture").color(MUTED).size(13.0));
+                match &material.texture {
+                    Some(texture) => {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}x{} {} · {} KiB embedded",
+                                texture.width,
+                                texture.height,
+                                texture.format.label(),
+                                texture.encoded.len() / 1024
+                            ))
+                            .size(12.5)
+                            .color(TEXT),
+                        );
+                        if button(ui, "Clear texture", ui.available_width(), true, false).clicked()
+                        {
+                            editor.clear_texture();
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            egui::RichText::new(
+                                "No texture. Copy PNG/JPG into \
+                                 Download/AinForge/textures, then Refresh and tap it. \
+                                 Max 1024px, 1 MiB embedded.",
+                            )
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                    }
+                }
+                ui.add_space(4.0);
+                if button(ui, "Refresh image list", ui.available_width(), true, false).clicked() {
+                    editor.refresh_texture_files(true);
+                }
+                let files = editor.texture_files.clone();
+                for path in files {
+                    let label = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    if button(ui, &truncate(&label, 26), ui.available_width(), true, false)
+                        .clicked()
+                    {
+                        editor.import_texture(path);
+                    }
+                    ui.add_space(4.0);
+                }
+                ui.label(
+                    egui::RichText::new("Or type a file path")
+                        .size(12.5)
+                        .color(MUTED),
+                );
+                ui.add_sized(
+                    [ui.available_width(), 48.0],
+                    egui::TextEdit::singleline(&mut editor.texture_path_edit)
+                        .hint_text("/path/to/image.png"),
+                );
+                if button(ui, "Load path", ui.available_width(), true, false).clicked() {
+                    let typed = editor.texture_path_edit.trim().to_string();
+                    if typed.is_empty() {
+                        editor.status = "Type an image path first".to_string();
+                    } else {
+                        editor.import_texture(PathBuf::from(typed));
+                    }
+                }
+            });
+        });
+}
+
+/// Light parameter editor for Props. Same pending-snapshot
+/// pattern as the Mat panel; one undo entry per drag.
+fn light_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
+    let interacting = ui.input(|input| input.pointer.any_down())
+        || ui.ctx().memory(|memory| memory.focused().is_some());
+    editor.commit_pending_when_idle(interacting);
+    let frame_before = if interacting || editor.pending_edit.is_some() {
+        Some(editor.scene.clone())
+    } else {
+        None
+    };
+    let Some(object) = editor.scene.get(id) else {
+        return;
+    };
+    let (Some(kind), Some(light)) = (object.light_kind(), object.light) else {
+        return;
+    };
+    let mut color = [light.color[0], light.color[1], light.color[2], 1.0];
+    let mut strength = light.strength;
+    let mut radius = light.radius;
+    let mut cone_deg = light.cone_deg;
+    let mut cast_shadow = light.cast_shadow;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Color").color(MUTED).size(13.0));
+        changed |= ui.color_edit_button_rgba_unmultiplied(&mut color).changed();
+    });
+    let strength_max = strength.max(5.0);
+    changed |= labeled_slider(ui, "Strength", &mut strength, 0.0..=strength_max);
+    if kind != LightKind::Sun {
+        let radius_max = radius.max(50.0);
+        changed |= labeled_slider(ui, "Radius", &mut radius, 0.5..=radius_max);
+    }
+    if kind == LightKind::Spot {
+        changed |= labeled_slider(ui, "Cone (deg)", &mut cone_deg, 1.0..=89.0);
+    }
+    if kind == LightKind::Point {
+        ui.label(
+            egui::RichText::new(
+                "Point lights do not cast shadows (cube shadow maps cost six renders).",
+            )
+            .size(12.0)
+            .color(MUTED),
+        );
+    } else if ui.checkbox(&mut cast_shadow, "Cast shadow").changed() {
+        changed = true;
+    }
+    if changed {
+        if let Some(object) = editor.scene.get_mut(id) {
+            if let Some(light) = &mut object.light {
+                light.color = [
+                    color[0].clamp(0.0, 1.0),
+                    color[1].clamp(0.0, 1.0),
+                    color[2].clamp(0.0, 1.0),
+                ];
+                light.strength = strength.clamp(0.0, 1000.0);
+                light.radius = radius.clamp(0.1, 1000.0);
+                light.cone_deg = cone_deg.clamp(1.0, 89.0);
+                light.cast_shadow = cast_shadow;
+            }
+        }
+        editor.note_pending_change("Edit light", &frame_before);
+    }
+    // Honest render rank: past the caps this light does not
+    // shade / cast until an earlier one hides or deletes.
+    let visible: Vec<ObjectId> = editor
+        .scene
+        .objects()
+        .iter()
+        .filter(|o| o.is_light() && editor.scene.effectively_visible(o.id))
+        .map(|o| o.id)
+        .collect();
+    if let Some(rank) = visible.iter().position(|&light_id| light_id == id) {
+        if rank >= MAX_LIGHTS {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Light {} of {} visible — only the first {MAX_LIGHTS} shade.",
+                    rank + 1,
+                    visible.len()
+                ))
+                .size(12.0)
+                .color(ORANGE),
+            );
+        } else if cast_shadow && kind != LightKind::Point {
+            let casters: Vec<ObjectId> = visible
+                .iter()
+                .take(MAX_LIGHTS)
+                .copied()
+                .filter(|&light_id| {
+                    editor.scene.get(light_id).is_some_and(|o| {
+                        o.light_kind() != Some(LightKind::Point)
+                            && o.light.is_some_and(|light| light.cast_shadow)
+                    })
+                })
+                .collect();
+            if let Some(caster_rank) = casters.iter().position(|&light_id| light_id == id) {
+                if caster_rank >= MAX_SHADOW_LIGHTS {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Shadow caster {} — only the first {MAX_SHADOW_LIGHTS} cast.",
+                            caster_rank + 1
+                        ))
+                        .size(12.0)
+                        .color(ORANGE),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Render dialog: resolution + quality, then one offscreen
+/// frame saved to Downloads/AinForge. Single-frame GPU render,
+/// so status is before/after; there is no mid-render cancel.
+fn render_dialog(ctx: &egui::Context, editor: &mut Editor) {
+    let response = egui::Area::new(egui::Id::unique("ainforge_render"))
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            floating_frame().show(ui, |ui| {
+                ui.set_width(340.0);
+                panel_title(ui, "Render PNG");
+                ui.label(egui::RichText::new("Resolution").size(13.0).color(MUTED));
+                ui.horizontal(|ui| {
+                    for (index, (label, _, _)) in RENDER_RESOLUTIONS.iter().enumerate() {
+                        if button(ui, label, 104.0, true, editor.render_resolution == index)
+                            .clicked()
+                        {
+                            editor.render_resolution = index;
+                        }
+                    }
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("Quality (shadow map size)")
+                        .size(13.0)
+                        .color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    for quality in Quality::ALL {
+                        if button(
+                            ui,
+                            quality.short_label(),
+                            104.0,
+                            true,
+                            editor.render_quality == quality,
+                        )
+                        .clicked()
+                        {
+                            editor.render_quality = quality;
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} · shadow {}px",
+                        editor.render_quality.label(),
+                        editor.render_quality.shadow_map_size()
+                    ))
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Uses the viewport camera; camera-object render is Phase 4. \
+                         Saves to Downloads/AinForge.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if button(ui, "Render", 164.0, true, false).clicked() {
+                        let (_, width, height) = RENDER_RESOLUTIONS[editor.render_resolution];
+                        editor.commit_pending_edits();
+                        editor.render_request = Some(RenderRequest {
+                            width,
+                            height,
+                            quality: editor.render_quality,
+                        });
+                        editor.show_render = false;
+                        editor.status = format!("Rendering {width}x{height}…");
+                    }
+                    if button(ui, "Close", 164.0, true, false).clicked() {
+                        editor.show_render = false;
+                    }
+                });
+            });
+        });
+    editor.floating_rects.push(response.response.rect);
+}
+
+/// Light icons in the viewport: sun rays, point ring, spot
+/// cone, plus a direction tick for sun/spot. Selected is
+/// orange; hidden lights do not draw (the Tree eye shows them).
+fn draw_light_icons(ui: &egui::Ui, editor: &Editor) {
+    if editor.mode != Mode::Object {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(editor.viewport_rect);
+    for object in editor.scene.objects() {
+        let Some(kind) = object.light_kind() else {
+            continue;
+        };
+        if !editor.scene.effectively_visible(object.id) {
+            continue;
+        }
+        let position = editor.scene.world_location(object.id);
+        let Some(center) = editor.project_to_screen(position) else {
+            continue;
+        };
+        if !editor.viewport_rect.contains(center) {
+            continue;
+        }
+        let selected = editor.scene.selected == Some(object.id);
+        let color = if selected { ORANGE } else { TEXT };
+        let stroke = Stroke::new(if selected { 2.5 } else { 2.0 }, color);
+        // Direction tick for sun/spot.
+        if kind != LightKind::Point {
+            if let Some((_, direction)) = editor.scene.light_world(object.id) {
+                if let Some(end) = editor.project_to_screen(position + direction * 1.6) {
+                    painter.line_segment([center, end], stroke);
+                    painter.circle_filled(end, 3.0, color);
+                }
+            }
+        }
+        match kind {
+            LightKind::Sun => {
+                painter.circle_stroke(center, 8.0, stroke);
+                for step in 0..8 {
+                    let angle = step as f32 / 8.0 * std::f32::consts::TAU;
+                    let dir = vec2(angle.cos(), angle.sin());
+                    painter.line_segment([center + dir * 11.0, center + dir * 16.0], stroke);
+                }
+            }
+            LightKind::Point => {
+                painter.circle_stroke(center, 10.0, stroke);
+                painter.circle_filled(center, 3.5, color);
+            }
+            LightKind::Spot => {
+                painter.circle_stroke(center, 7.0, stroke);
+                painter.line_segment(
+                    [center + vec2(-12.0, 14.0), center + vec2(0.0, 4.0)],
+                    stroke,
+                );
+                painter.line_segment([center + vec2(12.0, 14.0), center + vec2(0.0, 4.0)], stroke);
+                painter.line_segment(
+                    [center + vec2(-12.0, 14.0), center + vec2(12.0, 14.0)],
+                    stroke,
+                );
+            }
+        }
+        painter.text(
+            center + vec2(0.0, 26.0),
+            Align2::CENTER_CENTER,
+            kind.label(),
+            FontId::proportional(11.5),
+            if selected { ORANGE } else { MUTED },
+        );
+    }
+}
+
 /// Name field: commits on Enter or losing focus, one history
 /// entry. An empty name is rejected and the field reverts.
 fn name_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
@@ -5018,7 +7043,7 @@ fn scale_range(value: f32) -> std::ops::RangeInclusive<f32> {
 /// Location / Rotation / Scale DragValues. The first change of an
 /// edit captures a snapshot; releasing the drag (or finishing
 /// typed entry) records it as one "Edit transform" entry.
-fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
+fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId, show_scale: bool) {
     // Selection moved mid-edit: commit the old object's edit
     // instead of merging two objects into one history entry.
     if editor.pending_edit_for.is_some_and(|other| other != id) {
@@ -5047,7 +7072,7 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
         // 0.05..100), each grown to include the current value
         // so merely opening Props cannot clamp anything.
         type RangeFn = fn(f32) -> std::ops::RangeInclusive<f32>;
-        let sections: [(&str, &mut Vec3, f32, RangeFn); 3] = [
+        let mut sections: Vec<(&str, &mut Vec3, f32, RangeFn)> = vec![
             ("Location", &mut object.transform.location, 0.05, |v| {
                 wide_range(v, 1000.0)
             }),
@@ -5057,8 +7082,10 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
                 0.5,
                 |v| wide_range(v, 3600.0),
             ),
-            ("Scale", &mut object.transform.scale, 0.02, scale_range),
         ];
+        if show_scale {
+            sections.push(("Scale", &mut object.transform.scale, 0.02, scale_range));
+        }
         for (title, values, speed, range_of) in sections {
             ui.label(egui::RichText::new(title).color(MUTED).size(13.0));
             for axis in 0..3 {
@@ -5468,6 +7495,508 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Public gallery (Phase 3B): browse works signed out,
+/// publish/like/follow/report/block need Discord sign-in.
+/// No direct messages — report and block are the safety
+/// tools, and the panel says so where people can see it.
+fn gallery_panel(ui: &mut egui::Ui, editor: &mut Editor) {
+    // First open for this account state fetches the list;
+    // after a failure Refresh is manual, so a dead server is
+    // never hammered just by drawing the panel.
+    if !editor.gallery_fetch_attempted && !editor.gallery_busy {
+        editor.refresh_gallery(false);
+    }
+    if editor.session.is_some() && !editor.admin_checked && !editor.admin_busy {
+        editor.fetch_admin_reports();
+    }
+    egui::Panel::right("ainforge_gallery")
+        .exact_size(224.0)
+        .resizable(false)
+        .frame(Frame::new().fill(BG).inner_margin(14.0))
+        .show(ui, |ui| {
+            panel_title(ui, "Gallery");
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                if editor.selected_gallery_item().is_some() {
+                    gallery_detail(ui, editor);
+                    return;
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Public models by other creators. No direct messages. \
+                         Report or block from a model's page.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(8.0);
+                if button(
+                    ui,
+                    "Publish current project",
+                    ui.available_width(),
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    editor.open_publish_dialog();
+                }
+                ui.add_space(6.0);
+                let busy = editor.gallery_busy;
+                if button(ui, "Refresh", ui.available_width(), !busy, false).clicked() && !busy {
+                    editor.refresh_gallery(false);
+                    if editor.session.is_some() {
+                        editor.admin_checked = false;
+                    }
+                }
+                if editor.session.is_none() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Browsing and downloading work signed out. Sign in to \
+                             publish, like, follow, report, or block.",
+                        )
+                        .size(12.5)
+                        .color(MUTED),
+                    );
+                }
+                if !editor.gallery_status.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(&editor.gallery_status)
+                            .size(13.0)
+                            .color(TEXT),
+                    );
+                }
+                ui.add_space(10.0);
+                if editor.gallery_loaded && editor.gallery_items.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "No models published yet. Be the first — Publish \
+                             current project.",
+                        )
+                        .color(MUTED),
+                    );
+                }
+                let items = editor.gallery_items.clone();
+                for item in &items {
+                    gallery_card(ui, editor, item);
+                    ui.add_space(12.0);
+                }
+                if (editor.gallery_items.len() as u64) < editor.gallery_total {
+                    if button(ui, "Load more", ui.available_width(), !busy, false).clicked()
+                        && !busy
+                    {
+                        editor.refresh_gallery(true);
+                    }
+                    ui.add_space(8.0);
+                }
+                if editor.admin_visible {
+                    ui.separator();
+                    ui.add_space(10.0);
+                    admin_section(ui, editor);
+                }
+            });
+        });
+}
+
+/// Square thumbnail, or an honest placeholder when the image
+/// was missing/damaged. Returns true when tapped.
+fn gallery_thumbnail(ui: &mut egui::Ui, editor: &Editor, item: &GalleryItem, size: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    match editor.gallery_textures.get(&item.id) {
+        Some(texture) => {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        None => {
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(9), PANEL);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "No thumbnail",
+                FontId::proportional(13.0),
+                MUTED,
+            );
+        }
+    }
+    ui.painter().rect_stroke(
+        rect,
+        egui::CornerRadius::same(9),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+    response.clicked()
+}
+
+fn gallery_card(ui: &mut egui::Ui, editor: &mut Editor, item: &GalleryItem) {
+    let width = ui.available_width();
+    if gallery_thumbnail(ui, editor, item, width) {
+        editor.open_gallery_detail(item.id.clone());
+        return;
+    }
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(truncate(&item.title, 28))
+            .size(15.0)
+            .strong()
+            .color(TEXT),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "by {} · {} like{}",
+            truncate(&item.creator.username, 18),
+            item.like_count,
+            if item.like_count == 1 { "" } else { "s" }
+        ))
+        .size(12.5)
+        .color(MUTED),
+    );
+    ui.add_space(4.0);
+    if button(ui, "View model", ui.available_width(), true, false).clicked() {
+        editor.open_gallery_detail(item.id.clone());
+    }
+}
+
+fn gallery_detail(ui: &mut egui::Ui, editor: &mut Editor) {
+    let Some(item) = editor.selected_gallery_item().cloned() else {
+        editor.gallery_selected = None;
+        return;
+    };
+    if button(ui, "Back to gallery", ui.available_width(), true, false).clicked() {
+        editor.gallery_selected = None;
+        editor.gallery_report_open = false;
+        return;
+    }
+    ui.add_space(10.0);
+    let width = ui.available_width();
+    gallery_thumbnail(ui, editor, &item, width);
+    ui.add_space(8.0);
+    ui.label(
+        egui::RichText::new(&item.title)
+            .size(17.0)
+            .strong()
+            .color(TEXT),
+    );
+    ui.label(
+        egui::RichText::new(format!(
+            "by {} · {} like{}",
+            item.creator.username,
+            item.like_count,
+            if item.like_count == 1 { "" } else { "s" }
+        ))
+        .size(13.0)
+        .color(MUTED),
+    );
+    let meta = format!(
+        "{} · {} · {}",
+        item.format.to_uppercase(),
+        format_size(item.payload_size),
+        format_updated_at(&item.created_at)
+    );
+    ui.label(egui::RichText::new(meta).size(12.0).color(MUTED));
+    if item.status != "visible" && !item.status.is_empty() {
+        ui.label(
+            egui::RichText::new(format!(
+                "Status: {} (only you / moderation see this)",
+                item.status
+            ))
+            .size(12.5)
+            .color(ORANGE),
+        );
+    }
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(if item.description.trim().is_empty() {
+            "No description.".to_string()
+        } else {
+            item.description.clone()
+        })
+        .size(13.5)
+        .color(TEXT),
+    );
+    if !editor.gallery_status.is_empty() {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(&editor.gallery_status)
+                .size(13.0)
+                .color(TEXT),
+        );
+    }
+    ui.add_space(10.0);
+    let busy = editor.gallery_action_busy;
+    let own = editor
+        .session
+        .as_ref()
+        .is_some_and(|session| session.user.id == item.creator.id);
+    let download_label = if item.format == "glb" {
+        "Download GLB"
+    } else {
+        "Download / Open copy"
+    };
+    if button(ui, download_label, ui.available_width(), !busy, false).clicked() && !busy {
+        editor.download_gallery_item(&item);
+    }
+    if item.format == "glb" {
+        ui.label(
+            egui::RichText::new("GLB saves to Downloads; the editor cannot import GLB yet.")
+                .size(12.0)
+                .color(MUTED),
+        );
+    }
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let half = (ui.available_width() - 8.0) / 2.0;
+        let like_label = if item.liked_by_me { "Unlike" } else { "Like" };
+        if button(ui, like_label, half, !busy, item.liked_by_me).clicked() && !busy {
+            editor.toggle_gallery_like(&item);
+        }
+        if own {
+            if button(ui, "Delete mine", half, !busy, false).clicked() && !busy {
+                editor.confirm = Some(ConfirmAction::DeleteGalleryItem {
+                    id: item.id.clone(),
+                    name: item.title.clone(),
+                });
+            }
+        } else {
+            let follow_label = if item.following_creator {
+                "Unfollow"
+            } else {
+                "Follow"
+            };
+            if button(ui, follow_label, half, !busy, item.following_creator).clicked() && !busy {
+                editor.toggle_gallery_follow(&item);
+            }
+        }
+    });
+    if !own {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("SAFETY")
+                .size(12.5)
+                .strong()
+                .color(MUTED),
+        );
+        ui.label(
+            egui::RichText::new(
+                "No direct messages in AinForge. Report sends this model to \
+                 moderation; block hides this creator from you.",
+            )
+            .size(12.5)
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+        if button(
+            ui,
+            if editor.gallery_report_open {
+                "Hide report form"
+            } else {
+                "Report this model"
+            },
+            ui.available_width(),
+            true,
+            editor.gallery_report_open,
+        )
+        .clicked()
+        {
+            editor.gallery_report_open = !editor.gallery_report_open;
+        }
+        if editor.gallery_report_open {
+            ui.add_space(6.0);
+            ui.add_sized(
+                [ui.available_width(), 96.0],
+                egui::TextEdit::multiline(&mut editor.gallery_report_reason)
+                    .hint_text("Why are you reporting this? (1-500 characters)"),
+            );
+            ui.add_space(6.0);
+            if button(ui, "Send report", ui.available_width(), !busy, false).clicked() && !busy {
+                editor.send_gallery_report(&item);
+            }
+        }
+        ui.add_space(6.0);
+        if button(ui, "Block creator", ui.available_width(), !busy, false).clicked()
+            && !busy
+            && editor.require_sign_in("block creators")
+        {
+            editor.confirm = Some(ConfirmAction::BlockCreator {
+                user_id: item.creator.id.clone(),
+                username: item.creator.username.clone(),
+            });
+        }
+    }
+    if editor.admin_visible {
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(10.0);
+        admin_section(ui, editor);
+    }
+}
+
+/// Moderation queue. Only drawn after the server answered
+/// 200 for this account; everyone else never sees it.
+fn admin_section(ui: &mut egui::Ui, editor: &mut Editor) {
+    ui.label(
+        egui::RichText::new("MODERATION")
+            .size(12.5)
+            .strong()
+            .color(ORANGE),
+    );
+    ui.add_space(6.0);
+    if !editor.admin_status.is_empty() {
+        ui.label(
+            egui::RichText::new(&editor.admin_status)
+                .size(13.0)
+                .color(TEXT),
+        );
+        ui.add_space(6.0);
+    }
+    let busy = editor.admin_busy;
+    if button(ui, "Refresh reports", ui.available_width(), !busy, false).clicked() && !busy {
+        editor.fetch_admin_reports();
+    }
+    ui.add_space(8.0);
+    if editor.admin_reports.is_empty() && !busy {
+        ui.label(egui::RichText::new("No open reports.").color(MUTED));
+    }
+    let reports = editor.admin_reports.clone();
+    for report in &reports {
+        ui.label(
+            egui::RichText::new(truncate(&report.item_title, 28))
+                .size(14.5)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            egui::RichText::new(format!(
+                "by {} · reported by {} · {}",
+                truncate(&report.creator.username, 16),
+                truncate(&report.reporter.username, 16),
+                report.item_status
+            ))
+            .size(12.0)
+            .color(MUTED),
+        );
+        ui.label(
+            egui::RichText::new(truncate(&report.reason, 160))
+                .size(13.0)
+                .color(TEXT),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let third = (ui.available_width() - 16.0) / 3.0;
+            if button(ui, "Hide", third, !busy, false).clicked() && !busy {
+                editor.admin_moderate(report.item_id.clone(), "hide");
+            }
+            if button(ui, "Remove", third, !busy, false).clicked() && !busy {
+                editor.confirm = Some(ConfirmAction::AdminRemoveItem {
+                    item_id: report.item_id.clone(),
+                    name: report.item_title.clone(),
+                });
+            }
+            if button(ui, "Dismiss", third, !busy, false).clicked() && !busy {
+                editor.admin_dismiss(report.id.clone());
+            }
+        });
+        ui.add_space(10.0);
+    }
+}
+
+/// Publish dialog: title/description, the public-content
+/// warning in plain words, real caps, honest status.
+fn publish_dialog(ctx: &egui::Context, editor: &mut Editor) {
+    let response = egui::Area::new(egui::Id::unique("ainforge_publish"))
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            floating_frame().show(ui, |ui| {
+                ui.set_width(380.0);
+                panel_title(ui, "Publish to Gallery");
+                ui.label(
+                    egui::RichText::new(
+                        "Anyone can see and download this. Username only, no email.",
+                    )
+                    .size(14.0)
+                    .strong()
+                    .color(ORANGE),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Publishes the current project as .aforge with a 512px \
+                         thumbnail. Max {MAX_GALLERY_ITEMS_PER_USER} models per \
+                         account, {MAX_GALLERY_PUBLISHES_PER_DAY} publishes per day, \
+                         {} KiB project, {} KiB thumbnail. Embedded textures count \
+                         toward the project limit.",
+                        MAX_GALLERY_PAYLOAD_BYTES / 1024,
+                        MAX_GALLERY_THUMBNAIL_BYTES / 1024
+                    ))
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                if editor.session.is_none() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Sign in with Discord to publish. Browsing the gallery \
+                             works signed out.",
+                        )
+                        .size(13.5)
+                        .color(MUTED),
+                    );
+                    ui.add_space(10.0);
+                    if button(ui, "Sign in", ui.available_width(), true, true).clicked() {
+                        editor.show_account = true;
+                    }
+                } else {
+                    ui.label(egui::RichText::new("Title").size(13.0).color(MUTED));
+                    ui.add_sized(
+                        [ui.available_width(), 48.0],
+                        egui::TextEdit::singleline(&mut editor.publish_title)
+                            .hint_text("Model title (1-80 characters)"),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Description (optional)")
+                            .size(13.0)
+                            .color(MUTED),
+                    );
+                    ui.add_sized(
+                        [ui.available_width(), 96.0],
+                        egui::TextEdit::multiline(&mut editor.publish_description)
+                            .hint_text("What is it? (500 characters max)"),
+                    );
+                }
+                if !editor.publish_status.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(&editor.publish_status)
+                            .size(13.0)
+                            .color(TEXT),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let busy = editor.publish_busy;
+                    if button(ui, "Cancel", 150.0, !busy, false).clicked() && !busy {
+                        editor.show_publish = false;
+                    }
+                    ui.add_space(8.0);
+                    let label = if busy { "Publishing…" } else { "Publish" };
+                    if button(ui, label, 222.0, !busy, true).clicked() && !busy {
+                        editor.start_publish();
+                    }
+                });
+            });
+        });
+    editor.floating_rects.push(response.response.rect);
+}
+
 fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::CentralPanel::default()
         .frame(Frame::new())
@@ -5486,6 +8015,7 @@ fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
                     StrokeKind::Inside,
                 );
             }
+            draw_light_icons(ui, editor);
             draw_gizmo(ui, editor);
             draw_viewcube(ui, editor);
         });
@@ -5645,6 +8175,14 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
                     editor.save_as_name = editor.project_name.clone();
                     editor.show_menu = false;
                 }
+                if menu_button(ui, "Gallery...").clicked() {
+                    editor.set_panel(Some(RightPanel::Gallery));
+                    editor.show_menu = false;
+                }
+                if menu_button(ui, "Publish to Gallery...").clicked() {
+                    editor.open_publish_dialog();
+                    editor.show_menu = false;
+                }
                 ui.add_space(6.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -5662,8 +8200,9 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
                 }
                 ui.label(
                     egui::RichText::new(
-                        "Roblox: cone as cylinder, torus as block, edited mesh as its Part. \
-                         OBJ/GLB carry the real edited shape.",
+                        "Roblox: cone as cylinder, torus as block, edited mesh as its Part \
+                         with slot 1 color. OBJ: material groups + UVs, no texture file. \
+                         GLB: real shape, PBR materials and textures.",
                     )
                     .size(13.0)
                     .color(MUTED),
@@ -5920,6 +8459,30 @@ fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(warning).size(13.0).color(ORANGE));
                 }
+                ui.add_space(10.0);
+                panel_title(ui, "Lights");
+                ui.horizontal(|ui| {
+                    for kind in LightKind::ALL {
+                        if button(
+                            ui,
+                            &format!("{} Light", kind.label()),
+                            118.0,
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            editor.add_light(kind);
+                        }
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "First 8 visible lights shade; first 2 sun/spot cast shadows.                          Point lights never cast.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
             });
         });
     editor.floating_rects.push(response.response.rect);
@@ -6166,6 +8729,39 @@ fn confirm_dialog(ctx: &egui::Context, editor: &mut Editor) {
             format!("{name} will be deleted from your account. Local copies are not touched."),
             "Delete from cloud",
         ),
+        Some(ConfirmAction::OpenGalleryCopy { name }) => (
+            "Open gallery copy?",
+            format!(
+                "{} has unsaved changes. Opening a copy of {name} discards them \
+                 from the editor.",
+                editor.project_name
+            ),
+            "Discard and open copy",
+        ),
+        Some(ConfirmAction::DeleteGalleryItem { name, .. }) => (
+            "Delete published model?",
+            format!(
+                "{name} will be removed from the public gallery for everyone. \
+                 Your local project is not touched."
+            ),
+            "Delete from gallery",
+        ),
+        Some(ConfirmAction::BlockCreator { username, .. }) => (
+            "Block this creator?",
+            format!(
+                "{username}'s models will be hidden from you, and you will stop \
+                 following them. AinForge has no direct messages."
+            ),
+            "Block creator",
+        ),
+        Some(ConfirmAction::AdminRemoveItem { name, .. }) => (
+            "Remove model (moderation)?",
+            format!(
+                "{name} will be removed permanently and its stored file cleared. \
+                 This cannot be undone."
+            ),
+            "Remove permanently",
+        ),
         None => return,
     };
     let mut confirmed = false;
@@ -6197,6 +8793,10 @@ fn confirm_dialog(ctx: &egui::Context, editor: &mut Editor) {
             editor.pending_cloud_open = None;
             editor.cloud_status = "Open cancelled — your unsaved work is still here.".to_string();
         }
+        if matches!(editor.confirm, Some(ConfirmAction::OpenGalleryCopy { .. })) {
+            editor.pending_gallery_open = None;
+            editor.gallery_status = "Open cancelled — your unsaved work is still here.".to_string();
+        }
         editor.confirm = None;
     } else if confirmed {
         match editor.confirm.take() {
@@ -6211,6 +8811,18 @@ fn confirm_dialog(ctx: &egui::Context, editor: &mut Editor) {
             Some(ConfirmAction::DeleteCloudProject { id, .. }) => editor.delete_cloud_project(id),
             Some(ConfirmAction::RestoreCloudVersion { id, version, .. }) => {
                 editor.restore_cloud_version(id, version)
+            }
+            Some(ConfirmAction::OpenGalleryCopy { .. }) => {
+                if let Some((title, payload)) = editor.pending_gallery_open.take() {
+                    editor.open_gallery_copy(title, payload);
+                }
+            }
+            Some(ConfirmAction::DeleteGalleryItem { id, .. }) => editor.delete_gallery_item(id),
+            Some(ConfirmAction::BlockCreator { user_id, .. }) => {
+                editor.block_gallery_creator(user_id)
+            }
+            Some(ConfirmAction::AdminRemoveItem { item_id, .. }) => {
+                editor.admin_moderate(item_id, "remove")
             }
             None => {}
         }
@@ -6413,7 +9025,9 @@ enum Icon {
     Tree,
     Props,
     Mods,
+    Mat,
     Files,
+    Gallery,
     Extrude,
     Inset,
     Bevel,
@@ -6448,6 +9062,19 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
                 center + vec2(-7.0, 10.0),
             ];
             painter.add(egui::Shape::closed_line(points, stroke));
+        }
+        Icon::Gallery => {
+            // Picture frame: sun dot + mountain line.
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(22.0, 18.0)),
+                egui::CornerRadius::same(2),
+                stroke,
+                StrokeKind::Inside,
+            );
+            painter.circle_stroke(center + vec2(-5.0, -3.0), 2.5, stroke);
+            painter.line_segment([center + vec2(-9.0, 7.0), center + vec2(-2.0, 0.0)], stroke);
+            painter.line_segment([center + vec2(-2.0, 0.0), center + vec2(3.0, 4.0)], stroke);
+            painter.line_segment([center + vec2(3.0, 4.0), center + vec2(9.0, 7.0)], stroke);
         }
         Icon::Move => {
             // Four arrows from a center dot.
@@ -6562,6 +9189,15 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
                 ];
                 painter.add(egui::Shape::closed_line(points, stroke));
             }
+        }
+        Icon::Mat => {
+            // Material sphere: circle with a highlight arc.
+            painter.circle_stroke(center, 11.0, stroke);
+            painter.circle_filled(center + vec2(-4.0, -4.0), 2.5, color);
+            painter.line_segment(
+                [center + vec2(-11.0, 3.0), center + vec2(11.0, 3.0)],
+                stroke,
+            );
         }
         Icon::Extrude => {
             // Face square with an arrow pulling it up.
@@ -6993,5 +9629,85 @@ mod tests {
         assert!((2.0 * scale_drag_factor(100_000.0, 110.0, 2.0) - 20.0).abs() < 1e-4);
         assert!((2.0 * scale_drag_factor(-100_000.0, 110.0, 2.0) - 0.05).abs() < 1e-4);
         assert!((0.1 * scale_drag_factor(-100_000.0, 110.0, 0.1) - 0.05).abs() < 1e-4);
+    }
+    #[test]
+    fn materials_slots_and_lights_are_undoable() {
+        let mut editor = Editor::new(None);
+        // Starter: one material, cube slot 0, one sun light.
+        assert_eq!(editor.scene.materials().len(), 1);
+        let frame = editor.frame_scene();
+        assert_eq!(frame.materials.len(), 1);
+        assert_eq!(frame.lights.len(), 1);
+        assert_eq!(frame.lights[0].kind, LightKind::Sun);
+        assert!(frame.show_grid);
+
+        // New material + slot, then undo both steps.
+        editor.new_material();
+        assert_eq!(editor.scene.materials().len(), 2);
+        editor.add_slot();
+        let cube = editor.selected_mesh().expect("cube selected");
+        assert_eq!(editor.scene.get(cube).unwrap().material_slots.len(), 2);
+        editor.undo();
+        assert_eq!(editor.scene.get(cube).unwrap().material_slots.len(), 1);
+        editor.undo();
+        assert_eq!(editor.scene.materials().len(), 1);
+        editor.redo();
+        editor.redo();
+        assert_eq!(editor.scene.materials().len(), 2);
+
+        // Deleting a used material is refused with a status.
+        editor.active_material = Some(editor.scene.materials()[0].id);
+        editor.delete_active_material();
+        assert_eq!(editor.scene.materials().len(), 2);
+        assert!(editor.status.contains("used by"), "{}", editor.status);
+
+        // Add a spot light, duplicate it, delete both, undo.
+        editor.add_light(LightKind::Spot);
+        assert_eq!(editor.scene.lights().count(), 2);
+        assert!(editor.selected_light().is_some());
+        editor.duplicate_selected();
+        assert_eq!(editor.scene.lights().count(), 3);
+        editor.delete_selected();
+        assert_eq!(editor.scene.lights().count(), 2);
+        editor.undo();
+        assert_eq!(editor.scene.lights().count(), 3);
+
+        // Render scene strips grid/selection and forces solid.
+        editor.shading = Shading::Wireframe;
+        let render = editor.render_frame_scene(Quality::Performance);
+        assert!(!render.show_grid);
+        assert_eq!(render.shading, Shading::Solid);
+        assert_eq!(render.shadow_map_size, 512);
+        assert!(render
+            .objects
+            .iter()
+            .all(|o| !o.selected && o.overlay.is_none()));
+        assert_eq!(render.lights.len(), 3);
+    }
+
+    #[test]
+    fn assign_slot_to_selected_faces() {
+        let mut editor = Editor::new(None);
+        editor.new_material();
+        editor.add_slot();
+        assert_eq!(editor.active_slot, 1);
+        editor.set_mode(Mode::Edit);
+        assert_eq!(editor.mode, Mode::Edit);
+        editor.edit_selection.faces.insert(0);
+        editor.assign_slot_to_selection();
+        let cube = editor.selected_mesh().expect("cube");
+        let mesh = editor
+            .scene
+            .get(cube)
+            .and_then(|o| o.edited_mesh.clone())
+            .expect("edited");
+        assert_eq!(mesh.face_material(0), 1);
+        editor.undo();
+        let mesh = editor
+            .scene
+            .get(cube)
+            .and_then(|o| o.edited_mesh.clone())
+            .expect("still edited after undo");
+        assert_eq!(mesh.face_material(0), 0);
     }
 }

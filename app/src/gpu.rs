@@ -88,7 +88,7 @@ impl Gpu {
         log::info!("Present mode: {:?}", config.present_mode);
         surface.configure(&device, &config);
 
-        let renderer = Renderer::new(&device, config.format);
+        let renderer = Renderer::new(&device, &queue, config.format);
         let depth_view = create_depth_view(&device, config.width, config.height);
         // The frame pass carries a depth attachment, so egui's
         // pipeline must declare the same depth format or wgpu
@@ -217,6 +217,26 @@ impl Gpu {
             &screen,
         );
 
+        // Shadow maps render into the same encoder before the
+        // main pass; prepare also stages every uniform. Point
+        // size uses the actual render height (scaled or native).
+        let render_height = if scaled {
+            self.viewport_target
+                .as_ref()
+                .map(|target| target.height as f32)
+                .unwrap_or(vh)
+        } else {
+            vh
+        };
+        self.renderer.prepare(
+            &self.queue,
+            &mut encoder,
+            camera,
+            vw / vh,
+            render_height,
+            &scene,
+        );
+
         if scaled {
             // Pass 1: 3D viewport into the offscreen target at
             // reduced resolution. Same format as the surface, so
@@ -252,8 +272,7 @@ impl Gpu {
                     .forget_lifetime();
                 pass.set_viewport(0.0, 0.0, tw, th, 0.0, 1.0);
                 pass.set_scissor_rect(0, 0, target.width, target.height);
-                self.renderer
-                    .draw(&self.queue, &mut pass, camera, vw / vh, th, &scene);
+                self.renderer.draw(&mut pass, &scene);
             }
         }
 
@@ -301,8 +320,7 @@ impl Gpu {
                 pass.set_bind_group(0, &bind_group, &[]);
                 pass.draw(0..3, 0..1);
             } else {
-                self.renderer
-                    .draw(&self.queue, &mut pass, camera, vw / vh, vh, &scene);
+                self.renderer.draw(&mut pass, &scene);
             }
 
             // egui over the full surface again, native resolution.
@@ -322,6 +340,29 @@ impl Gpu {
         }
         // Debug builds of egui panic on a delta dropped uncleared.
         textures.clear();
+    }
+
+    /// Offscreen render PNG (Render button). Blocks until the
+    /// GPU readback finishes; the editor sets status around it.
+    pub fn render_png(
+        &mut self,
+        camera: &OrbitCamera,
+        scene: &FrameScene,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, String> {
+        self.renderer
+            .render_png(&self.queue, camera, scene, width, height)
+    }
+
+    /// 512x512 thumbnail PNG for gallery publish (Phase 3B).
+    pub fn render_thumbnail_png(
+        &mut self,
+        camera: &OrbitCamera,
+        scene: &FrameScene,
+    ) -> Result<Vec<u8>, String> {
+        self.renderer
+            .render_thumbnail_png(&self.queue, camera, scene)
     }
 
     /// Creates or resizes the offscreen viewport target to the

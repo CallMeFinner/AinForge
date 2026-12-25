@@ -51,6 +51,7 @@ dependencies = [
 name = "ainforge"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "egui",
  "egui-wgpu",
  "egui-winit",
@@ -779,9 +780,12 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 name = "forge-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "glam",
+ "png",
  "serde",
  "serde_json",
+ "zune-jpeg",
 ]
 
 [[package]]

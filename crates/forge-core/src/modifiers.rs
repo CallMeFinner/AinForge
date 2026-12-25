@@ -5,7 +5,7 @@
 //!
 //! Evaluation is pure: `evaluate(base, stack)` folds each enabled
 //! modifier over the mesh in stack order and never touches the
-//! base. Disabled modifiers are skipped, as in Blender's
+//! base. Disabled modifiers are skipped, as in the reference editor's
 //! viewport toggle.
 
 use std::collections::{HashMap, HashSet};
@@ -76,9 +76,9 @@ pub enum ModifierKind {
     /// vertices to their own side of the plane so geometry cannot
     /// cross it; this flattens crossing parts against the plane
     /// rather than cutting new intersection vertices (documented
-    /// approximation of Blender's bisect clip).
+    /// approximation of the reference editor's bisect clip).
     Mirror { axis: Axis, merge: bool, clip: bool },
-    /// `count` total copies including the original (Blender's
+    /// `count` total copies including the original (the reference editor's
     /// count), each shifted by `offset` local units from the
     /// previous. The offset is absolute, not relative to bounds.
     Array { count: u32, offset: Vec3 },
@@ -232,6 +232,15 @@ fn mirror(mesh: &EditMesh, axis: Axis, merge: bool, clip: bool) -> EditMesh {
             .map(|face| face.iter().rev().map(|&v| v + offset).collect()),
     );
     let mut result = EditMesh::new(vertices, faces);
+    if !mesh.face_materials.is_empty() {
+        // Mirrored copies keep the original face's slot.
+        result.face_materials = mesh
+            .face_materials
+            .iter()
+            .chain(mesh.face_materials.iter())
+            .copied()
+            .collect();
+    }
     if merge {
         weld_coincident(&mut result);
         // Drop faces flat in the mirror plane (both copies): they
@@ -244,7 +253,20 @@ fn mirror(mesh: &EditMesh, axis: Axis, merge: bool, clip: bool) -> EditMesh {
                 .all(|&v| axis.component(vertices[v as usize]).abs() < 1e-6)
         };
         if result.faces.iter().any(|face| !in_plane(face)) {
-            result.faces.retain(|face| !in_plane(face));
+            if result.face_materials.is_empty() {
+                result.faces.retain(|face| !in_plane(face));
+            } else {
+                let mut kept_faces = Vec::new();
+                let mut kept_materials = Vec::new();
+                for (face, slot) in result.faces.drain(..).zip(result.face_materials.drain(..)) {
+                    if !in_plane(&face) {
+                        kept_faces.push(face);
+                        kept_materials.push(slot);
+                    }
+                }
+                result.faces = kept_faces;
+                result.face_materials = kept_materials;
+            }
         }
     }
     result
@@ -261,7 +283,8 @@ fn weld_coincident(mesh: &mut EditMesh) {
         .collect();
     let vertices = welder.vertices;
     let mut faces = Vec::new();
-    for face in &mesh.faces {
+    let mut materials = Vec::new();
+    for (index, face) in mesh.faces.iter().enumerate() {
         let mut mapped: Vec<u32> = face.iter().map(|&v| remap[v as usize]).collect();
         mapped.dedup();
         if mapped.len() > 1 && mapped.first() == mapped.last() {
@@ -269,10 +292,14 @@ fn weld_coincident(mesh: &mut EditMesh) {
         }
         if mapped.len() >= 3 && mapped.iter().collect::<HashSet<_>>().len() == mapped.len() {
             faces.push(mapped);
+            materials.push(mesh.face_material(index));
         }
     }
     mesh.vertices = vertices;
     mesh.faces = faces;
+    if !mesh.face_materials.is_empty() {
+        mesh.face_materials = materials;
+    }
 }
 
 fn array(mesh: &EditMesh, count: u32, offset: Vec3) -> EditMesh {
@@ -288,7 +315,17 @@ fn array(mesh: &EditMesh, count: u32, offset: Vec3) -> EditMesh {
                 .map(|face| face.iter().map(|&v| v + base).collect()),
         );
     }
-    EditMesh::new(vertices, faces)
+    let mut result = EditMesh::new(vertices, faces);
+    if !mesh.face_materials.is_empty() {
+        result.face_materials = mesh
+            .face_materials
+            .iter()
+            .cycle()
+            .take(mesh.face_materials.len() * count as usize)
+            .copied()
+            .collect();
+    }
+    result
 }
 
 /// One Catmull-Clark level. Face points are centroids, edge
@@ -300,7 +337,7 @@ fn array(mesh: &EditMesh, count: u32, offset: Vec3) -> EditMesh {
 /// edges use `(6V + b1 + b2) / 8`; other boundary vertices stay.
 /// Every face becomes one quad per corner, so triangles and
 /// n-gons subdivide too (a triangle becomes 3 quads). Like
-/// Blender's, this smooths and slightly shrinks the shape; it is
+/// the reference editor's, this smooths and slightly shrinks the shape; it is
 /// not a shape-preserving split.
 fn subdivide(mesh: &EditMesh) -> EditMesh {
     let face_points: Vec<Vec3> = (0..mesh.faces.len())
@@ -376,6 +413,7 @@ fn subdivide(mesh: &EditMesh) -> EditMesh {
     // One quad per original corner: vertex point, next edge
     // point, face point, previous edge point.
     let mut faces = Vec::new();
+    let mut materials = Vec::new();
     for (index, face) in mesh.faces.iter().enumerate() {
         for i in 0..face.len() {
             let vertex = face[i];
@@ -388,9 +426,15 @@ fn subdivide(mesh: &EditMesh) -> EditMesh {
                 face_point_base + index as u32,
                 edge_point[&key(previous, vertex)],
             ]);
+            // Child quads inherit the parent face's slot.
+            materials.push(mesh.face_material(index));
         }
     }
-    EditMesh::new(vertices, faces)
+    let mut result = EditMesh::new(vertices, faces);
+    if !mesh.face_materials.is_empty() {
+        result.face_materials = materials;
+    }
+    result
 }
 
 fn solidify(mesh: &EditMesh, thickness: f32) -> EditMesh {
@@ -418,10 +462,29 @@ fn solidify(mesh: &EditMesh, thickness: f32) -> EditMesh {
             .iter()
             .map(|face| face.iter().rev().copied().collect()),
     );
+    // Rim walls inherit the slot of the face owning the
+    // boundary edge.
+    let mut materials: Vec<u16> = (0..mesh.faces.len())
+        .map(|face| mesh.face_material(face))
+        .collect();
+    materials.extend(materials.clone());
     for (a, b) in mesh.boundary_edges() {
         faces.push(vec![a, b, b + offset, a + offset]);
+        let slot = mesh
+            .faces
+            .iter()
+            .position(|face| {
+                (0..face.len()).any(|i| face[i] == a && face[(i + 1) % face.len()] == b)
+            })
+            .map(|face| mesh.face_material(face))
+            .unwrap_or(0);
+        materials.push(slot);
     }
-    EditMesh::new(vertices, faces)
+    let mut result = EditMesh::new(vertices, faces);
+    if !mesh.face_materials.is_empty() {
+        result.face_materials = materials;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -595,5 +658,30 @@ mod tests {
         assert_eq!(result.faces.len(), 12);
         assert!(result.is_closed_manifold());
         assert_eq!(result.bounds().unwrap().1.z, 1.25);
+    }
+    #[test]
+    fn modifiers_carry_face_materials() {
+        let mut mesh = cube();
+        mesh.assign_face_material(&[0, 1], 1).expect("assign");
+        for modifier in [
+            Modifier::mirror(Axis::X),
+            Modifier::array(3, Vec3::new(2.5, 0.0, 0.0)),
+            Modifier::subdivide(1),
+            Modifier::solidify(0.1),
+        ] {
+            let result = evaluate(&mesh, &[modifier]).expect("evaluate");
+            assert_eq!(
+                result.face_materials.len(),
+                result.faces.len(),
+                "{} keeps slots aligned",
+                modifier.kind.label()
+            );
+            assert!(
+                result.face_materials.contains(&1),
+                "{} keeps slot 1 faces",
+                modifier.kind.label()
+            );
+            result.validate().expect("valid");
+        }
     }
 }

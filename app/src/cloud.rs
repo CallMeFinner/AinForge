@@ -40,6 +40,14 @@ pub const DISCORD_CLIENT_ID: &str = "1017696251510272060";
 /// they bite. The server is still the authority (403/413).
 pub const MAX_CLOUD_PROJECTS: usize = 50;
 pub const MAX_CLOUD_PROJECT_BYTES: usize = 1024 * 1024; // 1 MiB
+/// Gallery caps, mirroring server/src/handler.js. The server is
+/// still the authority; the app checks first so publish fails
+/// with a plain reason instead of a round trip.
+pub const MAX_GALLERY_ITEMS_PER_USER: usize = 20;
+pub const MAX_GALLERY_PUBLISHES_PER_DAY: usize = 5;
+pub const MAX_GALLERY_THUMBNAIL_BYTES: usize = 256 * 1024;
+pub const MAX_GALLERY_PAYLOAD_BYTES: usize = 512 * 1024;
+pub const GALLERY_PAGE_LIMIT: usize = 20;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Whole-request ceiling. Generous for a 1 MiB upload on a slow
@@ -118,6 +126,80 @@ pub struct DownloadedProject {
     pub id: String,
     pub name: String,
     pub data: String,
+}
+
+/// Public gallery creator. Username/avatar only — the server
+/// never exposes email, and there are no direct messages.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct GalleryCreator {
+    #[serde(deserialize_with = "flex_string")]
+    pub id: String,
+    pub username: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+}
+
+/// One public gallery model. The thumbnail arrives inline as
+/// base64 PNG in the summary; it is decoded on the background
+/// thread (one at a time, so decode work is capped) and only
+/// the pixels are kept. `None` thumbnail = missing/damaged
+/// image; the UI draws a placeholder, the item still works.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalleryItem {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    /// "aforge" or "glb".
+    pub format: String,
+    pub payload_size: u64,
+    pub status: String,
+    pub creator: GalleryCreator,
+    pub like_count: u64,
+    pub liked_by_me: bool,
+    pub following_creator: bool,
+    /// Epoch seconds as text (server shape).
+    pub created_at: String,
+    pub thumbnail: Option<AvatarImage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalleryPage {
+    pub items: Vec<GalleryItem>,
+    pub total: u64,
+    pub limit: u64,
+    pub offset: u64,
+}
+
+/// Downloaded gallery payload. `.aforge` arrives as JSON text
+/// ready for `forge_core::project::load_json`; GLB arrives as
+/// bytes the app can save but not import yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GalleryDownload {
+    pub id: String,
+    pub format: String,
+    pub payload: Option<String>,
+    pub glb_bytes: Option<Vec<u8>>,
+    pub payload_size: u64,
+}
+
+/// One open moderation report (admin queue only).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AdminReport {
+    #[serde(deserialize_with = "flex_string")]
+    pub id: String,
+    #[serde(deserialize_with = "flex_string")]
+    pub item_id: String,
+    #[serde(default)]
+    pub item_title: String,
+    #[serde(default)]
+    pub item_status: String,
+    pub creator: GalleryCreator,
+    pub reporter: GalleryCreator,
+    pub reason: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, deserialize_with = "flex_string_opt")]
+    pub created_at: String,
 }
 
 /// Plain-language cloud failure. The UI shows `Display` as-is;
@@ -206,6 +288,14 @@ fn url_for(path: &str) -> String {
 /// segment, so an id can never escape into another route.
 fn project_path(id: &str) -> String {
     format!("/api/projects/{}", encode_segment(id))
+}
+
+fn gallery_path(id: &str) -> String {
+    format!("/api/gallery/{}", encode_segment(id))
+}
+
+fn user_action_path(id: &str, action: &str) -> String {
+    format!("/api/users/{}/{action}", encode_segment(id))
 }
 
 fn encode_segment(segment: &str) -> String {
@@ -375,6 +465,234 @@ fn parse_created_id(body: &str) -> Result<String, CloudError> {
 
 fn bad_response(message: &str) -> CloudError {
     CloudError::BadResponse(message.to_string())
+}
+
+#[derive(Deserialize)]
+struct RawGalleryItem {
+    #[serde(deserialize_with = "flex_string")]
+    id: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    thumbnail_png_base64: Option<String>,
+    format: String,
+    #[serde(default)]
+    payload_size: u64,
+    #[serde(default)]
+    status: String,
+    creator: GalleryCreator,
+    #[serde(default)]
+    like_count: u64,
+    #[serde(default)]
+    liked_by_me: bool,
+    #[serde(default)]
+    following_creator: bool,
+    #[serde(default, deserialize_with = "flex_string_opt")]
+    created_at: String,
+}
+
+impl RawGalleryItem {
+    fn into_item(self) -> GalleryItem {
+        // Decode here, on the background thread that fetched
+        // the page: sequential, capped by the byte/dimension
+        // limits in avatar::decode_png, never on the UI thread.
+        let thumbnail = self.thumbnail_png_base64.as_deref().and_then(|text| {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text)
+                .ok()?;
+            if bytes.len() > MAX_GALLERY_THUMBNAIL_BYTES {
+                return None;
+            }
+            avatar::decode_png(&bytes).ok()
+        });
+        GalleryItem {
+            id: self.id,
+            title: self.title,
+            description: self.description,
+            format: self.format,
+            payload_size: self.payload_size,
+            status: self.status,
+            creator: self.creator,
+            like_count: self.like_count,
+            liked_by_me: self.liked_by_me,
+            following_creator: self.following_creator,
+            created_at: self.created_at,
+            thumbnail,
+        }
+    }
+}
+
+fn parse_gallery_page(body: &str) -> Result<GalleryPage, CloudError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        items: Vec<RawGalleryItem>,
+        #[serde(default)]
+        total: u64,
+        #[serde(default)]
+        limit: u64,
+        #[serde(default)]
+        offset: u64,
+    }
+    let raw: Raw = serde_json::from_str(body)
+        .map_err(|_| bad_response("The server sent an unexpected gallery reply."))?;
+    Ok(GalleryPage {
+        items: raw
+            .items
+            .into_iter()
+            .map(RawGalleryItem::into_item)
+            .collect(),
+        total: raw.total,
+        limit: raw.limit,
+        offset: raw.offset,
+    })
+}
+
+fn parse_gallery_item(body: &str) -> Result<GalleryItem, CloudError> {
+    serde_json::from_str::<RawGalleryItem>(body)
+        .map(RawGalleryItem::into_item)
+        .map_err(|_| bad_response("The server sent an unexpected gallery reply."))
+}
+
+fn parse_gallery_download(body: &str) -> Result<GalleryDownload, CloudError> {
+    use base64::Engine as _;
+    #[derive(Deserialize)]
+    struct Raw {
+        #[serde(deserialize_with = "flex_string")]
+        id: String,
+        format: String,
+        #[serde(default)]
+        payload: Option<String>,
+        #[serde(default)]
+        payload_base64: Option<String>,
+        #[serde(default)]
+        payload_size: u64,
+    }
+    let raw: Raw = serde_json::from_str(body)
+        .map_err(|_| bad_response("The server sent an unexpected download reply."))?;
+    let decoded = raw.payload_base64.as_deref().and_then(|text| {
+        base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .ok()
+            .filter(|bytes| bytes.len() <= MAX_GALLERY_PAYLOAD_BYTES)
+    });
+    match raw.format.as_str() {
+        "aforge" => {
+            let payload = raw
+                .payload
+                .filter(|text| text.len() <= MAX_GALLERY_PAYLOAD_BYTES)
+                .or_else(|| decoded.and_then(|bytes| String::from_utf8(bytes).ok()));
+            match payload {
+                Some(payload) => Ok(GalleryDownload {
+                    id: raw.id,
+                    format: raw.format,
+                    payload: Some(payload),
+                    glb_bytes: None,
+                    payload_size: raw.payload_size,
+                }),
+                None => Err(bad_response("The downloaded model was damaged.")),
+            }
+        }
+        "glb" => match decoded {
+            Some(bytes) => Ok(GalleryDownload {
+                id: raw.id,
+                format: raw.format,
+                payload: None,
+                glb_bytes: Some(bytes),
+                payload_size: raw.payload_size,
+            }),
+            None => Err(bad_response("The downloaded model was damaged.")),
+        },
+        _ => Err(bad_response("That gallery format is not supported yet.")),
+    }
+}
+
+fn parse_admin_reports(body: &str) -> Result<Vec<AdminReport>, CloudError> {
+    #[derive(Deserialize)]
+    struct Raw {
+        reports: Vec<AdminReport>,
+    }
+    serde_json::from_str::<Raw>(body)
+        .map(|raw| raw.reports)
+        .map_err(|_| bad_response("The server sent an unexpected moderation reply."))
+}
+
+fn server_error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        })
+        .filter(|text| !text.trim().is_empty() && text.len() <= 80)
+}
+
+/// Gallery failures in plain words. Known server codes get
+/// exact wording with the real caps; anything else shows the
+/// server's own error text, so "not deployed yet" is never
+/// claimed when the server actually said something else.
+/// `context` is "publish" / "report" for the daily-limit text.
+fn map_gallery_error(status: u16, body: &str, context: &str) -> CloudError {
+    if status == 401 {
+        return CloudError::Unauthorized;
+    }
+    let code = server_error_code(body).unwrap_or_default();
+    let message = match code.as_str() {
+        "quota_exceeded" => format!(
+ "Gallery full: max {MAX_GALLERY_ITEMS_PER_USER} published models per account. Delete one of yours, then publish again."
+        ),
+        "rate_limited" if context == "report" => {
+            "Daily report limit reached (10 per day). Try again tomorrow.".to_string()
+        }
+        "rate_limited" => format!(
+ "Daily publish limit reached ({MAX_GALLERY_PUBLISHES_PER_DAY} per day). Try again tomorrow."
+        ),
+        "thumbnail_too_large" => format!(
+            "Thumbnail is over {} KiB — publish stopped before upload.",
+            MAX_GALLERY_THUMBNAIL_BYTES / 1024
+        ),
+        "payload_too_large" => format!(
+ "Project is over {} KiB — too large to publish. Embedded textures count toward the limit.",
+            MAX_GALLERY_PAYLOAD_BYTES / 1024
+        ),
+        "invalid_title" => "Title must be 1-80 characters.".to_string(),
+        "invalid_description" => "Description must be 500 characters or less.".to_string(),
+        "invalid_reason" => "Report reason must be 1-500 characters.".to_string(),
+        "invalid_thumbnail" | "invalid_base64" => {
+            "The thumbnail image was rejected by the server.".to_string()
+        }
+        "invalid_payload" | "invalid_format" | "invalid_body" => {
+            "The project file was rejected by the server.".to_string()
+        }
+        "already_reported" => "You already reported this model.".to_string(),
+        "own_item" => "You cannot report your own model.".to_string(),
+        "self_follow" => "You cannot follow yourself.".to_string(),
+        "self_block" => "You cannot block yourself.".to_string(),
+        "blocked" => "You blocked this creator. Unblock is not in the app yet.".to_string(),
+        "forbidden" => "Not allowed for your account.".to_string(),
+        "already_removed" => "That model was already removed.".to_string(),
+        "not_found" => "Not found (server said: not_found). The model may have been removed, its creator blocked, or the gallery server is not deployed yet."
+            .to_string(),
+        _ if status == 404 => format!(
+            "Gallery not found (HTTP 404{}). The gallery server may not be deployed yet.",
+            if code.is_empty() {
+                String::new()
+            } else {
+                format!(", server said: {code}")
+            }
+        ),
+        _ if (500..=599).contains(&status) => {
+            "The AinForge server had a problem. Try again in a bit.".to_string()
+        }
+        _ if !code.is_empty() => {
+            format!("Gallery request failed (HTTP {status}, server said: {code}).")
+        }
+        _ => format!("Gallery request failed (HTTP {status})."),
+    };
+    CloudError::Http { status, message }
 }
 
 /// HTTP status + body to a plain message. Quota statuses get
@@ -646,6 +964,208 @@ impl Client {
         Ok(parse_project(&body).ok())
     }
 
+    /// Gallery request that must succeed; failures use the
+    /// gallery wording (caps, daily limits, server text).
+    fn gallery_ok(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+        context: &str,
+    ) -> Result<String, CloudError> {
+        let (status, text) = self.request(method, path, token, body)?;
+        if (200..300).contains(&status) {
+            Ok(text)
+        } else {
+            Err(map_gallery_error(status, &text, context))
+        }
+    }
+
+    fn gallery_list(
+        &self,
+        token: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<GalleryPage, CloudError> {
+        let body = self.gallery_ok(
+            "GET",
+            &format!("/api/gallery?limit={limit}&offset={offset}"),
+            token,
+            None,
+            "",
+        )?;
+        parse_gallery_page(&body)
+    }
+
+    fn gallery_get(&self, token: Option<&str>, id: &str) -> Result<GalleryItem, CloudError> {
+        let body = self.gallery_ok("GET", &gallery_path(id), token, None, "")?;
+        parse_gallery_item(&body)
+    }
+
+    fn gallery_publish(
+        &self,
+        token: &str,
+        title: &str,
+        description: &str,
+        thumbnail_png: &[u8],
+        payload: &str,
+    ) -> Result<GalleryItem, CloudError> {
+        use base64::Engine as _;
+        let body = self.gallery_ok(
+            "POST",
+            "/api/gallery",
+            Some(token),
+            Some(serde_json::json!({
+                "title": title,
+                "description": description,
+                "thumbnail_png_base64":
+                    base64::engine::general_purpose::STANDARD.encode(thumbnail_png),
+                "format": "aforge",
+                "payload": payload,
+            })),
+            "publish",
+        )?;
+        parse_gallery_item(&body)
+    }
+
+    fn gallery_download(
+        &self,
+        token: Option<&str>,
+        id: &str,
+    ) -> Result<GalleryDownload, CloudError> {
+        let body = self.gallery_ok(
+            "GET",
+            &format!("{}/download", gallery_path(id)),
+            token,
+            None,
+            "",
+        )?;
+        parse_gallery_download(&body)
+    }
+
+    fn gallery_delete(&self, token: &str, id: &str) -> Result<(), CloudError> {
+        self.gallery_ok("DELETE", &gallery_path(id), Some(token), None, "")?;
+        Ok(())
+    }
+
+    fn gallery_like(&self, token: &str, id: &str, liked: bool) -> Result<(bool, u64), CloudError> {
+        let body = self.gallery_ok(
+            if liked { "POST" } else { "DELETE" },
+            &format!("{}/like", gallery_path(id)),
+            Some(token),
+            None,
+            "",
+        )?;
+        #[derive(Deserialize)]
+        struct Raw {
+            liked: bool,
+            #[serde(default)]
+            like_count: u64,
+        }
+        serde_json::from_str::<Raw>(&body)
+            .map(|raw| (raw.liked, raw.like_count))
+            .map_err(|_| bad_response("The server sent an unexpected like reply."))
+    }
+
+    fn gallery_report(&self, token: &str, id: &str, reason: &str) -> Result<(), CloudError> {
+        self.gallery_ok(
+            "POST",
+            &format!("{}/report", gallery_path(id)),
+            Some(token),
+            Some(serde_json::json!({ "reason": reason })),
+            "report",
+        )?;
+        Ok(())
+    }
+
+    fn user_follow(
+        &self,
+        token: &str,
+        user_id: &str,
+        following: bool,
+    ) -> Result<(bool, u64), CloudError> {
+        let body = self.gallery_ok(
+            if following { "POST" } else { "DELETE" },
+            &user_action_path(user_id, "follow"),
+            Some(token),
+            None,
+            "",
+        )?;
+        #[derive(Deserialize)]
+        struct Raw {
+            following: bool,
+            #[serde(default)]
+            follower_count: u64,
+        }
+        serde_json::from_str::<Raw>(&body)
+            .map(|raw| (raw.following, raw.follower_count))
+            .map_err(|_| bad_response("The server sent an unexpected follow reply."))
+    }
+
+    fn user_block(&self, token: &str, user_id: &str, blocked: bool) -> Result<bool, CloudError> {
+        let body = self.gallery_ok(
+            if blocked { "POST" } else { "DELETE" },
+            &user_action_path(user_id, "block"),
+            Some(token),
+            None,
+            "",
+        )?;
+        #[derive(Deserialize)]
+        struct Raw {
+            blocked: bool,
+        }
+        serde_json::from_str::<Raw>(&body)
+            .map(|raw| raw.blocked)
+            .map_err(|_| bad_response("The server sent an unexpected block reply."))
+    }
+
+    fn admin_reports(&self, token: &str) -> Result<Vec<AdminReport>, CloudError> {
+        let body = self.gallery_ok(
+            "GET",
+            "/api/admin/reports?limit=50&offset=0",
+            Some(token),
+            None,
+            "",
+        )?;
+        parse_admin_reports(&body)
+    }
+
+    /// Hide / unhide / remove; returns the item's new status.
+    fn admin_moderate(
+        &self,
+        token: &str,
+        item_id: &str,
+        action: &str,
+    ) -> Result<String, CloudError> {
+        let body = self.gallery_ok(
+            "POST",
+            &format!("/api/admin/gallery/{}/{action}", encode_segment(item_id)),
+            Some(token),
+            None,
+            "",
+        )?;
+        #[derive(Deserialize)]
+        struct Raw {
+            #[serde(default)]
+            status: String,
+        }
+        serde_json::from_str::<Raw>(&body)
+            .map(|raw| raw.status)
+            .map_err(|_| bad_response("The server sent an unexpected moderation reply."))
+    }
+
+    fn admin_dismiss(&self, token: &str, report_id: &str) -> Result<(), CloudError> {
+        self.gallery_ok(
+            "POST",
+            &format!("/api/admin/reports/{}/dismiss", encode_segment(report_id)),
+            Some(token),
+            None,
+            "",
+        )?;
+        Ok(())
+    }
+
     /// Downloads the public Discord avatar PNG. No auth header:
     /// the CDN URL is public, and the session token must never
     /// leave for a third-party origin. Size-capped like every
@@ -759,6 +1279,47 @@ pub enum CloudEvent {
     Restored {
         id: String,
         result: Result<Option<DownloadedProject>, CloudError>,
+    },
+
+    /// Gallery page; `append` = Load more (keep shown items).
+    GalleryPage {
+        append: bool,
+        result: Result<Box<GalleryPage>, CloudError>,
+    },
+    GalleryDetail(Result<Box<GalleryItem>, CloudError>),
+    GalleryPublished(Result<Box<GalleryItem>, CloudError>),
+    GalleryDownloaded {
+        title: String,
+        result: Result<Box<GalleryDownload>, CloudError>,
+    },
+    GalleryDeleted {
+        id: String,
+        result: Result<(), CloudError>,
+    },
+    GalleryLiked {
+        id: String,
+        result: Result<(bool, u64), CloudError>,
+    },
+    GalleryReported(Result<(), CloudError>),
+    UserFollowed {
+        user_id: String,
+        result: Result<(bool, u64), CloudError>,
+    },
+    UserBlocked {
+        user_id: String,
+        result: Result<bool, CloudError>,
+    },
+    /// Moderation queue probe: Ok only for the admin account,
+    /// 403 for everyone else (the UI then hides the section).
+    AdminReports(Result<Vec<AdminReport>, CloudError>),
+    AdminModerated {
+        item_id: String,
+        action: String,
+        result: Result<String, CloudError>,
+    },
+    AdminDismissed {
+        report_id: String,
+        result: Result<(), CloudError>,
     },
     /// Discord avatar image for `key` (see `avatar::avatar_key`),
     /// from cache or CDN. `None` = unavailable; the UI keeps the
@@ -1021,6 +1582,111 @@ impl CloudService {
         });
     }
 
+    // -- gallery (Phase 3B) --------------------------------------
+    // Reads take an optional token: browse/download work
+    // signed out; a token adds liked/following state and
+    // applies blocks. The token only ever goes to BASE_URL
+    // (Client::request builds every URL from it).
+
+    pub fn gallery_list(&self, token: Option<String>, offset: usize, append: bool) {
+        self.spawn(move |client, sender| {
+            let result = client
+                .gallery_list(token.as_deref(), GALLERY_PAGE_LIMIT, offset)
+                .map(Box::new);
+            let _ = sender.send(CloudEvent::GalleryPage { append, result });
+        });
+    }
+
+    pub fn gallery_detail(&self, token: Option<String>, id: String) {
+        self.spawn(move |client, sender| {
+            let result = client.gallery_get(token.as_deref(), &id).map(Box::new);
+            let _ = sender.send(CloudEvent::GalleryDetail(result));
+        });
+    }
+
+    pub fn gallery_publish(
+        &self,
+        token: String,
+        title: String,
+        description: String,
+        thumbnail_png: Vec<u8>,
+        payload: String,
+    ) {
+        self.spawn(move |client, sender| {
+            let result = client
+                .gallery_publish(&token, &title, &description, &thumbnail_png, &payload)
+                .map(Box::new);
+            let _ = sender.send(CloudEvent::GalleryPublished(result));
+        });
+    }
+
+    pub fn gallery_download(&self, token: Option<String>, id: String, title: String) {
+        self.spawn(move |client, sender| {
+            let result = client.gallery_download(token.as_deref(), &id).map(Box::new);
+            let _ = sender.send(CloudEvent::GalleryDownloaded { title, result });
+        });
+    }
+
+    pub fn gallery_delete(&self, token: String, id: String) {
+        self.spawn(move |client, sender| {
+            let result = client.gallery_delete(&token, &id);
+            let _ = sender.send(CloudEvent::GalleryDeleted { id, result });
+        });
+    }
+
+    pub fn gallery_like(&self, token: String, id: String, liked: bool) {
+        self.spawn(move |client, sender| {
+            let result = client.gallery_like(&token, &id, liked);
+            let _ = sender.send(CloudEvent::GalleryLiked { id, result });
+        });
+    }
+
+    pub fn gallery_report(&self, token: String, id: String, reason: String) {
+        self.spawn(move |client, sender| {
+            let result = client.gallery_report(&token, &id, &reason);
+            let _ = sender.send(CloudEvent::GalleryReported(result));
+        });
+    }
+
+    pub fn user_follow(&self, token: String, user_id: String, following: bool) {
+        self.spawn(move |client, sender| {
+            let result = client.user_follow(&token, &user_id, following);
+            let _ = sender.send(CloudEvent::UserFollowed { user_id, result });
+        });
+    }
+
+    pub fn user_block(&self, token: String, user_id: String, blocked: bool) {
+        self.spawn(move |client, sender| {
+            let result = client.user_block(&token, &user_id, blocked);
+            let _ = sender.send(CloudEvent::UserBlocked { user_id, result });
+        });
+    }
+
+    pub fn admin_reports(&self, token: String) {
+        self.spawn(move |client, sender| {
+            let result = client.admin_reports(&token);
+            let _ = sender.send(CloudEvent::AdminReports(result));
+        });
+    }
+
+    pub fn admin_moderate(&self, token: String, item_id: String, action: String) {
+        self.spawn(move |client, sender| {
+            let result = client.admin_moderate(&token, &item_id, &action);
+            let _ = sender.send(CloudEvent::AdminModerated {
+                item_id,
+                action,
+                result,
+            });
+        });
+    }
+
+    pub fn admin_dismiss(&self, token: String, report_id: String) {
+        self.spawn(move |client, sender| {
+            let result = client.admin_dismiss(&token, &report_id);
+            let _ = sender.send(CloudEvent::AdminDismissed { report_id, result });
+        });
+    }
+
     /// Loads the signed-in user's Discord avatar: decoded from
     /// the on-disk cache when present (relaunch shows it with
     /// no download), otherwise fetched from the CDN, validated
@@ -1198,6 +1864,104 @@ mod tests {
             .to_string()
             .contains("server had a problem"));
         assert!(map_http_error(418, "{}").to_string().contains("418"));
+    }
+
+    #[test]
+    fn gallery_shapes_parse_and_thumbnail_decodes() {
+        // 2x2 RGBA PNG (same fixture as avatar tests).
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAE0lEQVR4nGP4z8DwHwyBNAg0AABJSQl4KKDbdwAAAABJRU5ErkJggg==";
+        let page = parse_gallery_page(&format!(
+            r#"{{"items":[{{"id":"m1","title":"Cube","description":"hi",
+                "thumbnail_png_base64":"{png}","thumbnail_size":68,
+                "format":"aforge","payload_size":123,"status":"visible",
+                "creator":{{"id":"42","username":"kaizen","avatar":null}},
+                "like_count":3,"liked_by_me":true,"following_creator":false,
+                "created_at":1766707200}}],"total":1,"limit":20,"offset":0}}"#
+        ))
+        .unwrap();
+        assert_eq!(page.total, 1);
+        let item = &page.items[0];
+        assert_eq!(item.creator.username, "kaizen");
+        assert_eq!(item.like_count, 3);
+        assert!(item.liked_by_me);
+        assert_eq!(item.created_at, "1766707200");
+        let thumb = item.thumbnail.as_ref().expect("thumbnail decoded");
+        assert_eq!((thumb.width, thumb.height), (2, 2));
+
+        // Damaged thumbnail: item survives, placeholder shows.
+        let item = parse_gallery_item(
+            r#"{"id":"m2","title":"Bad","thumbnail_png_base64":"!!!","format":"glb",
+                "creator":{"id":7,"username":"x"}}"#,
+        )
+        .unwrap();
+        assert!(item.thumbnail.is_none());
+        assert_eq!(item.creator.id, "7");
+        assert!(parse_gallery_page("{}").is_err());
+    }
+
+    #[test]
+    fn gallery_download_parses_aforge_and_glb() {
+        use base64::Engine as _;
+        let download = parse_gallery_download(
+            r#"{"id":"m1","format":"aforge","payload":"{\"format\":\"ainforge/1\"}",
+                "payload_base64":"e30=","payload_size":22}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            download.payload.as_deref(),
+            Some(r#"{"format":"ainforge/1"}"#)
+        );
+        assert!(download.glb_bytes.is_none());
+
+        let glb = base64::engine::general_purpose::STANDARD.encode(b"glTF\x02\x00\x00\x00");
+        let download = parse_gallery_download(&format!(
+            r#"{{"id":"m2","format":"glb","payload_base64":"{glb}","payload_size":8}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            download.glb_bytes.as_deref(),
+            Some(&b"glTF\x02\x00\x00\x00"[..])
+        );
+        assert!(parse_gallery_download(r#"{"id":"m3","format":"obj"}"#).is_err());
+        assert!(parse_gallery_download(r#"{"id":"m3","format":"aforge"}"#).is_err());
+    }
+
+    #[test]
+    fn admin_reports_parse() {
+        let reports = parse_admin_reports(
+            r#"{"reports":[{"id":"r1","item_id":"m1","item_title":"Cube",
+                "item_status":"visible",
+                "creator":{"id":"42","username":"kaizen"},
+                "reporter":{"id":"43","username":"other"},
+                "reason":"spam","status":"open","created_at":1766707200}],
+                "total":1,"limit":50,"offset":0}"#,
+        )
+        .unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].reason, "spam");
+        assert_eq!(reports[0].creator.username, "kaizen");
+    }
+
+    #[test]
+    fn gallery_errors_are_plain_and_show_server_text() {
+        let quota = map_gallery_error(403, r#"{"error":"quota_exceeded"}"#, "publish").to_string();
+        assert!(quota.contains("20 published"), "{quota}");
+        let daily = map_gallery_error(429, r#"{"error":"rate_limited"}"#, "publish").to_string();
+        assert!(daily.contains("5 per day"), "{daily}");
+        let reports = map_gallery_error(429, r#"{"error":"rate_limited"}"#, "report").to_string();
+        assert!(reports.contains("10 per day"), "{reports}");
+        let big = map_gallery_error(413, r#"{"error":"payload_too_large"}"#, "publish").to_string();
+        assert!(big.contains("512 KiB"), "{big}");
+        // 404 shows the server code and only suggests the
+        // not-deployed possibility.
+        let missing = map_gallery_error(404, r#"{"error":"not_found"}"#, "").to_string();
+        assert!(missing.contains("server said: not_found"), "{missing}");
+        assert!(missing.contains("not deployed yet"), "{missing}");
+        let unknown = map_gallery_error(400, r#"{"error":"weird_code"}"#, "").to_string();
+        assert!(unknown.contains("weird_code"), "{unknown}");
+        assert_eq!(map_gallery_error(401, "{}", ""), CloudError::Unauthorized);
+        assert_eq!(gallery_path("a/b"), "/api/gallery/a%2Fb");
+        assert_eq!(user_action_path("42", "follow"), "/api/users/42/follow");
     }
 
     #[test]

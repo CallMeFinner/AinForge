@@ -153,5 +153,240 @@ export function createD1Store(db) {
         projectId, version, userId,
       );
     },
+
+    // --- gallery ---
+    async createGalleryItem(row) {
+      await run(
+        `INSERT INTO gallery_items
+           (id, creator_id, creator_username, creator_avatar, title, description,
+            thumbnail_png_base64, thumbnail_size, payload_format, payload_base64,
+            payload_size, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'visible', ?, ?)`,
+        row.id, row.creator_id, row.creator_username, row.creator_avatar,
+        row.title, row.description, row.thumbnail_png_base64, row.thumbnail_size,
+        row.payload_format, row.payload_base64, row.payload_size,
+        row.created_at, row.updated_at,
+      );
+    },
+    async countGalleryItemsByUser(userId) {
+      const row = await first(
+        "SELECT COUNT(*) AS n FROM gallery_items WHERE creator_id = ? AND status != 'removed'",
+        userId,
+      );
+      return row?.n ?? 0;
+    },
+    async countGalleryItemsSince(userId, since) {
+      const row = await first(
+        "SELECT COUNT(*) AS n FROM gallery_items WHERE creator_id = ? AND created_at >= ?",
+        userId, since,
+      );
+      return row?.n ?? 0;
+    },
+    async listGallery(viewerId, limit, offset) {
+      // Visible items only, minus creators the viewer blocked. rowid breaks
+      // same-second ties in insertion order (newest publish first).
+      const where = `g.status = 'visible'
+        AND (? IS NULL OR NOT EXISTS (
+          SELECT 1 FROM blocks b
+           WHERE b.blocker_id = ? AND b.blocked_id = g.creator_id))`;
+      const [rows, count] = await Promise.all([
+        all(
+          `SELECT ${GALLERY_SUMMARY_COLUMNS}, ${galleryAggregates()}
+             FROM gallery_items g WHERE ${where}
+            ORDER BY g.created_at DESC, g.rowid DESC LIMIT ? OFFSET ?`,
+          viewerId, viewerId, viewerId, viewerId, limit, offset,
+        ),
+        first(
+          `SELECT COUNT(*) AS n FROM gallery_items g WHERE ${where}`,
+          viewerId, viewerId,
+        ),
+      ]);
+      return { rows, total: count?.n ?? 0 };
+    },
+    getGalleryItem(id, viewerId) {
+      return first(
+        `SELECT g.*, ${galleryAggregates()}
+           FROM gallery_items g WHERE g.id = ?`,
+        viewerId, viewerId, id,
+      );
+    },
+    async deleteGalleryItem(userId, id) {
+      const results = await db.batch([
+        db.prepare(
+          `DELETE FROM likes WHERE item_id = ?
+             AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ? AND creator_id = ?)`,
+        ).bind(id, id, userId),
+        db.prepare(
+          `DELETE FROM reports WHERE item_id = ?
+             AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ? AND creator_id = ?)`,
+        ).bind(id, id, userId),
+        db.prepare("DELETE FROM gallery_items WHERE id = ? AND creator_id = ?")
+          .bind(id, userId),
+      ]);
+      return changed(results[2]);
+    },
+    async setGalleryItemStatus(id, status, updatedAt) {
+      // Removal is terminal: clear payload/thumbnail to free storage.
+      // Hide/remove also closes the item's open reports as actioned.
+      const clear = status === "removed"
+        ? ", payload_base64 = '', payload_size = 0, thumbnail_png_base64 = '', thumbnail_size = 0"
+        : "";
+      const statements = [
+        db.prepare(
+          `UPDATE gallery_items SET status = ?, updated_at = ?${clear} WHERE id = ?`,
+        ).bind(status, updatedAt, id),
+      ];
+      if (status === "hidden" || status === "removed") {
+        statements.push(
+          db.prepare(
+            `UPDATE reports SET status = 'actioned'
+              WHERE item_id = ? AND status = 'open'
+                AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ?)`,
+          ).bind(id, id),
+        );
+      }
+      const results = await db.batch(statements);
+      return changed(results[0]);
+    },
+
+    // --- likes / follows / blocks ---
+    async addLike(userId, itemId, createdAt) {
+      await run(
+        "INSERT OR IGNORE INTO likes (item_id, user_id, created_at) VALUES (?, ?, ?)",
+        itemId, userId, createdAt,
+      );
+      return countLikes(itemId);
+    },
+    async removeLike(userId, itemId) {
+      await run("DELETE FROM likes WHERE item_id = ? AND user_id = ?", itemId, userId);
+      return countLikes(itemId);
+    },
+    async addFollow(followerId, followeeId, createdAt) {
+      await run(
+        "INSERT OR IGNORE INTO follows (follower_id, followee_id, created_at) VALUES (?, ?, ?)",
+        followerId, followeeId, createdAt,
+      );
+      return countFollowers(followeeId);
+    },
+    async removeFollow(followerId, followeeId) {
+      await run(
+        "DELETE FROM follows WHERE follower_id = ? AND followee_id = ?",
+        followerId, followeeId,
+      );
+      return countFollowers(followeeId);
+    },
+    async addBlock(blockerId, blockedId, createdAt) {
+      await db.batch([
+        db.prepare(
+          "INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+        ).bind(blockerId, blockedId, createdAt),
+        // Blocking also unfollows.
+        db.prepare("DELETE FROM follows WHERE follower_id = ? AND followee_id = ?")
+          .bind(blockerId, blockedId),
+      ]);
+    },
+    async removeBlock(blockerId, blockedId) {
+      await run(
+        "DELETE FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
+        blockerId, blockedId,
+      );
+    },
+    async isBlocked(blockerId, blockedId) {
+      const row = await first(
+        "SELECT 1 AS x FROM blocks WHERE blocker_id = ? AND blocked_id = ?",
+        blockerId, blockedId,
+      );
+      return !!row;
+    },
+    // A user is "known" if they have a session or have published an item.
+    // There is no users table; usernames ride on sessions and items.
+    async isKnownUser(userId) {
+      const row = await first(
+        `SELECT 1 AS x FROM sessions WHERE user_id = ?
+         UNION SELECT 1 FROM gallery_items WHERE creator_id = ? LIMIT 1`,
+        userId, userId,
+      );
+      return !!row;
+    },
+
+    // --- reports / moderation ---
+    async createReport(row) {
+      // UNIQUE (item_id, reporter_id): a second report inserts nothing.
+      return changed(await run(
+        `INSERT OR IGNORE INTO reports
+           (id, item_id, reporter_id, reporter_username, reason, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'open', ?)`,
+        row.id, row.item_id, row.reporter_id, row.reporter_username,
+        row.reason, row.created_at,
+      ));
+    },
+    async countReportsSince(userId, since) {
+      const row = await first(
+        "SELECT COUNT(*) AS n FROM reports WHERE reporter_id = ? AND created_at >= ?",
+        userId, since,
+      );
+      return row?.n ?? 0;
+    },
+    async listOpenReports(limit, offset) {
+      const [rows, count] = await Promise.all([
+        all(
+          `SELECT r.id, r.item_id, r.reporter_id, r.reporter_username, r.reason,
+                  r.status, r.created_at,
+                  g.title AS item_title, g.status AS item_status,
+                  g.creator_id, g.creator_username
+             FROM reports r
+             LEFT JOIN gallery_items g ON g.id = r.item_id
+            WHERE r.status = 'open'
+            ORDER BY r.created_at ASC, r.rowid ASC LIMIT ? OFFSET ?`,
+          limit, offset,
+        ),
+        first("SELECT COUNT(*) AS n FROM reports WHERE status = 'open'"),
+      ]);
+      return { rows, total: count?.n ?? 0 };
+    },
+    getReport(id) {
+      return first("SELECT * FROM reports WHERE id = ?", id);
+    },
+    async dismissReport(id) {
+      const row = await first("SELECT status FROM reports WHERE id = ?", id);
+      if (!row) return false;
+      if (row.status === "open") {
+        await run("UPDATE reports SET status = 'dismissed' WHERE id = ?", id);
+      }
+      return true;
+    },
   };
+
+  async function countLikes(itemId) {
+    const row = await first("SELECT COUNT(*) AS n FROM likes WHERE item_id = ?", itemId);
+    return row?.n ?? 0;
+  }
+
+  async function countFollowers(userId) {
+    const row = await first(
+      "SELECT COUNT(*) AS n FROM follows WHERE followee_id = ?",
+      userId,
+    );
+    return row?.n ?? 0;
+  }
+}
+
+// List columns exclude payload_base64 so a page never ships model data;
+// the payload is fetched per item from the download endpoint.
+const GALLERY_SUMMARY_COLUMNS = `g.id, g.creator_id, g.creator_username,
+  g.creator_avatar, g.title, g.description, g.thumbnail_png_base64,
+  g.thumbnail_size, g.payload_format, g.payload_size, g.status,
+  g.created_at, g.updated_at`;
+
+// Per-viewer aggregates. Bind order: viewerId (liked), viewerId (following).
+// A null viewer makes both EXISTS checks false, so public reads work.
+function galleryAggregates() {
+  return `(SELECT COUNT(*) FROM likes l WHERE l.item_id = g.id) AS like_count,
+    CASE WHEN EXISTS (
+      SELECT 1 FROM likes l WHERE l.item_id = g.id AND l.user_id = ?
+    ) THEN 1 ELSE 0 END AS liked_by_me,
+    CASE WHEN EXISTS (
+      SELECT 1 FROM follows f
+       WHERE f.follower_id = ? AND f.followee_id = g.creator_id
+    ) THEN 1 ELSE 0 END AS following_creator`;
 }

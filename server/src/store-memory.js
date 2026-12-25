@@ -6,6 +6,12 @@ export function createMemoryStore() {
   const sessions = new Map(); // token_hash -> row
   const projects = new Map(); // id -> row
   const versions = new Map(); // `${project_id}:${version}` -> row
+  const galleryItems = new Map(); // id -> row (with internal _seq)
+  const likes = new Map(); // `${item_id}:${user_id}` -> row
+  const follows = new Map(); // `${follower_id}:${followee_id}` -> row
+  const reports = new Map(); // id -> row (with internal _seq)
+  const blocks = new Map(); // `${blocker_id}:${blocked_id}` -> row
+  let seq = 0; // insertion order, mirrors D1 rowid for same-second ties
 
   const clone = (row) => (row ? { ...row } : null);
 
@@ -116,7 +122,176 @@ export function createMemoryStore() {
       if (!row || row.user_id !== userId) return null;
       return clone(versions.get(`${projectId}:${version}`));
     },
+
+    // --- gallery ---
+    async createGalleryItem(row) {
+      galleryItems.set(row.id, { status: "visible", ...row, _seq: ++seq });
+    },
+    async countGalleryItemsByUser(userId) {
+      let n = 0;
+      for (const item of galleryItems.values()) {
+        if (item.creator_id === userId && item.status !== "removed") n++;
+      }
+      return n;
+    },
+    async countGalleryItemsSince(userId, since) {
+      let n = 0;
+      for (const item of galleryItems.values()) {
+        if (item.creator_id === userId && item.created_at >= since) n++;
+      }
+      return n;
+    },
+    async listGallery(viewerId, limit, offset) {
+      const visible = [...galleryItems.values()]
+        .filter((item) => item.status === "visible")
+        .filter((item) => !viewerId || !blocks.has(`${viewerId}:${item.creator_id}`))
+        .sort((a, b) => b.created_at - a.created_at || b._seq - a._seq);
+      return {
+        rows: visible.slice(offset, offset + limit).map((item) => galleryRow(item, viewerId)),
+        total: visible.length,
+      };
+    },
+    async getGalleryItem(id, viewerId) {
+      const item = galleryItems.get(id);
+      return item ? galleryRow(item, viewerId) : null;
+    },
+    async deleteGalleryItem(userId, id) {
+      const item = galleryItems.get(id);
+      if (!item || item.creator_id !== userId) return false;
+      galleryItems.delete(id);
+      for (const [key, like] of [...likes]) if (like.item_id === id) likes.delete(key);
+      for (const [key, report] of [...reports]) if (report.item_id === id) reports.delete(key);
+      return true;
+    },
+    async setGalleryItemStatus(id, status, updatedAt) {
+      const item = galleryItems.get(id);
+      if (!item) return false;
+      item.status = status;
+      item.updated_at = updatedAt;
+      if (status === "removed") {
+        // Removal is terminal: free the storage the payload/thumbnail held.
+        item.payload_base64 = "";
+        item.payload_size = 0;
+        item.thumbnail_png_base64 = "";
+        item.thumbnail_size = 0;
+      }
+      if (status === "hidden" || status === "removed") {
+        for (const report of reports.values()) {
+          if (report.item_id === id && report.status === "open") report.status = "actioned";
+        }
+      }
+      return true;
+    },
+
+    // --- likes / follows / blocks ---
+    async addLike(userId, itemId, createdAt) {
+      const key = `${itemId}:${userId}`;
+      if (!likes.has(key)) likes.set(key, { item_id: itemId, user_id: userId, created_at: createdAt });
+      return countLikes(itemId);
+    },
+    async removeLike(userId, itemId) {
+      likes.delete(`${itemId}:${userId}`);
+      return countLikes(itemId);
+    },
+    async addFollow(followerId, followeeId, createdAt) {
+      const key = `${followerId}:${followeeId}`;
+      if (!follows.has(key)) {
+        follows.set(key, { follower_id: followerId, followee_id: followeeId, created_at: createdAt });
+      }
+      return countFollowers(followeeId);
+    },
+    async removeFollow(followerId, followeeId) {
+      follows.delete(`${followerId}:${followeeId}`);
+      return countFollowers(followeeId);
+    },
+    async addBlock(blockerId, blockedId, createdAt) {
+      const key = `${blockerId}:${blockedId}`;
+      if (!blocks.has(key)) {
+        blocks.set(key, { blocker_id: blockerId, blocked_id: blockedId, created_at: createdAt });
+      }
+      follows.delete(key); // blocking also unfollows
+    },
+    async removeBlock(blockerId, blockedId) {
+      blocks.delete(`${blockerId}:${blockedId}`);
+    },
+    async isBlocked(blockerId, blockedId) {
+      return blocks.has(`${blockerId}:${blockedId}`);
+    },
+    // A user is "known" if they have a session or have published an item.
+    // There is no users table; usernames ride on sessions and items.
+    async isKnownUser(userId) {
+      for (const s of sessions.values()) if (s.user_id === userId) return true;
+      for (const item of galleryItems.values()) if (item.creator_id === userId) return true;
+      return false;
+    },
+
+    // --- reports / moderation ---
+    async createReport(row) {
+      for (const report of reports.values()) {
+        if (report.item_id === row.item_id && report.reporter_id === row.reporter_id) return false;
+      }
+      reports.set(row.id, { status: "open", ...row, _seq: ++seq });
+      return true;
+    },
+    async countReportsSince(userId, since) {
+      let n = 0;
+      for (const report of reports.values()) {
+        if (report.reporter_id === userId && report.created_at >= since) n++;
+      }
+      return n;
+    },
+    async listOpenReports(limit, offset) {
+      const open = [...reports.values()]
+        .filter((r) => r.status === "open")
+        .sort((a, b) => a.created_at - b.created_at || a._seq - b._seq);
+      return {
+        rows: open.slice(offset, offset + limit).map((r) => {
+          const item = galleryItems.get(r.item_id);
+          return {
+            ...clone(r),
+            item_title: item?.title ?? null,
+            item_status: item?.status ?? null,
+            creator_id: item?.creator_id ?? null,
+            creator_username: item?.creator_username ?? null,
+          };
+        }),
+        total: open.length,
+      };
+    },
+    async getReport(id) {
+      return clone(reports.get(id));
+    },
+    async dismissReport(id) {
+      const report = reports.get(id);
+      if (!report) return false;
+      if (report.status === "open") report.status = "dismissed";
+      return true;
+    },
   };
+
+  function countLikes(itemId) {
+    let n = 0;
+    for (const like of likes.values()) if (like.item_id === itemId) n++;
+    return n;
+  }
+
+  function countFollowers(userId) {
+    let n = 0;
+    for (const f of follows.values()) if (f.followee_id === userId) n++;
+    return n;
+  }
+
+  // Item row plus the per-viewer aggregates the D1 query computes.
+  function galleryRow(item, viewerId) {
+    const { _seq, ...row } = item;
+    return {
+      ...row,
+      like_count: countLikes(item.id),
+      liked_by_me: viewerId && likes.has(`${item.id}:${viewerId}`) ? 1 : 0,
+      following_creator:
+        viewerId && follows.has(`${viewerId}:${item.creator_id}`) ? 1 : 0,
+    };
+  }
 
   function pruneVersions(projectId) {
     const mine = [...versions.values()]

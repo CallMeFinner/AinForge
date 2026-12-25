@@ -16,18 +16,37 @@ use crate::scene::PrimitiveKind;
 pub struct MeshData {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
+    /// Box-projected UVs (see [`box_uv`]), one per vertex.
+    /// May be empty for overlay geometry that never samples a
+    /// texture; readers treat missing UVs as `(0, 0)`.
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
+    /// Material slot per triangle (`indices.len() / 3` entries),
+    /// or empty when every triangle is slot 0.
+    pub triangle_materials: Vec<u16>,
 }
 
 impl MeshData {
     fn push_vertex(&mut self, position: Vec3, normal: Vec3) -> u32 {
         self.positions.push(position);
         self.normals.push(normal);
+        self.uvs.push(box_uv(position, normal));
         (self.positions.len() - 1) as u32
     }
 
     fn push_triangle(&mut self, a: u32, b: u32, c: u32) {
         self.indices.extend_from_slice(&[a, b, c]);
+        self.triangle_materials.push(0);
+    }
+
+    /// UV of one vertex, `(0, 0)` when this mesh carries none.
+    pub fn uv(&self, index: usize) -> [f32; 2] {
+        self.uvs.get(index).copied().unwrap_or([0.0, 0.0])
+    }
+
+    /// Material slot of one triangle, 0 when not recorded.
+    pub fn triangle_material(&self, triangle: usize) -> u16 {
+        self.triangle_materials.get(triangle).copied().unwrap_or(0)
     }
 
     /// Quad a-b-c-d (in order around the face) as two triangles.
@@ -35,6 +54,30 @@ impl MeshData {
         self.push_triangle(a, b, c);
         self.push_triangle(a, c, d);
     }
+}
+
+/// Box-projection UV for one point: project along the dominant
+/// axis of `normal` onto that axis's plane. A 2-unit cube face
+/// spans the full `0..1` texture; larger faces tile past 1 (the
+/// sampler wraps), smaller faces show part of the texture.
+/// This is the Phase 3 "cube projection" unwrap: no seams to
+/// author, at the cost of stretching on faces diagonal to the
+/// axes and seams where the dominant axis flips.
+///
+/// UV space follows glTF: `(0, 0)` is the image's top-left and
+/// `v` grows downward, so `v` here is the flipped height
+/// coordinate. The OBJ exporter flips `v` back for its
+/// bottom-left convention.
+pub fn box_uv(position: Vec3, normal: Vec3) -> [f32; 2] {
+    let n = normal.abs();
+    let (u, v) = if n.x >= n.y && n.x >= n.z {
+        (normal.x.signum() * position.y, position.z)
+    } else if n.y >= n.z {
+        (-normal.y.signum() * position.x, position.z)
+    } else {
+        (normal.z.signum() * position.x, position.y)
+    };
+    [u * 0.5 + 0.5, 0.5 - v * 0.5]
 }
 
 pub fn primitive_mesh(kind: PrimitiveKind) -> MeshData {
@@ -434,6 +477,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn primitives_carry_uvs_and_slot_zero() {
+        for kind in PrimitiveKind::ALL {
+            let mesh = primitive_mesh(kind);
+            assert_eq!(mesh.uvs.len(), mesh.positions.len(), "{kind:?} uvs");
+            assert_eq!(
+                mesh.triangle_materials.len(),
+                mesh.indices.len() / 3,
+                "{kind:?} triangle materials"
+            );
+            assert!(mesh.triangle_materials.iter().all(|&slot| slot == 0));
+            assert!(mesh.uvs.iter().all(|uv| uv
+                .iter()
+                .all(|c| c.is_finite() && (-0.01..=1.01).contains(c))));
+        }
+        // Cube top face (+Z) spans the full texture.
+        let cube = primitive_mesh(PrimitiveKind::Cube);
+        let top_uvs = &cube.uvs[..4];
+        assert!(top_uvs.contains(&[0.0, 1.0]), "{top_uvs:?}");
+        assert!(top_uvs.contains(&[1.0, 0.0]), "{top_uvs:?}");
+        // Box projection picks the dominant axis plane.
+        assert_eq!(box_uv(Vec3::new(1.0, 0.5, -0.5), Vec3::X), [0.75, 0.75]);
+        assert_eq!(box_uv(Vec3::new(0.5, 1.0, 0.5), Vec3::Y), [0.25, 0.25]);
     }
 
     #[test]

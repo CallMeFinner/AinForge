@@ -16,6 +16,20 @@ const MAX_PROJECTS_PER_USER = 50;
 const MAX_DATA_BYTES = 1024 * 1024; // 1 MiB
 const MAX_NAME_CHARS = 80;
 
+// Gallery caps. Thumbnail/payload are base64 TEXT in D1; the decoded caps
+// keep one row at ~1.05 MB of text, under D1's 2,000,000-byte row limit.
+const MAX_GALLERY_ITEMS_PER_USER = 20;
+const MAX_THUMBNAIL_BYTES = 256 * 1024; // 256 KiB decoded PNG
+const MAX_PAYLOAD_BYTES = 512 * 1024; // 512 KiB decoded .aforge JSON / GLB
+const MAX_TITLE_CHARS = 80;
+const MAX_DESCRIPTION_CHARS = 500;
+const MAX_REASON_CHARS = 500;
+const MAX_PUBLISHES_PER_DAY = 5; // rolling 24 h, counted from item rows
+const MAX_REPORTS_PER_DAY = 10; // rolling 24 h, counted from report rows
+const DAY_SECONDS = 24 * 60 * 60;
+const DEFAULT_PAGE_LIMIT = 20;
+const MAX_PAGE_LIMIT = 50;
+
 const DISCORD_AUTHORIZE_URL = "https://discord.com/oauth2/authorize";
 const DISCORD_TOKEN_URL = "https://discord.com/api/oauth2/token";
 const DISCORD_ME_URL = "https://discord.com/api/users/@me";
@@ -77,6 +91,63 @@ async function route(ctx) {
   const restoreMatch = pathname.match(/^\/api\/projects\/([^/]+)\/restore$/);
   if (restoreMatch && method === "POST") {
     return restoreProject(ctx, decodeURIComponent(restoreMatch[1]));
+  }
+
+  if (pathname === "/api/gallery") {
+    if (method === "GET") return listGallery(ctx);
+    if (method === "POST") return publishGalleryItem(ctx);
+    return json({ error: "method_not_allowed" }, 405);
+  }
+  const galleryMatch = pathname.match(/^\/api\/gallery\/([^/]+)$/);
+  if (galleryMatch) {
+    const id = decodeURIComponent(galleryMatch[1]);
+    if (method === "GET") return getGalleryItem(ctx, id);
+    if (method === "DELETE") return deleteGalleryItem(ctx, id);
+    return json({ error: "method_not_allowed" }, 405);
+  }
+  const downloadMatch = pathname.match(/^\/api\/gallery\/([^/]+)\/download$/);
+  if (downloadMatch && method === "GET") {
+    return downloadGalleryItem(ctx, decodeURIComponent(downloadMatch[1]));
+  }
+  const likeMatch = pathname.match(/^\/api\/gallery\/([^/]+)\/like$/);
+  if (likeMatch) {
+    const id = decodeURIComponent(likeMatch[1]);
+    if (method === "POST") return setLike(ctx, id, true);
+    if (method === "DELETE") return setLike(ctx, id, false);
+    return json({ error: "method_not_allowed" }, 405);
+  }
+  const reportMatch = pathname.match(/^\/api\/gallery\/([^/]+)\/report$/);
+  if (reportMatch && method === "POST") {
+    return reportGalleryItem(ctx, decodeURIComponent(reportMatch[1]));
+  }
+  const followMatch = pathname.match(/^\/api\/users\/([^/]+)\/follow$/);
+  if (followMatch) {
+    const id = decodeURIComponent(followMatch[1]);
+    if (method === "POST") return setFollow(ctx, id, true);
+    if (method === "DELETE") return setFollow(ctx, id, false);
+    return json({ error: "method_not_allowed" }, 405);
+  }
+  const blockMatch = pathname.match(/^\/api\/users\/([^/]+)\/block$/);
+  if (blockMatch) {
+    const id = decodeURIComponent(blockMatch[1]);
+    if (method === "POST") return setBlock(ctx, id, true);
+    if (method === "DELETE") return setBlock(ctx, id, false);
+    return json({ error: "method_not_allowed" }, 405);
+  }
+  if (pathname === "/api/admin/reports" && method === "GET") {
+    return listReports(ctx);
+  }
+  const adminItemMatch = pathname.match(/^\/api\/admin\/gallery\/([^/]+)\/(hide|unhide|remove)$/);
+  if (adminItemMatch && method === "POST") {
+    return moderateGalleryItem(
+      ctx,
+      decodeURIComponent(adminItemMatch[1]),
+      adminItemMatch[2],
+    );
+  }
+  const dismissMatch = pathname.match(/^\/api\/admin\/reports\/([^/]+)\/dismiss$/);
+  if (dismissMatch && method === "POST") {
+    return dismissReport(ctx, decodeURIComponent(dismissMatch[1]));
   }
 
   return json({ error: "not_found" }, 404);
@@ -407,6 +478,425 @@ function validateProjectBody(body) {
     return { error: json({ error: "invalid_format" }, 400) };
   }
   return { name, data: body.data, size };
+}
+
+// -------------------------------------------------------------- gallery ---
+//
+// Public model gallery. Reads are public; an optional Bearer token adds
+// liked_by_me / following_creator and applies the viewer's blocks.
+// Publishing and every social action need a session. There are no direct
+// messages; the only public identity is the Discord username/avatar (plus
+// the Discord user ID, which follow/block endpoints address).
+
+async function publishGalleryItem(ctx) {
+  const session = await requireSession(ctx);
+  if (!session) return json({ error: "unauthorized" }, 401);
+  const body = await readJson(ctx.request);
+  const valid = validateGalleryBody(body);
+  if (valid.error) return valid.error;
+
+  if ((await ctx.store.countGalleryItemsByUser(session.user_id)) >= MAX_GALLERY_ITEMS_PER_USER) {
+    return json({ error: "quota_exceeded" }, 403);
+  }
+  const t = ctx.now();
+  const recent = await ctx.store.countGalleryItemsSince(session.user_id, t - DAY_SECONDS);
+  if (recent >= MAX_PUBLISHES_PER_DAY) {
+    return json({ error: "rate_limited" }, 429);
+  }
+  const row = {
+    id: crypto.randomUUID(),
+    creator_id: session.user_id,
+    creator_username: session.username,
+    creator_avatar: session.avatar ?? null,
+    title: valid.title,
+    description: valid.description,
+    thumbnail_png_base64: valid.thumbnail_png_base64,
+    thumbnail_size: valid.thumbnail_size,
+    payload_format: valid.payload_format,
+    payload_base64: valid.payload_base64,
+    payload_size: valid.payload_size,
+    status: "visible",
+    created_at: t,
+    updated_at: t,
+    like_count: 0,
+    liked_by_me: 0,
+    following_creator: 0,
+  };
+  await ctx.store.createGalleryItem(row);
+  return json(gallerySummary(row), 201);
+}
+
+async function listGallery(ctx) {
+  const { session, error } = await optionalSession(ctx);
+  if (error) return error;
+  const page = parsePagination(ctx.url);
+  if (page.error) return page.error;
+  const { rows, total } = await ctx.store.listGallery(
+    session?.user_id ?? null,
+    page.limit,
+    page.offset,
+  );
+  return json({ items: rows.map(gallerySummary), total, limit: page.limit, offset: page.offset });
+}
+
+async function getGalleryItem(ctx, id) {
+  const { session, error } = await optionalSession(ctx);
+  if (error) return error;
+  const row = await visibleGalleryItem(ctx, id, session);
+  if (!row) return json({ error: "not_found" }, 404);
+  return json(gallerySummary(row));
+}
+
+async function downloadGalleryItem(ctx, id) {
+  const { session, error } = await optionalSession(ctx);
+  if (error) return error;
+  const row = await visibleGalleryItem(ctx, id, session);
+  // Removed items have no payload left, even for the owner/admin.
+  if (!row || row.status === "removed") return json({ error: "not_found" }, 404);
+  const out = {
+    id: row.id,
+    format: row.payload_format,
+    payload_base64: row.payload_base64,
+    payload_size: row.payload_size,
+  };
+  if (row.payload_format === "aforge") {
+    out.payload = new TextDecoder().decode(decodeBase64(row.payload_base64).bytes);
+  }
+  return json(out);
+}
+
+async function deleteGalleryItem(ctx, id) {
+  const session = await requireSession(ctx);
+  if (!session) return json({ error: "unauthorized" }, 401);
+  const row = await ctx.store.getGalleryItem(id, session.user_id);
+  if (!row) return json({ error: "not_found" }, 404);
+  if (row.creator_id !== session.user_id) return json({ error: "forbidden" }, 403);
+  await ctx.store.deleteGalleryItem(session.user_id, id);
+  return json({ ok: true });
+}
+
+async function setLike(ctx, id, liked) {
+  const session = await requireSession(ctx);
+  if (!session) return json({ error: "unauthorized" }, 401);
+  const row = await visibleGalleryItem(ctx, id, session, { requireVisible: true });
+  if (!row) return json({ error: "not_found" }, 404);
+  const likeCount = liked
+    ? await ctx.store.addLike(session.user_id, id, ctx.now())
+    : await ctx.store.removeLike(session.user_id, id);
+  return json({ liked, like_count: likeCount });
+}
+
+async function reportGalleryItem(ctx, id) {
+  const session = await requireSession(ctx);
+  if (!session) return json({ error: "unauthorized" }, 401);
+  const body = await readJson(ctx.request);
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  if (reason.length < 1 || reason.length > MAX_REASON_CHARS) {
+    return json({ error: "invalid_reason" }, 400);
+  }
+  const row = await visibleGalleryItem(ctx, id, session, { requireVisible: true });
+  if (!row) return json({ error: "not_found" }, 404);
+  if (row.creator_id === session.user_id) return json({ error: "own_item" }, 400);
+  const t = ctx.now();
+  const recent = await ctx.store.countReportsSince(session.user_id, t - DAY_SECONDS);
+  if (recent >= MAX_REPORTS_PER_DAY) {
+    return json({ error: "rate_limited" }, 429);
+  }
+  const report = {
+    id: crypto.randomUUID(),
+    item_id: id,
+    reporter_id: session.user_id,
+    reporter_username: session.username,
+    reason,
+    created_at: t,
+  };
+  if (!(await ctx.store.createReport(report))) {
+    return json({ error: "already_reported" }, 409);
+  }
+  return json({ id: report.id, item_id: id, status: "open" }, 201);
+}
+
+async function setFollow(ctx, userId, following) {
+  const session = await requireSession(ctx);
+  if (!session) return json({ error: "unauthorized" }, 401);
+  if (userId === session.user_id) return json({ error: "self_follow" }, 400);
+  if (following) {
+    if (!(await ctx.store.isKnownUser(userId))) return json({ error: "not_found" }, 404);
+    if (await ctx.store.isBlocked(session.user_id, userId)) {
+      return json({ error: "blocked" }, 403);
+    }
+  }
+  const followerCount = following
+    ? await ctx.store.addFollow(session.user_id, userId, ctx.now())
+    : await ctx.store.removeFollow(session.user_id, userId);
+  return json({ user_id: userId, following, follower_count: followerCount });
+}
+
+async function setBlock(ctx, userId, blocked) {
+  const session = await requireSession(ctx);
+  if (!session) return json({ error: "unauthorized" }, 401);
+  if (userId === session.user_id) return json({ error: "self_block" }, 400);
+  if (blocked) {
+    if (!(await ctx.store.isKnownUser(userId))) return json({ error: "not_found" }, 404);
+    await ctx.store.addBlock(session.user_id, userId, ctx.now());
+  } else {
+    await ctx.store.removeBlock(session.user_id, userId);
+  }
+  return json({ user_id: userId, blocked });
+}
+
+// ----------------------------------------------------------- moderation ---
+
+async function listReports(ctx) {
+  const { error } = await requireAdmin(ctx);
+  if (error) return error;
+  const page = parsePagination(ctx.url);
+  if (page.error) return page.error;
+  const { rows, total } = await ctx.store.listOpenReports(page.limit, page.offset);
+  return json({
+    reports: rows.map((r) => ({
+      id: r.id,
+      item_id: r.item_id,
+      item_title: r.item_title,
+      item_status: r.item_status,
+      creator: { id: r.creator_id, username: r.creator_username },
+      reporter: { id: r.reporter_id, username: r.reporter_username },
+      reason: r.reason,
+      status: r.status,
+      created_at: r.created_at,
+    })),
+    total,
+    limit: page.limit,
+    offset: page.offset,
+  });
+}
+
+async function moderateGalleryItem(ctx, id, action) {
+  const { error } = await requireAdmin(ctx);
+  if (error) return error;
+  const row = await ctx.store.getGalleryItem(id, null);
+  if (!row) return json({ error: "not_found" }, 404);
+  if (action !== "remove" && row.status === "removed") {
+    // Removal cleared the payload; there is nothing left to hide/unhide.
+    return json({ error: "already_removed" }, 409);
+  }
+  const status = action === "hide" ? "hidden" : action === "unhide" ? "visible" : "removed";
+  await ctx.store.setGalleryItemStatus(id, status, ctx.now());
+  return json({ id, status });
+}
+
+async function dismissReport(ctx, id) {
+  const { error } = await requireAdmin(ctx);
+  if (error) return error;
+  if (!(await ctx.store.dismissReport(id))) return json({ error: "not_found" }, 404);
+  const report = await ctx.store.getReport(id);
+  return json({ ok: true, id, status: report.status });
+}
+
+async function requireAdmin(ctx) {
+  const session = await requireSession(ctx);
+  if (!session) return { error: json({ error: "unauthorized" }, 401) };
+  // ADMIN_DISCORD_ID is config (wrangler var), not a secret. Until kaizen
+  // replaces the placeholder with his Discord user ID, nobody is admin.
+  if (!ctx.env.ADMIN_DISCORD_ID || ctx.env.ADMIN_DISCORD_ID !== session.user_id) {
+    return { error: json({ error: "forbidden" }, 403) };
+  }
+  return { session };
+}
+
+function isAdmin(ctx, session) {
+  return !!session && !!ctx.env.ADMIN_DISCORD_ID &&
+    ctx.env.ADMIN_DISCORD_ID === session.user_id;
+}
+
+// Public reads work signed out; a present-but-invalid token is a 401 so
+// the app notices an expired session instead of silently going anonymous.
+async function optionalSession(ctx) {
+  if (!ctx.request.headers.get("Authorization")) return { session: null };
+  const session = await requireSession(ctx);
+  if (!session) return { error: json({ error: "unauthorized" }, 401) };
+  return { session };
+}
+
+// The item as this viewer may see it, or null. Hidden/removed items are
+// visible only to their owner and the admin; a blocked creator's items
+// are invisible to the blocker. requireVisible also hides hidden items
+// from the owner (like/report only act on public items).
+async function visibleGalleryItem(ctx, id, session, { requireVisible = false } = {}) {
+  const row = await ctx.store.getGalleryItem(id, session?.user_id ?? null);
+  if (!row) return null;
+  if (row.status !== "visible") {
+    if (requireVisible) return null;
+    const owner = session && row.creator_id === session.user_id;
+    if (!owner && !isAdmin(ctx, session)) return null;
+  }
+  if (
+    session &&
+    row.creator_id !== session.user_id &&
+    (await ctx.store.isBlocked(session.user_id, row.creator_id))
+  ) {
+    return null;
+  }
+  return row;
+}
+
+function gallerySummary(row) {
+  return {
+    id: row.id,
+    title: row.title,
+    description: row.description,
+    thumbnail_png_base64: row.thumbnail_png_base64,
+    thumbnail_size: row.thumbnail_size,
+    format: row.payload_format,
+    payload_size: row.payload_size,
+    status: row.status,
+    creator: {
+      id: row.creator_id,
+      username: row.creator_username,
+      avatar: row.creator_avatar ?? null,
+    },
+    like_count: row.like_count ?? 0,
+    liked_by_me: !!row.liked_by_me,
+    following_creator: !!row.following_creator,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function parsePagination(url) {
+  const rawLimit = url.searchParams.get("limit");
+  const rawOffset = url.searchParams.get("offset");
+  if (rawLimit !== null && !/^\d+$/.test(rawLimit)) {
+    return { error: json({ error: "invalid_pagination" }, 400) };
+  }
+  if (rawOffset !== null && !/^\d+$/.test(rawOffset)) {
+    return { error: json({ error: "invalid_pagination" }, 400) };
+  }
+  const limit = rawLimit === null ? DEFAULT_PAGE_LIMIT : Number(rawLimit);
+  if (limit < 1) return { error: json({ error: "invalid_pagination" }, 400) };
+  return {
+    limit: Math.min(limit, MAX_PAGE_LIMIT),
+    offset: rawOffset === null ? 0 : Number(rawOffset),
+  };
+}
+
+function validateGalleryBody(body) {
+  if (!body || typeof body !== "object") {
+    return { error: json({ error: "invalid_body" }, 400) };
+  }
+  const title = typeof body.title === "string" ? body.title.trim() : "";
+  if (title.length < 1 || title.length > MAX_TITLE_CHARS) {
+    return { error: json({ error: "invalid_title" }, 400) };
+  }
+  const description = body.description === undefined ? "" : body.description;
+  if (typeof description !== "string" || description.trim().length > MAX_DESCRIPTION_CHARS) {
+    return { error: json({ error: "invalid_description" }, 400) };
+  }
+  if (body.format !== "aforge" && body.format !== "glb") {
+    return { error: json({ error: "invalid_format" }, 400) };
+  }
+
+  const thumbnail = decodeBase64Field(body.thumbnail_png_base64, MAX_THUMBNAIL_BYTES, "thumbnail_too_large");
+  if (thumbnail.error) return thumbnail;
+  if (!isPng(thumbnail.bytes)) {
+    return { error: json({ error: "invalid_thumbnail" }, 400) };
+  }
+
+  // .aforge payloads may arrive as a JSON string (payload) or base64
+  // (payload_base64); GLB is binary, so base64 only. Stored normalized
+  // as base64 either way.
+  let payloadBase64 = body.payload_base64;
+  if (payloadBase64 === undefined && body.format === "aforge" &&
+      typeof body.payload === "string") {
+    const bytes = new TextEncoder().encode(body.payload);
+    if (bytes.length > MAX_PAYLOAD_BYTES) {
+      return { error: json({ error: "payload_too_large" }, 413) };
+    }
+    payloadBase64 = encodeBase64(bytes);
+  }
+  const payload = decodeBase64Field(payloadBase64, MAX_PAYLOAD_BYTES, "payload_too_large");
+  if (payload.error) return payload;
+  if (body.format === "glb" ? !isGlb(payload.bytes) : !isAforgeJson(payload.bytes)) {
+    return { error: json({ error: "invalid_payload" }, 400) };
+  }
+
+  return {
+    title,
+    description: description.trim(),
+    thumbnail_png_base64: body.thumbnail_png_base64,
+    thumbnail_size: thumbnail.bytes.length,
+    payload_format: body.format,
+    payload_base64: payloadBase64,
+    payload_size: payload.bytes.length,
+  };
+}
+
+// Strict base64 with a decoded-size cap. The length pre-check rejects
+// oversize input before decoding, so a huge body costs no decode work.
+function decodeBase64Field(value, maxBytes, tooLargeError) {
+  if (typeof value !== "string" || value.length === 0) {
+    return { error: json({ error: "invalid_body" }, 400) };
+  }
+  if (value.length > Math.ceil(maxBytes / 3) * 4) {
+    return { error: json({ error: tooLargeError }, 413) };
+  }
+  const decoded = decodeBase64(value);
+  if (!decoded) return { error: json({ error: "invalid_base64" }, 400) };
+  if (decoded.bytes.length > maxBytes) {
+    return { error: json({ error: tooLargeError }, 413) };
+  }
+  return decoded;
+}
+
+function decodeBase64(value) {
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(value)) return null;
+  try {
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return { bytes };
+  } catch {
+    return null;
+  }
+}
+
+function encodeBase64(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(binary);
+}
+
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function isPng(bytes) {
+  return bytes.length >= PNG_MAGIC.length &&
+    PNG_MAGIC.every((b, i) => bytes[i] === b);
+}
+
+// GLB header: magic "glTF", version 2, total length (both uint32 LE).
+function isGlb(bytes) {
+  if (bytes.length < 12) return false;
+  if (bytes[0] !== 0x67 || bytes[1] !== 0x6c || bytes[2] !== 0x54 || bytes[3] !== 0x46) {
+    return false;
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return view.getUint32(4, true) === 2 && view.getUint32(8, true) === bytes.length;
+}
+
+function isAforgeJson(bytes) {
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+  } catch {
+    return false;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  if ("format" in parsed && (typeof parsed.format !== "string" || !parsed.format)) {
+    return false;
+  }
+  return true;
 }
 
 // -------------------------------------------------------------- helpers ---

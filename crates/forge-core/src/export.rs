@@ -14,7 +14,14 @@
 //!
 //! Edited and modified objects export their evaluated mesh
 //! (edited geometry with the modifier stack applied, flat-shaded)
-//! to OBJ and GLB; pristine primitives export exactly as before.
+//! to OBJ and GLB; pristine primitives keep their smooth
+//! normals. Materials travel with the shape: OBJ writes
+//! box-projected `vt` UVs and `usemtl` groups per slot (no
+//! `.mtl` file — a comment block carries the PBR numbers, and
+//! textures do not embed in OBJ), GLB writes full glTF PBR
+//! materials with embedded textures, one primitive per used
+//! slot. RBXMX carries slot 0's color and transparency on the
+//! Part; per-face materials and textures do not survive there.
 //! An object whose evaluated mesh has no faces (every face
 //! deleted in edit mode) is skipped by GLB and writes only its
 //! name line to OBJ. If modifier evaluation fails (invalid
@@ -38,6 +45,7 @@ use std::collections::{HashMap, HashSet};
 use glam::{Mat3, Mat4, Vec3};
 
 use crate::edit_mesh::EditMesh;
+use crate::material::{Material, MaterialId};
 use crate::mesh::primitive_mesh;
 use crate::scene::{ObjectId, PrimitiveKind, Scene};
 
@@ -51,6 +59,8 @@ struct ExportObject {
     /// `None` keeps the pristine primitive path (shared geometry,
     /// smooth normals, double-sided plane triangles in OBJ).
     evaluated: Option<EditMesh>,
+    /// Material slots, copied from the object.
+    slots: Vec<MaterialId>,
 }
 
 fn exported_objects(scene: &Scene) -> Vec<ExportObject> {
@@ -80,6 +90,7 @@ fn exported_objects(scene: &Scene) -> Vec<ExportObject> {
                 parent: object.parent,
                 world: scene.world_matrix(object.id),
                 evaluated,
+                slots: object.material_slots.clone(),
             })
         })
         .collect()
@@ -106,8 +117,13 @@ fn sanitize(v: Vec3) -> Vec3 {
     )
 }
 
-/// World-space, Y-up positions and normals for one object.
-fn baked_geometry(object: &ExportObject) -> (Vec<Vec3>, Vec<Vec3>, Vec<u32>) {
+/// Baked export geometry: positions, normals, UVs, indices,
+/// per-triangle material slots (all Y-up, world space).
+type BakedGeometry = (Vec<Vec3>, Vec<Vec3>, Vec<[f32; 2]>, Vec<u32>, Vec<u16>);
+
+/// World-space, Y-up positions, normals, UVs, indices, and the
+/// material slot of each triangle for one object.
+fn baked_geometry(object: &ExportObject) -> BakedGeometry {
     let mesh = match &object.evaluated {
         Some(evaluated) => evaluated.to_mesh_data(),
         None => primitive_mesh(object.kind),
@@ -137,13 +153,51 @@ fn baked_geometry(object: &ExportObject) -> (Vec<Vec3>, Vec<Vec3>, Vec<u32>) {
     // without flipping each triangle's winding, front faces would
     // point inward and the mesh would render inside-out. The
     // inverse-transpose normals already point outward.
+    let uvs = (0..mesh.positions.len())
+        .map(|index| {
+            let uv = mesh.uv(index);
+            [finite_or_zero(uv[0]), finite_or_zero(uv[1])]
+        })
+        .collect();
+    let triangle_slots = (0..mesh.indices.len() / 3)
+        .map(|triangle| mesh.triangle_material(triangle))
+        .collect();
     let mut indices = mesh.indices;
     if determinant < 0.0 {
         for triangle in indices.as_chunks_mut::<3>().0 {
             triangle.swap(1, 2);
         }
     }
-    (positions, normals, indices)
+    (positions, normals, uvs, indices, triangle_slots)
+}
+
+/// Slot indices actually used by a triangle list, in order of
+/// first appearance, so exporters emit stable groups.
+fn used_slots(triangle_slots: &[u16]) -> Vec<u16> {
+    let mut slots: Vec<u16> = Vec::new();
+    for &slot in triangle_slots {
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    }
+    slots
+}
+
+/// The library material behind one slot of an object, falling
+/// back to the first library material (then a gray) when the
+/// slot dangles — export sanitizes instead of failing.
+fn slot_material<'a>(scene: &'a Scene, object: &ExportObject, slot: u16) -> Option<&'a Material> {
+    object
+        .slots
+        .get(slot as usize)
+        .and_then(|id| scene.material(*id))
+        .or_else(|| scene.materials().first())
+}
+
+fn clean_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
 }
 
 fn fmt_fixed(v: f32) -> String {
@@ -155,23 +209,61 @@ fn fmt_fixed(v: f32) -> String {
 
 pub fn export_obj(scene: &Scene) -> String {
     let mut out = String::from("# AinForge OBJ export (Y-up)\n");
+    // No .mtl companion file: the PBR numbers ride in comments
+    // so the information is not lost, and `usemtl` groups below
+    // name the slot each face belongs to. Textures do not
+    // embed in OBJ; GLB carries them.
+    let mut listed: Vec<MaterialId> = Vec::new();
+    for object in exported_objects(scene) {
+        for slot in 0..object.slots.len() {
+            if let Some(material) = slot_material(scene, &object, slot as u16) {
+                if !listed.contains(&material.id) {
+                    listed.push(material.id);
+                    out.push_str(&format!(
+                        "# material {:?} baseColor [{:.4}, {:.4}, {:.4}, {:.4}] \
+                         metallic {:.4} roughness {:.4} emissive [{:.4}, {:.4}, {:.4}] x{:.4}{}\n",
+                        clean_name(&material.name),
+                        material.base_color[0],
+                        material.base_color[1],
+                        material.base_color[2],
+                        material.base_color[3],
+                        material.metallic,
+                        material.roughness,
+                        material.emissive[0],
+                        material.emissive[1],
+                        material.emissive[2],
+                        material.emissive_strength,
+                        if material.texture.is_some() {
+                            " (texture in GLB export only)"
+                        } else {
+                            ""
+                        },
+                    ));
+                }
+            }
+        }
+    }
     let mut offset: u32 = 1; // OBJ indices are 1-based and global
     for object in exported_objects(scene) {
-        let (positions, normals, indices) = baked_geometry(&object);
+        let (positions, normals, uvs, indices, triangle_slots) = baked_geometry(&object);
         // Control characters would break the line-based format
         // (a newline in a name injects whole OBJ statements).
-        let name: String = object
-            .name
-            .chars()
-            .map(|ch| if ch.is_control() { ' ' } else { ch })
-            .collect();
-        out.push_str(&format!("o {name}\n"));
+        out.push_str(&format!("o {}\n", clean_name(&object.name)));
         for p in &positions {
             out.push_str(&format!(
                 "v {} {} {}\n",
                 fmt_fixed(p.x),
                 fmt_fixed(p.y),
                 fmt_fixed(p.z)
+            ));
+        }
+        for uv in &uvs {
+            // OBJ vt origin is bottom-left; our UVs are glTF
+            // top-left, so v flips here and only here.
+            out.push_str(&format!(
+                "vt {} {}\n",
+                fmt_fixed(uv[0]),
+                fmt_fixed(1.0 - uv[1])
             ));
         }
         for n in &normals {
@@ -182,23 +274,31 @@ pub fn export_obj(scene: &Scene) -> String {
                 fmt_fixed(n.z)
             ));
         }
-        for triangle in indices.as_chunks::<3>().0 {
-            let (a, b, c) = (
-                triangle[0] + offset,
-                triangle[1] + offset,
-                triangle[2] + offset,
-            );
-            out.push_str(&format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
-            // Planes are double-sided in the renderer (culling
-            // disabled), but OBJ here carries no material to say
-            // so — emit the reverse winding too, or the plane
-            // vanishes from below in other tools. GLB needs no
-            // extra triangles: its material is doubleSided.
-            // Only the pristine plane gets reverse triangles: an
-            // edited plane exports its authored winding, like any
-            // other edited mesh.
-            if object.kind == PrimitiveKind::Plane && object.evaluated.is_none() {
-                out.push_str(&format!("f {a}//{a} {c}//{c} {b}//{b}\n"));
+        for slot in used_slots(&triangle_slots) {
+            if let Some(material) = slot_material(scene, &object, slot) {
+                out.push_str(&format!("usemtl {}\n", clean_name(&material.name)));
+            }
+            for (triangle, indices) in indices.as_chunks::<3>().0.iter().enumerate() {
+                if triangle_slots[triangle] != slot {
+                    continue;
+                }
+                let (a, b, c) = (
+                    indices[0] + offset,
+                    indices[1] + offset,
+                    indices[2] + offset,
+                );
+                out.push_str(&format!("f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n"));
+                // Planes are double-sided in the renderer (culling
+                // disabled), but OBJ here carries no material to say
+                // so — emit the reverse winding too, or the plane
+                // vanishes from below in other tools. GLB needs no
+                // extra triangles: its material is doubleSided.
+                // Only the pristine plane gets reverse triangles: an
+                // edited plane exports its authored winding, like any
+                // other edited mesh.
+                if object.kind == PrimitiveKind::Plane && object.evaluated.is_none() {
+                    out.push_str(&format!("f {a}/{a}/{a} {c}/{c}/{c} {b}/{b}/{b}\n"));
+                }
             }
         }
         offset += positions.len() as u32;
@@ -213,27 +313,58 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
     let mut accessors = Vec::new();
     let mut meshes = Vec::new();
     let mut nodes = Vec::new();
+    // glTF material/texture/image tables, built in order of
+    // first use so unused library materials stay out of the file.
+    let mut materials: Vec<serde_json::Value> = Vec::new();
+    let mut material_index: HashMap<MaterialId, usize> = HashMap::new();
+    let mut textures: Vec<serde_json::Value> = Vec::new();
+    let mut images: Vec<serde_json::Value> = Vec::new();
+    let mut uses_emissive_strength = false;
 
-    // Append one attribute/index array to the BIN chunk and return
-    // its accessor index. All element sizes are 4 bytes, so views
-    // stay 4-byte aligned; pad anyway to keep the invariant local.
-    let mut push_accessor = |bin: &mut Vec<u8>,
-                             bytes: &[u8],
-                             component_type: u32,
-                             count: usize,
-                             accessor_type: &str,
-                             min_max: Option<(Vec3, Vec3)>|
-     -> usize {
+    // Append bytes to the BIN chunk as a new buffer view and
+    // return its index. Views stay 4-byte aligned.
+    fn push_view(
+        bin: &mut Vec<u8>,
+        buffer_views: &mut Vec<serde_json::Value>,
+        bytes: &[u8],
+        target: Option<u32>,
+    ) -> usize {
         while !bin.len().is_multiple_of(4) {
             bin.push(0);
         }
         let view_index = buffer_views.len();
-        buffer_views.push(serde_json::json!({
+        let mut view = serde_json::json!({
             "buffer": 0,
             "byteOffset": bin.len(),
             "byteLength": bytes.len(),
-        }));
+        });
+        // 34962 ARRAY_BUFFER / 34963 ELEMENT_ARRAY_BUFFER;
+        // image views carry no target.
+        if let Some(target) = target {
+            view["target"] = serde_json::json!(target);
+        }
+        buffer_views.push(view);
         bin.extend_from_slice(bytes);
+        view_index
+    }
+
+    // Append one attribute/index array and return its accessor
+    // index. All element sizes are 4 bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn push_accessor(
+        bin: &mut Vec<u8>,
+        buffer_views: &mut Vec<serde_json::Value>,
+        accessors: &mut Vec<serde_json::Value>,
+        bytes: &[u8],
+        component_type: u32,
+        count: usize,
+        accessor_type: &str,
+        min_max: Option<(Vec3, Vec3)>,
+    ) -> usize {
+        // Index accessors are SCALAR unsigned int; everything
+        // else here is a vertex attribute.
+        let target = if component_type == 5125 { 34963 } else { 34962 };
+        let view_index = push_view(bin, buffer_views, bytes, Some(target));
         let mut accessor = serde_json::json!({
             "bufferView": view_index,
             "componentType": component_type,
@@ -246,10 +377,10 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
         }
         accessors.push(accessor);
         accessors.len() - 1
-    };
+    }
 
     for object in &objects {
-        let (positions, normals, indices) = baked_geometry(object);
+        let (positions, normals, uvs, indices, triangle_slots) = baked_geometry(object);
         if indices.is_empty() {
             // No faces (all deleted in edit mode): a zero-count
             // accessor is invalid glTF, so the object is skipped.
@@ -271,30 +402,151 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             .flat_map(|n| n.to_array())
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+        let uv_bytes: Vec<u8> = uvs
+            .iter()
+            .flat_map(|uv| *uv)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
 
         // 5126 = float, 5125 = unsigned int.
         let position_accessor = push_accessor(
             &mut bin,
+            &mut buffer_views,
+            &mut accessors,
             &position_bytes,
             5126,
             positions.len(),
             "VEC3",
             Some((min, max)),
         );
-        let normal_accessor =
-            push_accessor(&mut bin, &normal_bytes, 5126, normals.len(), "VEC3", None);
-        let index_accessor =
-            push_accessor(&mut bin, &index_bytes, 5125, indices.len(), "SCALAR", None);
+        let normal_accessor = push_accessor(
+            &mut bin,
+            &mut buffer_views,
+            &mut accessors,
+            &normal_bytes,
+            5126,
+            normals.len(),
+            "VEC3",
+            None,
+        );
+        // UVs only ship when a used slot material has a
+        // texture; an unused TEXCOORD_0 is validator noise and
+        // dead bytes in every untextured export.
+        let object_textured = used_slots(&triangle_slots).iter().any(|&slot| {
+            slot_material(scene, object, slot).is_some_and(|material| material.texture.is_some())
+        });
+        let uv_accessor = if object_textured {
+            Some(push_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &uv_bytes,
+                5126,
+                uvs.len(),
+                "VEC2",
+                None,
+            ))
+        } else {
+            None
+        };
 
+        // One primitive per used material slot, sharing the
+        // attribute accessors; each primitive gets its own
+        // index accessor with just its triangles.
+        let mut primitives = Vec::new();
+        for slot in used_slots(&triangle_slots) {
+            let group_indices: Vec<u32> = indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(triangle, _)| triangle_slots[*triangle] == slot)
+                .flat_map(|(_, triangle)| *triangle)
+                .collect();
+            if group_indices.is_empty() {
+                continue;
+            }
+            let index_bytes: Vec<u8> = group_indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+            let index_accessor = push_accessor(
+                &mut bin,
+                &mut buffer_views,
+                &mut accessors,
+                &index_bytes,
+                5125,
+                group_indices.len(),
+                "SCALAR",
+                None,
+            );
+            let slot_textured = slot_material(scene, object, slot)
+                .is_some_and(|material| material.texture.is_some());
+            let mut attributes = serde_json::json!({
+                "POSITION": position_accessor,
+                "NORMAL": normal_accessor,
+            });
+            if slot_textured {
+                if let Some(uv_accessor) = uv_accessor {
+                    attributes["TEXCOORD_0"] = serde_json::json!(uv_accessor);
+                }
+            }
+            let mut primitive = serde_json::json!({
+                "attributes": attributes,
+                "indices": index_accessor,
+                "mode": 4,
+            });
+            if let Some(material) = slot_material(scene, object, slot) {
+                let index = match material_index.get(&material.id) {
+                    Some(&index) => index,
+                    None => {
+                        let index = materials.len();
+                        let mut pbr = serde_json::json!({
+                            "baseColorFactor": material.base_color,
+                            "metallicFactor": material.metallic,
+                            "roughnessFactor": material.roughness,
+                        });
+                        if let Some(texture) = &material.texture {
+                            let view =
+                                push_view(&mut bin, &mut buffer_views, &texture.encoded, None);
+                            images.push(serde_json::json!({
+                                "bufferView": view,
+                                "mimeType": texture.format.mime(),
+                                "name": clean_name(&material.name),
+                            }));
+                            textures.push(serde_json::json!({
+                                "source": images.len() - 1,
+                                "sampler": 0,
+                            }));
+                            pbr["baseColorTexture"] =
+                                serde_json::json!({ "index": textures.len() - 1 });
+                        }
+                        let mut entry = serde_json::json!({
+                            "name": clean_name(&material.name),
+                            "pbrMetallicRoughness": pbr,
+                            "emissiveFactor": material.emissive,
+                            "doubleSided": true,
+                        });
+                        if material.base_color[3] < 0.999 {
+                            entry["alphaMode"] = serde_json::json!("BLEND");
+                        }
+                        if (material.emissive_strength - 1.0).abs() > f32::EPSILON {
+                            entry["extensions"] = serde_json::json!({
+                                "KHR_materials_emissive_strength": {
+                                    "emissiveStrength": material.emissive_strength,
+                                }
+                            });
+                            uses_emissive_strength = true;
+                        }
+                        materials.push(entry);
+                        material_index.insert(material.id, index);
+                        index
+                    }
+                };
+                primitive["material"] = serde_json::json!(index);
+            }
+            primitives.push(primitive);
+        }
         meshes.push(serde_json::json!({
             "name": object.name,
-            "primitives": [{
-                "attributes": { "POSITION": position_accessor, "NORMAL": normal_accessor },
-                "indices": index_accessor,
-                "material": 0,
-                "mode": 4,
-            }],
+            "primitives": primitives,
         }));
         nodes.push(serde_json::json!({
             "name": object.name,
@@ -321,15 +573,24 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
         gltf["scenes"] = serde_json::json!([{ "nodes": node_indices }]);
         gltf["nodes"] = serde_json::json!(nodes);
         gltf["meshes"] = serde_json::json!(meshes);
-        gltf["materials"] = serde_json::json!([{
-            "name": "Default",
-            "pbrMetallicRoughness": {
-                "baseColorFactor": [0.8, 0.8, 0.8, 1.0],
-                "metallicFactor": 0.0,
-                "roughnessFactor": 0.5,
-            },
-            "doubleSided": true,
-        }]);
+        if !materials.is_empty() {
+            gltf["materials"] = serde_json::json!(materials);
+        }
+        if !textures.is_empty() {
+            gltf["textures"] = serde_json::json!(textures);
+            gltf["images"] = serde_json::json!(images);
+            // One shared sampler: linear filtering, repeat wrap
+            // (box-projected UVs tile past 1 on large faces).
+            gltf["samplers"] = serde_json::json!([{
+                "magFilter": 9729,
+                "minFilter": 9987,
+                "wrapS": 10497,
+                "wrapT": 10497,
+            }]);
+        }
+        if uses_emissive_strength {
+            gltf["extensionsUsed"] = serde_json::json!(["KHR_materials_emissive_strength"]);
+        }
         gltf["accessors"] = serde_json::json!(accessors);
         gltf["bufferViews"] = serde_json::json!(buffer_views);
         gltf["buffers"] = serde_json::json!([{ "byteLength": bin.len() }]);
@@ -529,13 +790,22 @@ pub fn export_rbxmx(scene: &Scene, model_name: &str) -> String {
     out.push_str("\t\t</Properties>\n");
     let mut visited = HashSet::new();
     for root in roots {
-        write_rbx_item(&mut out, root, &children, &referents, 2, &mut visited);
+        write_rbx_item(
+            scene,
+            &mut out,
+            root,
+            &children,
+            &referents,
+            2,
+            &mut visited,
+        );
     }
     out.push_str("\t</Item>\n</roblox>\n");
     out
 }
 
 fn write_rbx_item(
+    scene: &Scene,
     out: &mut String,
     object: &ExportObject,
     children: &HashMap<ObjectId, Vec<&ExportObject>>,
@@ -587,13 +857,47 @@ fn write_rbx_item(
     out.push_str(&format!("{prop}</CoordinateFrame>\n"));
     out.push_str(&format!("{prop}<bool name=\"Anchored\">true</bool>\n"));
     out.push_str(&format!("{prop}<bool name=\"CanCollide\">true</bool>\n"));
-    // SmoothPlastic = 272, Light stone grey BrickColor = 208.
+    // SmoothPlastic = 272. Color and transparency come from
+    // material slot 0 (per-face slots do not survive into a
+    // Part); BrickColor stays the neutral default because
+    // Color3 is the authored color.
     out.push_str(&format!("{prop}<token name=\"Material\">272</token>\n"));
     out.push_str(&format!("{prop}<int name=\"BrickColor\">208</int>\n"));
+    if let Some(material) = slot_material(scene, object, 0) {
+        let srgb = |linear: f32| {
+            let c = linear.clamp(0.0, 1.0);
+            if c <= 0.0031308 {
+                c * 12.92
+            } else {
+                1.055 * c.powf(1.0 / 2.4) - 0.055
+            }
+        };
+        out.push_str(&format!("{prop}<Color3 name=\"Color\">\n"));
+        out.push_str(&format!(
+            "{prop}\t<R>{}</R>\n",
+            fmt_xml(srgb(material.base_color[0]))
+        ));
+        out.push_str(&format!(
+            "{prop}\t<G>{}</G>\n",
+            fmt_xml(srgb(material.base_color[1]))
+        ));
+        out.push_str(&format!(
+            "{prop}\t<B>{}</B>\n",
+            fmt_xml(srgb(material.base_color[2]))
+        ));
+        out.push_str(&format!("{prop}</Color3>\n"));
+        let transparency = (1.0 - material.base_color[3]).clamp(0.0, 1.0);
+        if transparency > 0.0 {
+            out.push_str(&format!(
+                "{prop}<float name=\"Transparency\">{}</float>\n",
+                fmt_xml(transparency)
+            ));
+        }
+    }
     out.push_str(&format!("{inner}</Properties>\n"));
     if let Some(kids) = children.get(&object.id) {
         for kid in kids {
-            write_rbx_item(out, kid, children, referents, depth + 1, visited);
+            write_rbx_item(scene, out, kid, children, referents, depth + 1, visited);
         }
     }
     out.push_str(&format!("{indent}</Item>\n"));
@@ -622,7 +926,7 @@ mod tests {
         let second = scene.add_primitive(PrimitiveKind::Cube);
         let obj = export_obj(&scene);
         assert_eq!(obj.lines().filter(|l| l.starts_with("v ")).count(), 48);
-        assert!(obj.contains("f 25//25"), "second cube indices offset");
+        assert!(obj.contains("f 25/25/25"), "second cube indices offset");
 
         scene.get_mut(second).unwrap().visible = false;
         let obj = export_obj(&scene);
@@ -799,20 +1103,22 @@ mod tests {
     #[test]
     fn mirrored_cube_winding_flips_in_obj_and_glb() {
         let plain = export_obj(&Scene::starter());
-        assert!(plain.contains("f 1//1 2//2 3//3"), "plain first face");
+        assert!(plain.contains("f 1/1/1 2/2/2 3/3/3"), "plain first face");
         assert_obj_faces_outward(&plain);
 
         let mut scene = Scene::starter();
         scene.get_mut(ObjectId(0)).unwrap().transform.scale = Vec3::new(-1.0, 1.0, 1.0);
         let mirrored = export_obj(&scene);
         assert!(
-            mirrored.contains("f 1//1 3//3 2//2"),
+            mirrored.contains("f 1/1/1 3/3/3 2/2/2"),
             "mirrored first face flips winding"
         );
-        assert!(!mirrored.contains("f 1//1 2//2 3//3"));
+        assert!(!mirrored.contains("f 1/1/1 2/2/2 3/3/3"));
         assert_obj_faces_outward(&mirrored);
 
-        // Same flip in the GLB index buffer (accessor 2).
+        // Same flip in the GLB index buffer (accessor 2:
+        // position, normal, then indices; UVs ship only with
+        // a texture).
         let glb = export_glb(&scene);
         let read_u32 = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap());
         let json_len = read_u32(12) as usize;
@@ -844,10 +1150,10 @@ mod tests {
         let obj = export_obj(&scene);
         let faces: Vec<&str> = obj.lines().filter(|l| l.starts_with("f ")).collect();
         assert_eq!(faces.len(), 4, "2 triangles x 2 windings: {faces:?}");
-        assert!(faces.contains(&"f 1//1 2//2 3//3"));
-        assert!(faces.contains(&"f 1//1 3//3 2//2"), "reverse winding");
-        assert!(faces.contains(&"f 1//1 3//3 4//4"));
-        assert!(faces.contains(&"f 1//1 4//4 3//3"), "reverse winding");
+        assert!(faces.contains(&"f 1/1/1 2/2/2 3/3/3"));
+        assert!(faces.contains(&"f 1/1/1 3/3/3 2/2/2"), "reverse winding");
+        assert!(faces.contains(&"f 1/1/1 3/3/3 4/4/4"));
+        assert!(faces.contains(&"f 1/1/1 4/4/4 3/3/3"), "reverse winding");
     }
 
     #[test]
@@ -1034,5 +1340,85 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_slice(&glb[20..20 + json_len]).expect("JSON chunk parses");
         assert!(json.get("meshes").is_none());
+    }
+    #[test]
+    fn multi_material_textured_export() {
+        use crate::material::{encode_png, TextureData, MATERIAL_PRESETS};
+        let mut scene = Scene::starter();
+        // Slot 0: textured default. Slot 1: glass (BLEND).
+        // Slot 2: neon (emissive strength extension).
+        let png = encode_png(2, 2, &[0, 255, 0, 255].repeat(4)).expect("png");
+        scene.material_mut(crate::MaterialId(0)).unwrap().texture =
+            Some(TextureData::import(&png).expect("texture"));
+        for label in ["Glass", "Neon"] {
+            let id = scene.add_material();
+            let preset = MATERIAL_PRESETS.iter().find(|p| p.label == label).unwrap();
+            let material = scene.material_mut(id).unwrap();
+            material.name = label.to_string();
+            material.apply_preset(preset);
+            scene.add_material_slot(ObjectId(0), id).expect("slot");
+        }
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .assign_face_material(&[0], 1)
+            .expect("glass face");
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .assign_face_material(&[1], 2)
+            .expect("neon face");
+
+        // OBJ: vt lines and one usemtl group per used slot.
+        let obj = export_obj(&scene);
+        assert_eq!(obj.lines().filter(|l| l.starts_with("vt ")).count(), 24);
+        assert!(obj.contains("usemtl Material"), "{obj}");
+        assert!(obj.contains("usemtl Glass"));
+        assert!(obj.contains("usemtl Neon"));
+        assert!(obj.contains("texture in GLB export only"));
+
+        // GLB: three materials, three primitives, embedded image.
+        let glb = export_glb(&scene);
+        let read_u32 = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap());
+        let json_len = read_u32(12) as usize;
+        let json: serde_json::Value =
+            serde_json::from_slice(&glb[20..20 + json_len]).expect("JSON chunk parses");
+        assert_eq!(json["materials"].as_array().unwrap().len(), 3);
+        assert_eq!(json["meshes"][0]["primitives"].as_array().unwrap().len(), 3);
+        // Materials are ordered by first use (glass face first),
+        // so look them up by name.
+        let by_name = |name: &str| {
+            json["materials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("material {name} in {json}"))
+                .clone()
+        };
+        assert_eq!(
+            by_name("Material")["pbrMetallicRoughness"]["baseColorTexture"]["index"],
+            0
+        );
+        assert_eq!(json["images"][0]["mimeType"], "image/png");
+        assert_eq!(by_name("Glass")["alphaMode"], "BLEND");
+        assert_eq!(json["extensionsUsed"][0], "KHR_materials_emissive_strength");
+        assert_eq!(
+            by_name("Neon")["extensions"]["KHR_materials_emissive_strength"]["emissiveStrength"],
+            3.0
+        );
+        // TEXCOORD_0 only on the textured primitive.
+        let textured = json["meshes"][0]["primitives"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["attributes"]["TEXCOORD_0"].is_number())
+            .count();
+        assert_eq!(textured, 1);
+
+        // RBXMX: slot 0 color present, no transparency (opaque).
+        let xml = export_rbxmx(&scene, "Model");
+        assert!(xml.contains("<Color3 name=\"Color\">"), "{xml}");
+        assert!(!xml.contains("Transparency"));
     }
 }
