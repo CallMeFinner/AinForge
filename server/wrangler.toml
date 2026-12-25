@@ -12,4 +12,7 @@ REDIRECT_URI = "https://ainforge.kaizenkurosakiyt.workers.dev/auth/discord/callb
 [[d1_databases]]
 binding = "DB"
 database_name = "ainforge"
-database_id = "REPLACE_WITH_D1_ID"
+database_id = "561c9fe6-8c00-4189-acc3-bacdccca50e2"
+
+[observability]
+enabled = true

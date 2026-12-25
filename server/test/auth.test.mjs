@@ -51,11 +51,13 @@ test("poll: pending -> ok -> consumed (second poll 410)", async () => {
 
   // Token exchange went to Discord form-urlencoded with the env secret.
   assert.equal(discord.tokenRequests.length, 1);
-  const form = discord.tokenRequests[0].body;
+  const form = new URLSearchParams(discord.tokenRequests[0].body);
   assert.equal(form.get("grant_type"), "authorization_code");
   assert.equal(form.get("client_id"), "1017696251510272060");
   assert.equal(form.get("client_secret"), "test-only-value");
   assert.equal(form.get("redirect_uri"), `${BASE}/auth/discord/callback`);
+  assert.match(discord.tokenRequests[0].headers["User-Agent"], /^AinForge /);
+  assert.match(discord.meRequests[0].headers["User-Agent"], /^AinForge /);
   assert.equal(
     discord.meRequests[0].headers.Authorization,
     "Bearer discord-access-token",
@@ -77,7 +79,8 @@ test("callback with wrong state is rejected (state mismatch)", async () => {
   await call(`/auth/start?code=${code}`);
   const res = await call(`/auth/discord/callback?code=dc&state=${"f".repeat(64)}`);
   assert.equal(res.status, 400);
-  assert.equal((await res.json()).error, "state_mismatch");
+  assert.match(res.headers.get("Content-Type"), /text\/html/);
+  assert.match(await res.text(), /Sign-in failed/);
   // Login is still pending, not completed by the bad callback.
   const poll = await (await call("/auth/poll", jsonInit("POST", { code }))).json();
   assert.deepEqual(poll, { status: "pending" });
@@ -141,6 +144,18 @@ test("Discord token exchange failure is 502 and login stays pending", async () =
   const state = new URL(start.headers.get("Location")).searchParams.get("state");
   const res = await call(`/auth/discord/callback?code=dc&state=${state}`);
   assert.equal(res.status, 502);
+  assert.match(await res.text(), /Sign-in failed/);
   const poll = await (await call("/auth/poll", jsonInit("POST", { code }))).json();
   assert.deepEqual(poll, { status: "pending" });
+});
+
+test("Discord fetch throwing is a readable 502 page, not internal_error", async () => {
+  const { call, env } = makeServer();
+  env.__fetch = async () => { throw new TypeError("Illegal invocation"); };
+  const { code } = await (await call("/auth/code", { method: "POST" })).json();
+  const start = await call(`/auth/start?code=${code}`);
+  const state = new URL(start.headers.get("Location")).searchParams.get("state");
+  const res = await call(`/auth/discord/callback?code=dc&state=${state}`);
+  assert.equal(res.status, 502);
+  assert.match(await res.text(), /Sign-in failed/);
 });

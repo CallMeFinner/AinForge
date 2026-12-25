@@ -30,8 +30,10 @@ pub fn init_android(vm: usize, activity: usize) {
 /// strings for the account panel; this never panics.
 pub fn open_url(url: &str) -> Result<(), String> {
     if !crate::cloud::is_https_url(url) {
+        log::warn!("browser open refused: non-https sign-in link");
         return Err("Refused to open a non-https sign-in link.".to_string());
     }
+    log::info!("browser open requested for sign-in link");
     #[cfg(target_os = "android")]
     {
         android::open(url)
@@ -119,9 +121,18 @@ mod android {
         })
     }
 
-    /// `startActivity(new Intent(ACTION_VIEW, Uri.parse(url)))`.
-    /// Started from the activity itself, so no
-    /// FLAG_ACTIVITY_NEW_TASK is needed.
+    /// `startActivity` an `ACTION_VIEW` intent for the URL.
+    ///
+    /// FLAG_ACTIVITY_NEW_TASK + CATEGORY_BROWSABLE are
+    /// required in practice: on kaizen's OPPO A3x (2026-12-26)
+    /// a plain ACTION_VIEW startActivity from the
+    /// NativeActivity thread returned success but no browser
+    /// appeared — Android's background-activity-launch
+    /// restrictions can silently drop launches that are not
+    /// in a new task. BROWSABLE also keeps the intent
+    /// resolvable to a real browser. (A runOnUiThread route
+    /// would need a Java Runnable helper class, which this
+    /// app deliberately does not ship.)
     fn open_with_activity(
         env: &mut Env,
         activity: &JObject,
@@ -143,12 +154,28 @@ mod android {
             jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
             &[JValue::Object(&action), JValue::Object(&uri)],
         )?;
+        // Intent.FLAG_ACTIVITY_NEW_TASK.
+        env.call_method(
+            &intent,
+            jni_str!("addFlags"),
+            jni_sig!("(I)Landroid/content/Intent;"),
+            &[JValue::Int(0x1000_0000)],
+        )?;
+        // Intent.CATEGORY_BROWSABLE's value.
+        let browsable = env.new_string("android.intent.category.BROWSABLE")?;
+        env.call_method(
+            &intent,
+            jni_str!("addCategory"),
+            jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"),
+            &[JValue::Object(&browsable)],
+        )?;
         env.call_method(
             activity,
             jni_str!("startActivity"),
             jni_sig!("(Landroid/content/Intent;)V"),
             &[JValue::Object(&intent)],
         )?;
+        log::info!("browser intent started (NEW_TASK + BROWSABLE)");
         Ok(())
     }
 }

@@ -29,7 +29,9 @@ const DEFAULT_REDIRECT_URI =
 export function createHandler(options = {}) {
   return async function handle(request, env = {}) {
     const store = env.__store ?? options.store ?? createD1Store(env.DB);
-    const fetchFn = env.__fetch ?? options.fetchFn ?? globalThis.fetch;
+    // Wrap, never pass bare globalThis.fetch around: an unbound fetch
+    // can throw "Illegal invocation" in the Workers runtime.
+    const fetchFn = env.__fetch ?? options.fetchFn ?? ((url, init) => globalThis.fetch(url, init));
     const now = () =>
       env.__now ? env.__now() : options.now ? options.now() : Math.floor(Date.now() / 1000);
     const ctx = { request, env, store, fetchFn, now, url: new URL(request.url) };
@@ -128,45 +130,62 @@ async function authStart(ctx) {
 }
 
 async function authCallback(ctx) {
+  // Browser-facing route: failures are a readable page, not raw JSON.
   const discordCode = ctx.url.searchParams.get("code");
   const state = ctx.url.searchParams.get("state");
-  if (!discordCode || !state) return json({ error: "missing_code_or_state" }, 400);
-  if (!ctx.env.DISCORD_CLIENT_SECRET) {
-    return json({ error: "server_misconfigured" }, 500);
-  }
+  if (!discordCode || !state) return signInFailed(400);
+  if (!ctx.env.DISCORD_CLIENT_SECRET) return signInFailed(500);
 
   const login = await ctx.store.getLoginByStateHash(await sha256Hex(state));
-  if (!login || login.status !== "pending") {
-    return json({ error: "state_mismatch" }, 400);
-  }
+  if (!login || login.status !== "pending") return signInFailed(400);
   if (login.expires_at <= ctx.now()) {
     await ctx.store.deleteLogin(login.code_hash);
-    return json({ error: "expired_or_unknown" }, 410);
+    return signInFailed(410);
   }
 
   // Exchange the code server-side; the secret goes only to Discord.
-  const tokenRes = await ctx.fetchFn(DISCORD_TOKEN_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: ctx.env.DISCORD_CLIENT_ID ?? DEFAULT_CLIENT_ID,
-      client_secret: ctx.env.DISCORD_CLIENT_SECRET,
-      code: discordCode,
-      grant_type: "authorization_code",
-      redirect_uri: ctx.env.REDIRECT_URI ?? DEFAULT_REDIRECT_URI,
-    }),
-  });
-  if (!tokenRes.ok) return json({ error: "discord_token_failed" }, 502);
+  // Discord requires a User-Agent; without one its edge answers
+  // 403 (error 1010). Body as a plain string for runtime safety.
+  const discordHeaders = {
+    "User-Agent": "AinForge (https://ainforge.kaizenkurosakiyt.workers.dev, 1.0)",
+  };
+  let tokenRes;
+  try {
+    tokenRes = await ctx.fetchFn(DISCORD_TOKEN_URL, {
+      method: "POST",
+      headers: { ...discordHeaders, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: ctx.env.DISCORD_CLIENT_ID ?? DEFAULT_CLIENT_ID,
+        client_secret: ctx.env.DISCORD_CLIENT_SECRET,
+        code: discordCode,
+        grant_type: "authorization_code",
+        redirect_uri: ctx.env.REDIRECT_URI ?? DEFAULT_REDIRECT_URI,
+      }).toString(),
+    });
+  } catch (err) {
+    console.error("discord token fetch failed", err?.message ?? err);
+    return signInFailed(502);
+  }
+  if (!tokenRes.ok) {
+    console.error("discord token exchange status", tokenRes.status);
+    return signInFailed(502);
+  }
   const tokenBody = await tokenRes.json().catch(() => null);
-  if (!tokenBody?.access_token) return json({ error: "discord_token_failed" }, 502);
+  if (!tokenBody?.access_token) return signInFailed(502);
 
-  const meRes = await ctx.fetchFn(DISCORD_ME_URL, {
-    headers: { Authorization: `Bearer ${tokenBody.access_token}` },
-  });
-  if (!meRes.ok) return json({ error: "discord_user_failed" }, 502);
+  let meRes;
+  try {
+    meRes = await ctx.fetchFn(DISCORD_ME_URL, {
+      headers: { ...discordHeaders, Authorization: `Bearer ${tokenBody.access_token}` },
+    });
+  } catch (err) {
+    console.error("discord user fetch failed", err?.message ?? err);
+    return signInFailed(502);
+  }
+  if (!meRes.ok) return signInFailed(502);
   const me = await meRes.json().catch(() => null);
   if (!me || typeof me.id !== "string" || typeof me.username !== "string") {
-    return json({ error: "discord_user_failed" }, 502);
+    return signInFailed(502);
   }
   const user = { id: me.id, username: me.username, avatar: me.avatar ?? null };
 
@@ -191,7 +210,7 @@ async function authCallback(ctx) {
   });
   if (!completed) {
     await ctx.store.deleteSession(tokenHash);
-    return json({ error: "expired_or_unknown" }, 410);
+    return signInFailed(410);
   }
 
   return new Response(SIGNED_IN_HTML, {
@@ -417,6 +436,42 @@ async function sha256Hex(text) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
+
+function signInFailed(status) {
+  return new Response(SIGN_IN_FAILED_HTML, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+const SIGN_IN_FAILED_HTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AinForge</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+         background: #0a0a0a; color: #e5e5e5;
+         font-family: system-ui, sans-serif; text-align: center; }
+  main { padding: 2rem; }
+  h1 { font-size: 1.4rem; font-weight: 600; margin: 0 0 .5rem; }
+  p { color: #a3a3a3; margin: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sign-in failed</h1>
+  <p>Go back to AinForge and try signing in again.</p>
+</main>
+</body>
+</html>
+`;
 
 const SIGNED_IN_HTML = `<!doctype html>
 <html lang="en">

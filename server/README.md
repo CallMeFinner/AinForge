@@ -138,37 +138,28 @@ worst case; typical projects are far smaller). The handler is kept
 small and does a handful of indexed queries per request to stay within
 the Workers 10 ms CPU budget.
 
-## Deploy (manual, by kaizen)
+## Deploy status
 
-Nothing here is deployed automatically. From this `server/` folder,
-with Wrangler installed and logged in:
+Deployed 2026-12-25 to kaizen's Cloudflare account:
+Worker `ainforge` at https://ainforge.kaizenkurosakiyt.workers.dev,
+D1 database `ainforge` (ID in `wrangler.toml`), schema applied.
+Verified live: `POST /auth/code` returns a login code and
+`GET /api/me` without a session returns 401.
 
-1. Create the database:
-   ```
-   wrangler d1 create ainforge
-   ```
-2. Put the returned database ID into `wrangler.toml`, replacing
-   `REPLACE_WITH_D1_ID`.
-3. Apply the schema:
-   ```
-   wrangler d1 execute ainforge --remote --file=schema.sql
-   ```
-4. Set the Discord client secret. **Kaizen enters this himself** in the
-   terminal prompt — never paste it in chat or commit it anywhere:
-   ```
-   wrangler secret put DISCORD_CLIENT_SECRET
-   ```
-5. Deploy:
-   ```
-   wrangler deploy
-   ```
-6. In the Discord developer portal, for application
-   `1017696251510272060`, add this exact OAuth2 redirect URI:
-   ```
-   https://ainforge.kaizenkurosakiyt.workers.dev/auth/discord/callback
-   ```
-   It must match `REDIRECT_URI` in `wrangler.toml` character for
-   character, or Discord will reject the login.
+One step remains before Discord sign-in works: set the
+`DISCORD_CLIENT_SECRET` Worker secret. **Kaizen enters this himself** —
+Cloudflare dashboard → Workers & Pages → ainforge → Settings →
+Variables and Secrets → Add → Secret, name `DISCORD_CLIENT_SECRET`,
+value from the Discord developer portal. Never paste it in chat or
+commit it anywhere. Until it is set, the Discord callback fails and
+sign-in cannot complete; everything else runs.
+
+The Discord redirect URI is already added in the developer portal for
+application `1017696251510272060`:
+`https://ainforge.kaizenkurosakiyt.workers.dev/auth/discord/callback`
+
+To redeploy after code changes, from this `server/` folder with
+Wrangler installed and logged in: `wrangler deploy`.
 
 For local development, copy the secret into a `.dev.vars` file
 (git-ignored) as `DISCORD_CLIENT_SECRET=...` and run `wrangler dev`

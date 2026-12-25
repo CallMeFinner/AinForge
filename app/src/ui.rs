@@ -3337,6 +3337,29 @@ fn account_panel(ctx: &egui::Context, editor: &mut Editor) {
                         );
                         ui.add_space(8.0);
                     }
+                    if let Some(url) = editor.login_url.clone() {
+                        // Fallback if no browser appeared (seen on
+                        // the A3x): retry the intent, or copy the
+                        // link to paste into any browser.
+                        ui.horizontal(|ui| {
+                            if button(ui, "Open browser", 170.0, true, true).clicked() {
+                                match crate::browser::open_url(&url) {
+                                    Ok(()) => {
+                                        editor.account_status =
+                                            "Finish signing in in your browser, then come back here."
+                                                .to_string();
+                                    }
+                                    Err(error) => editor.account_status = error,
+                                }
+                            }
+                            if button(ui, "Copy link", 170.0, true, false).clicked() {
+                                ui.ctx().copy_text(url.clone());
+                                editor.account_status =
+                                    "Link copied. Paste it in your browser.".to_string();
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
                     ui.horizontal(|ui| {
                         if button(ui, "Cancel", 170.0, true, false).clicked() {
                             editor.cancel_sign_in();
