@@ -2,7 +2,7 @@
 
 Model, sculpt, and animate in 3D on an Android phone.
 
-AinoForge 3D is a 3D creation app built for phones first. It is online: you sign in with Discord, your projects save to the cloud, and finished work can be published to a gallery for other creators to see and download.
+AinoForge is a 3D creation app built for phones first. It is online: you sign in with Discord, your projects save to the cloud, and finished work can be published to a gallery for other creators to see and download.
 
 Blender is the reference for what tools creators expect. AinoForge uses the same kinds of systems, written from scratch in Rust and sized for a phone GPU. It is not a Blender port and it does not copy Blender code.
 
@@ -23,13 +23,6 @@ The build order is in [ROADMAP.md](ROADMAP.md). How the app is put together is i
 - Export: OBJ and glTF (.glb), so models work in game engines and other 3D tools.
 - Online: Discord sign-in, cloud projects, public gallery, downloadable community assets.
 
-## What it will not do
-
-Path tracing, fluid and volume simulation, and full Geometry Nodes are out. A phone GPU cannot run them well, and pretending otherwise would make the app slow for everyone. Lighting is faked and baked where needed, the same trade mobile games make.
-
-## Tech
-
-Rust core, wgpu for Vulkan and GLES rendering, winit and android-activity for window and touch input, egui for the editor interface. C++ only if a library has no Rust equivalent or a measured bottleneck needs it.
 
 Package name: `com.ainsoft.forge`. Target: arm64 and armv7 Android phones, landscape editor layout.
 
