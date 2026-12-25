@@ -101,11 +101,11 @@ jobs:
             -o android/app/src/main/jniLibs \
             build -p ainforge --release
 
+      # Rust library already built above; skip the gradle hook
+      # that would compile it a second time.
       - name: Build debug APK
         working-directory: android
-        # Rust library already built above; skip the gradle hook
-          # that would compile it a second time.
-          run: gradle assembleDebug -Pabi=${{ matrix.variant }} -PskipRustBuild --no-daemon
+        run: gradle assembleDebug -Pabi=${{ matrix.variant }} -PskipRustBuild --no-daemon
 
       - name: Rename APK
         run: cp android/app/build/outputs/apk/debug/app-debug.apk AinForge-${{ matrix.variant }}-debug.apk
