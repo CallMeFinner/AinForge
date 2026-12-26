@@ -82,7 +82,6 @@ impl Editor {
             show_presets: false,
             error: None,
         });
-        self.show_menu = false;
         self.show_add = false;
         self.status = format!(
             "Material nodes · {} — tap an output socket, then an input socket",

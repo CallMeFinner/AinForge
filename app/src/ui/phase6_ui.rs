@@ -421,40 +421,6 @@ pub(crate) fn curve_strip(ui: &mut egui::Ui, editor: &mut Editor) {
     );
 }
 
-/// Curve Edit tool-rail section under the tools: the same
-/// point actions as the bottom strip, in rail tiles, plus
-/// Convert. (Tiles need icons; reuse the closest existing
-/// ones so no new icon set is invented for one mode.)
-pub(crate) fn curve_rail(ui: &mut egui::Ui, editor: &mut Editor) {
-    rail_section(ui, "Curve");
-    ui.add_space(8.0);
-    if rail_tile_row(ui, "+ Point", Icon::Extrude, false).clicked() {
-        editor.curve_add_point();
-    }
-    ui.add_space(8.0);
-    if rail_tile_row(ui, "Delete Pt", Icon::Delete, false).clicked() {
-        editor.curve_delete_point();
-    }
-    ui.add_space(8.0);
-    if rail_tile_row(ui, "Handle", Icon::Rotate, false).clicked() {
-        editor.curve_cycle_handle();
-    }
-    ui.add_space(8.0);
-    let cyclic = editor
-        .selected_curve()
-        .and_then(|id| editor.scene.get(id))
-        .and_then(|o| o.curve.as_ref())
-        .is_some_and(|curve| curve.cyclic);
-    if rail_tile_row(ui, "Cyclic", Icon::LoopCut, cyclic).clicked() {
-        editor.curve_toggle_cyclic();
-    }
-    ui.add_space(8.0);
-    if rail_tile_row(ui, "To Mesh", Icon::Bevel, false).clicked() {
-        editor.convert_selected_to_mesh();
-    }
-    ui.add_space(4.0);
-}
-
 /// Viewport overlay for curve Edit: evaluated spine, handle
 /// lines, control points (orange), selected point ringed,
 /// its handles as smaller circles. Drawn in egui over the

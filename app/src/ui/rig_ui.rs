@@ -58,7 +58,7 @@ impl Editor {
                 "Rig {name} · Bones — tap a bone, drag Move/Rotate, Add Bone extends the chain"
             ),
             RigSubMode::Pose => {
-                format!("Rig {name} · Pose — tap a bone, drag Rotate rings, Insert Key keys it")
+                format!("Rig {name} · Pose — tap a bone, drag Rotate rings, Key Bone keys it")
             }
         };
     }
@@ -716,30 +716,6 @@ pub fn rig_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             .auto_shrink([false, false])
             .scroll_source(egui::scroll_area::ScrollSource::ALL)
             .show(ui, |ui| {
-                // Sub-mode toggle: same control in the panel and
-                // the bottom strip, so either thumb finds it.
-                ui.horizontal(|ui| {
-                    for (label, submode) in
-                        [("Bones", RigSubMode::Bones), ("Pose", RigSubMode::Pose)]
-                    {
-                        if button(ui, label, 94.0, true, editor.rig_submode == submode).clicked() {
-                            editor.rig_submode = submode;
-                            editor.rig_tool = match submode {
-                                RigSubMode::Bones => Tool::Move,
-                                RigSubMode::Pose => Tool::Rotate,
-                            };
-                            editor.status = match submode {
-                                RigSubMode::Bones => {
-                                    "Bones — edit rest head/tail/parent".to_string()
-                                }
-                                RigSubMode::Pose => {
-                                    "Pose — rotate bones, Insert Key keys them".to_string()
-                                }
-                            };
-                        }
-                    }
-                });
-                ui.add_space(8.0);
                 if button(ui, "+ Add Armature", 196.0, true, false).clicked() {
                     editor.add_armature_action();
                     return;
@@ -757,10 +733,6 @@ pub fn rig_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                             .color(ORANGE),
                     );
                     ui.add_space(6.0);
-                    if button(ui, "Add Armature first", 196.0, true, true).clicked() {
-                        editor.add_armature_action();
-                        return;
-                    }
                     ui.add_space(10.0);
                 }
                 if let Some(armature_id) = editor.selected_armature() {
@@ -846,16 +818,6 @@ fn armature_section(
         }
         ui.add_space(4.0);
     }
-    ui.horizontal(|ui| {
-        if button(ui, "+ Bone", 94.0, bones.len() < MAX_BONES, false).clicked() {
-            editor.add_bone_action();
-        }
-        if button(ui, "Delete", 94.0, editor.selected_bone.is_some(), false).clicked() {
-            editor.delete_bone_action();
-        }
-    });
-    ui.add_space(10.0);
-
     let Some(bone_id) = editor.selected_bone else {
         return;
     };
@@ -1006,17 +968,10 @@ fn armature_section(
             }
         }
         ui.horizontal(|ui| {
-            if button(ui, "Key Bone", 94.0, true, false).clicked() {
-                editor.key_bone_action(false);
-            }
-            if button(ui, "Key All", 94.0, true, false).clicked() {
+            if button(ui, "Key All", 196.0, true, false).clicked() {
                 editor.key_bone_action(true);
             }
         });
-        ui.add_space(4.0);
-        if button(ui, "Reset Pose", 196.0, true, false).clicked() {
-            editor.reset_pose_action();
-        }
     }
     // Bound meshes, tap to jump to weights/shape keys.
     let bound: Vec<(ObjectId, String)> = editor

@@ -18,9 +18,7 @@ mod rig_ui;
 mod timeline;
 
 use node_editor::node_editor_overlay;
-use phase6_ui::{
-    curve_props, curve_rail, curve_strip, draw_curve_overlay, text_dialog, text_props,
-};
+use phase6_ui::{curve_props, curve_strip, draw_curve_overlay, text_dialog, text_props};
 use rig_ui::{draw_bones, rig_panel};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -69,19 +67,28 @@ const ACTIVE_BG: Color32 = Color32::from_rgb(0x33, 0x39, 0x46);
 // Fixed Thumb Forge slots. These never change with mode or
 // panel, so the viewport only resizes when a right panel opens
 // or closes, never while switching tools, modes, or panels.
-const TOP_BAR_H: f32 = 62.0;
+// Desktop-style frame: menu bar, toolbar, tool column, docked
+// sidebar (outliner over properties) and a bottom strip.
+const MENU_BAR_H: f32 = 48.0;
+const TOOLBAR_H: f32 = 58.0;
 const BOTTOM_STRIP_H: f32 = 64.0;
 /// Timeline panel height: two 48-point control rows plus
 /// padding. The bottom slot grows only when the timeline
 /// opens/closes — never while scrubbing or playing.
 const TIMELINE_H: f32 = 264.0;
 const LEFT_RAIL_W: f32 = 92.0;
-const RIGHT_RAIL_W: f32 = 68.0;
+const LEFT_RAIL_MAX_W: f32 = 200.0;
 /// Every right panel shares this slot width and padding.
-const RIGHT_PANEL_W: f32 = 224.0;
+const DOCK_W: f32 = 320.0;
+const DOCK_MIN_W: f32 = 290.0;
+const DOCK_MAX_W: f32 = 520.0;
+/// Touch reach of a side panel's drag-to-resize edge.
+const RESIZE_GRAB: f32 = 16.0;
+/// Seconds for hover, press and selection transitions.
+const ANIM_S: f32 = 0.16;
 const PANEL_PAD: f32 = 14.0;
-/// Hamburger dropdown total width (content + frame padding).
-const MENU_W: f32 = 280.0;
+/// Menu-bar dropdown content width.
+const MENU_W: f32 = 260.0;
 /// One corner radius for floating panels, one for controls.
 const RADIUS_PANEL: u8 = 14;
 const RADIUS_CONTROL: u8 = 10;
@@ -123,7 +130,6 @@ impl Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RightPanel {
-    Tree,
     Props,
     Mods,
     Mat,
@@ -519,11 +525,12 @@ pub struct Editor {
     /// Center viewport in egui points; the app converts to pixels
     /// for the wgpu viewport and scissor.
     pub viewport_rect: Rect,
+    /// Left tool column visibility (its X button hides it).
+    show_tools: bool,
     history: History,
     project_name: String,
     status: String,
     data_dir: Option<PathBuf>,
-    show_menu: bool,
     show_about: bool,
     show_add: bool,
     save_as_name: String,
@@ -801,13 +808,13 @@ impl Editor {
             mode: Mode::Object,
             shading: Shading::Solid,
             quality: Quality::platform_default(),
-            panel: None,
+            panel: Some(RightPanel::Props),
             viewport_rect: Rect::NOTHING,
+            show_tools: true,
             history: History::new(),
             project_name: "Untitled".to_string(),
             status: "Drag to orbit · two fingers pan and pinch · tap to select".to_string(),
             data_dir,
-            show_menu: false,
             show_about: false,
             show_add: false,
             save_as_name: "Untitled".to_string(),
@@ -1103,6 +1110,40 @@ impl Editor {
                 .is_some_and(|o| o.name != self.name_edit.trim()),
             None => false,
         }
+    }
+
+    fn timeline_open(&self) -> bool {
+        self.show_timeline && matches!(self.mode, Mode::Object | Mode::Rig)
+    }
+
+    fn toggle_render(&mut self) {
+        self.show_render = !self.show_render;
+        self.show_add = false;
+        self.render_quality = self.quality;
+    }
+
+    fn toggle_timeline(&mut self) {
+        self.show_timeline = !self.show_timeline;
+        if !self.show_timeline {
+            self.playing = false;
+            self.status = "Authored pose".to_string();
+            return;
+        }
+        if self.scene.animation.tracks.is_empty() {
+            self.autokey = true;
+        }
+        self.show_add = false;
+        self.show_render = false;
+        if !matches!(self.mode, Mode::Object | Mode::Rig) {
+            self.set_mode(Mode::Object);
+        }
+        self.status = format!(
+            "Timeline — frame {} of {}–{} at {} fps",
+            self.key_frame(),
+            self.scene.animation.frame_start,
+            self.scene.animation.frame_end,
+            self.scene.animation.fps
+        );
     }
 
     /// Switches the right panel, committing Properties edits
@@ -6510,7 +6551,7 @@ impl Editor {
             self.status =
                 if self.rig_submode == RigSubMode::Pose && self.show_timeline && !self.autokey {
                     format!(
-                        "Posed {bone_name} — Insert Key keeps it at frame {}",
+                        "Posed {bone_name} — Key Bone keeps it at frame {}",
                         self.key_frame()
                     )
                 } else {
@@ -6538,7 +6579,7 @@ impl Editor {
                 if self.show_timeline && !self.autokey {
                     self.posed_unkeyed = Some(drag.id);
                     self.status = format!(
-                        "{verb} {name} — Insert Key keeps this pose at frame {}",
+                        "{verb} {name} — Key Bone keeps this pose at frame {}",
                         self.key_frame()
                     );
                 }
@@ -6821,6 +6862,7 @@ fn apply_theme(ctx: &egui::Context) {
     // including built-in widgets (checkbox, DragValue, slider).
     style.spacing.interact_size = vec2(48.0, 48.0);
     style.spacing.slider_rail_height = 8.0;
+    style.interaction.resize_grab_radius_side = RESIZE_GRAB;
     // Scrollbars must read at rest: egui's floating default is
     // fully transparent until hover, which on a phone (no
     // hover) made scrollable rails and panels look fixed.
@@ -6847,20 +6889,18 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     editor.ensure_avatar();
     editor.floating_rects.clear();
     ctx.root_ui(|ui| {
-        top_bar(ui, editor, fps);
-        bottom_strip(ui, editor);
-        tool_rail(ui, editor);
-        right_rail(ui, editor);
-        if let Some(panel) = editor.panel {
-            match panel {
-                RightPanel::Tree => tree_panel(ui, editor),
-                RightPanel::Props => props_panel(ui, editor),
-                RightPanel::Mods => mods_panel(ui, editor),
-                RightPanel::Mat => mat_panel(ui, editor),
-                RightPanel::Rig => rig_panel(ui, editor),
-                RightPanel::Files => files_panel(ui, editor),
-                RightPanel::Gallery => gallery_panel(ui, editor),
-            }
+        menu_bar(ui, editor);
+        toolbar(ui, editor, fps);
+        // With the timeline open the sidebar takes its full
+        // height first, so outliner and properties stay usable.
+        if editor.timeline_open() {
+            dock(ui, editor);
+            bottom_strip(ui, editor);
+            tool_rail(ui, editor);
+        } else {
+            bottom_strip(ui, editor);
+            tool_rail(ui, editor);
+            dock(ui, editor);
         }
         viewport(ui, editor);
     });
@@ -6876,9 +6916,6 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     if editor.show_publish {
         publish_dialog(ctx, editor);
     }
-    if editor.show_menu {
-        menu_panel(ctx, editor);
-    }
     if editor.show_account {
         account_panel(ctx, editor);
     }
@@ -6890,11 +6927,172 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     }
     text_dialog(ctx, editor);
     node_editor_overlay(ctx, editor);
+    // An open dropdown owns the whole screen, so the tap that
+    // dismisses it never also orbits or sculpts the 3D view.
+    if egui::Popup::is_any_open(ctx) {
+        editor.floating_rects.push(ctx.content_rect());
+    }
 }
 
-fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
-    egui::Panel::top("ainforge_top")
-        .exact_size(TOP_BAR_H)
+fn menu_bar(ui: &mut egui::Ui, editor: &mut Editor) {
+    egui::Panel::top("ainforge_menu_bar")
+        .exact_size(MENU_BAR_H)
+        .resizable(false)
+        .frame(Frame::new().fill(PANEL))
+        .show(ui, |ui| {
+            let rect = ui.max_rect();
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                ui.spacing_mut().interact_size.y = 48.0;
+                ui.add_space(14.0);
+                ui.label(
+                    egui::RichText::new("AinForge")
+                        .size(17.0)
+                        .strong()
+                        .color(ORANGE),
+                );
+                ui.add_space(14.0);
+                egui::MenuBar::new().ui(ui, |ui| {
+                    ui.spacing_mut().button_padding = vec2(12.0, 8.0);
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                    file_menu(ui, editor);
+                    quality_menu(ui, editor);
+                    help_menu(ui, editor);
+                });
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    truncate(&editor.project_name, 24),
+                    FontId::proportional(14.0),
+                    MUTED,
+                );
+                account_button(ui, editor, rect.right() - 8.0, rect.center().y);
+            });
+        });
+}
+
+/// One top-level dropdown with touch-sized rows.
+fn menu(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    ui.menu_button(egui::RichText::new(title).size(14.5), |ui| {
+        ui.set_width(MENU_W);
+        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+        contents(ui);
+    });
+}
+
+/// One dropdown row; a tap closes the menu.
+fn menu_item(ui: &mut egui::Ui, label: &str) -> bool {
+    let clicked = menu_button(ui, label).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+fn file_menu(ui: &mut egui::Ui, editor: &mut Editor) {
+    menu(ui, "File", |ui| {
+        if menu_item(ui, "New Project") {
+            editor.request_new_project();
+        }
+        if menu_item(ui, "Save") {
+            let name = editor.project_name.clone();
+            editor.request_save(name);
+        }
+        if menu_item(ui, "Publish to Gallery...") {
+            editor.open_publish_dialog();
+        }
+        ui.separator();
+        if menu_item(ui, "Export OBJ") {
+            editor.export(ExportKind::Obj);
+        }
+        if menu_item(ui, "Export GLB") {
+            editor.export(ExportKind::Glb);
+        }
+        if menu_item(ui, "Export Roblox (.rbxmx)") {
+            editor.export(ExportKind::Rbxmx);
+        }
+        ui.label(
+            egui::RichText::new(format!(
+                "GLB keeps shape, PBR materials, textures and animation. \
+                 OBJ and Roblox export the pose at frame {} (static).",
+                editor.key_frame()
+            ))
+            .size(12.5)
+            .color(MUTED),
+        );
+    });
+}
+
+fn quality_menu(ui: &mut egui::Ui, editor: &mut Editor) {
+    menu(ui, "Quality", |ui| {
+        panel_title(ui, &format!("Now: {}", editor.quality.label()));
+        for quality in Quality::ALL {
+            if menu_item(ui, quality.short_label()) {
+                editor.set_quality(quality);
+            }
+        }
+    });
+}
+
+fn help_menu(ui: &mut egui::Ui, editor: &mut Editor) {
+    menu(ui, "Help", |ui| {
+        if menu_item(ui, "About AinForge") {
+            editor.show_about = true;
+        }
+    });
+}
+
+/// Segmented control whose orange highlight slides to the
+/// selected segment. Returns the tapped index.
+fn segmented(
+    ui: &mut egui::Ui,
+    id: &str,
+    segments: &[(&str, bool)],
+    selected: usize,
+    segment_w: f32,
+) -> Option<usize> {
+    let size = vec2(segment_w * segments.len() as f32 + 6.0, 48.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::same(12), BG);
+    let x =
+        ui.ctx()
+            .animate_value_with_time(egui::Id::unique(id), selected as f32 * segment_w, ANIM_S);
+    let segment = |offset: f32| {
+        Rect::from_min_size(
+            pos2(rect.left() + 3.0 + offset, rect.top() + 3.0),
+            vec2(segment_w, 42.0),
+        )
+    };
+    ui.painter()
+        .rect_filled(segment(x), egui::CornerRadius::same(9), ORANGE);
+    let mut tapped = None;
+    for (i, (label, enabled)) in segments.iter().enumerate() {
+        let area = segment(i as f32 * segment_w);
+        let response = ui.interact(area, ui.scope_id().with((id, i)), Sense::click());
+        ui.painter().text(
+            area.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(14.0),
+            if i == selected {
+                Color32::from_rgb(0x1C, 0x12, 0x06)
+            } else if *enabled {
+                TEXT
+            } else {
+                MUTED
+            },
+        );
+        if response.clicked() {
+            tapped = Some(i);
+        }
+    }
+    tapped
+}
+
+fn toolbar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
+    egui::Panel::top("ainforge_toolbar")
+        .exact_size(TOOLBAR_H)
         .resizable(false)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
@@ -6903,142 +7101,76 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, LINE));
             ui.horizontal_centered(|ui| {
                 ui.add_space(10.0);
-                if icon_button(ui, Icon::Menu, false).clicked() {
-                    editor.show_menu = !editor.show_menu;
-                    if editor.show_menu {
-                        // One overlay card at a time.
-                        editor.show_add = false;
-                        editor.show_account = false;
-                    }
-                }
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(truncate(&editor.project_name, 18))
-                        .size(17.0)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.add_space(10.0);
-                // Mode pill: Object / Edit / Sculpt segmented
-                // toggle in one fixed slot. Edit and Sculpt dim
-                // when no mesh is selected (Camera/light) but
-                // still answer with why, never a dead button.
-                let (mode_rect, _) = ui.allocate_exact_size(vec2(330.0, 54.0), Sense::hover());
-                ui.painter().rect_filled(
-                    mode_rect,
-                    egui::CornerRadius::same(RADIUS_CONTROL),
-                    PANEL,
-                );
-                ui.painter().rect_stroke(
-                    mode_rect,
-                    egui::CornerRadius::same(RADIUS_CONTROL),
-                    Stroke::new(1.0, LINE),
-                    StrokeKind::Inside,
-                );
+                // Edit and Sculpt dim when no mesh is selected
+                // but still answer with why, never a dead button.
                 let mesh_selected =
                     editor.selected_mesh().is_some() || editor.selected_curve().is_some();
-                for (i, (label, mode)) in [
-                    ("Object", Mode::Object),
-                    ("Edit", Mode::Edit),
-                    ("Sculpt", Mode::Sculpt),
-                    ("Rig", Mode::Rig),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let half = Rect::from_min_size(
-                        pos2(
-                            mode_rect.left() + 3.0 + i as f32 * 81.0,
-                            mode_rect.top() + 3.0,
-                        ),
-                        vec2(79.0, 48.0),
-                    );
-                    let response = ui.interact(half, ui.scope_id().with(label), Sense::click());
-                    let active = editor.mode == mode;
-                    let enabled =
-                        mode == Mode::Object || mode == Mode::Rig || mesh_selected || active;
-                    if active {
-                        ui.painter()
-                            .rect_filled(half, egui::CornerRadius::same(8), ORANGE);
-                    }
-                    ui.painter().text(
-                        half.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(14.5),
-                        if active {
-                            Color32::from_rgb(0x1C, 0x12, 0x06)
-                        } else if enabled {
-                            TEXT
-                        } else {
-                            MUTED
-                        },
-                    );
-                    if response.clicked() {
-                        editor.set_mode(mode);
-                    }
+                let modes = [Mode::Object, Mode::Edit, Mode::Sculpt, Mode::Rig];
+                let segments = [
+                    ("Object", true),
+                    ("Edit", mesh_selected),
+                    ("Sculpt", mesh_selected),
+                    ("Rig", true),
+                ];
+                let selected = modes.iter().position(|m| *m == editor.mode).unwrap_or(0);
+                if let Some(i) = segmented(ui, "ainforge_modes", &segments, selected, 84.0) {
+                    editor.set_mode(modes[i]);
                 }
                 ui.add_space(12.0);
-                // Undo/redo dim honestly when there is nothing to
-                // undo or redo; the tap then does nothing.
-                let can_undo = editor.history.can_undo();
-                if icon_button(ui, Icon::Undo, !can_undo).clicked() && can_undo {
-                    editor.undo();
-                }
-                ui.add_space(2.0);
-                let can_redo = editor.history.can_redo();
-                if icon_button(ui, Icon::Redo, !can_redo).clicked() && can_redo {
-                    editor.redo();
-                }
-                ui.add_space(10.0);
-                if button(ui, "Render", 92.0, true, editor.show_render).clicked() {
-                    editor.show_render = !editor.show_render;
-                    editor.show_menu = false;
-                    editor.show_add = false;
-                    editor.render_quality = editor.quality;
-                }
-                ui.add_space(8.0);
-                if button(ui, "Anim", 84.0, true, editor.show_timeline).clicked() {
-                    editor.show_timeline = !editor.show_timeline;
-                    if editor.show_timeline {
-                        if editor.scene.animation.tracks.is_empty() {
-                            editor.autokey = true;
-                        }
-                        editor.show_add = false;
-                        editor.show_render = false;
-                        if !matches!(editor.mode, Mode::Object | Mode::Rig) {
-                            editor.set_mode(Mode::Object);
-                        }
-                        editor.status = format!(
-                            "Timeline — frame {} of {}–{} at {} fps",
-                            editor.key_frame(),
-                            editor.scene.animation.frame_start,
-                            editor.scene.animation.frame_end,
-                            editor.scene.animation.fps
-                        );
-                    } else {
-                        editor.playing = false;
-                        editor.status = "Authored pose".to_string();
+                tray(ui, |ui| {
+                    let can_undo = editor.history.can_undo();
+                    if icon_button(ui, Icon::Undo, !can_undo).clicked() && can_undo {
+                        editor.undo();
                     }
-                }
+                    let can_redo = editor.history.can_redo();
+                    if icon_button(ui, Icon::Redo, !can_redo).clicked() && can_redo {
+                        editor.redo();
+                    }
+                });
+                ui.add_space(12.0);
+                tray(ui, |ui| {
+                    let open = editor.show_render;
+                    if action(ui, Icon::Render, "Render", 112.0, true, open).clicked() {
+                        editor.toggle_render();
+                    }
+                    let open = editor.show_timeline;
+                    if action(ui, Icon::Anim, "Animate", 116.0, true, open).clicked() {
+                        editor.toggle_timeline();
+                    }
+                });
 
-                // Right side: account, shading toggle, FPS.
                 let right = rect.right() - 14.0;
-                let fps_text = format!("{fps:.0} FPS");
                 ui.painter().text(
                     pos2(right, rect.center().y),
                     Align2::RIGHT_CENTER,
-                    fps_text,
+                    format!("{fps:.0} FPS"),
                     FontId::proportional(13.5),
                     MUTED,
                 );
-                let toggle_w = 166.0;
-                let toggle_rect = Rect::from_min_size(
-                    pos2(right - 74.0 - toggle_w, rect.center().y - 27.0),
-                    vec2(toggle_w, 54.0),
+                let toggle = Rect::from_min_size(
+                    pos2(right - 74.0 - 166.0, rect.center().y - 24.0),
+                    vec2(166.0, 48.0),
                 );
-                shading_toggle(ui, toggle_rect, editor);
-                account_button(ui, editor, toggle_rect.left() - 12.0, rect.center().y);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
+                    let shadings = [Shading::Solid, Shading::Wireframe];
+                    // Sculpt draws its own wire overlay; the one
+                    // switch drives whichever applies.
+                    let sculpting = editor.mode == Mode::Sculpt;
+                    let wire = if sculpting {
+                        editor.sculpt_wire
+                    } else {
+                        editor.shading == Shading::Wireframe
+                    };
+                    let selected = usize::from(wire);
+                    let segments = [("Solid", true), ("Wire", true)];
+                    if let Some(i) = segmented(ui, "ainforge_shading", &segments, selected, 80.0) {
+                        if sculpting {
+                            editor.sculpt_wire = i == 1;
+                        } else {
+                            editor.shading = shadings[i];
+                        }
+                    }
+                });
             });
         });
 }
@@ -7116,7 +7248,7 @@ fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, cente
     // the avatar circle takes its own 40 when present.
     let text_w = label.chars().count() as f32 * 7.5;
     let width = text_w + if initial.is_some() { 72.0 } else { 36.0 };
-    let rect = Rect::from_min_size(pos2(right_edge - width, center_y - 24.0), vec2(width, 48.0));
+    let rect = Rect::from_min_size(pos2(right_edge - width, center_y - 20.0), vec2(width, 40.0));
     let response = ui.interact(rect, ui.scope_id().with("account"), Sense::click());
     ui.painter().rect_filled(
         rect,
@@ -7141,7 +7273,7 @@ fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, cente
     let text_x = match &initial {
         Some(initial) => {
             let center = pos2(rect.left() + 28.0, rect.center().y);
-            draw_avatar(ui, editor, center, 17.0, initial, 16.0);
+            draw_avatar(ui, editor, center, 15.0, initial, 15.0);
             rect.left() + 54.0
         }
         None => rect.left() + 18.0,
@@ -7155,52 +7287,11 @@ fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, cente
     );
     if response.clicked() {
         editor.show_account = !editor.show_account;
-        editor.show_menu = false;
-    }
-}
-
-fn shading_toggle(ui: &mut egui::Ui, rect: Rect, editor: &mut Editor) {
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), PANEL);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(RADIUS_CONTROL),
-        Stroke::new(1.0, LINE),
-        StrokeKind::Inside,
-    );
-    for (i, (label, shading)) in [("Solid", Shading::Solid), ("Wire", Shading::Wireframe)]
-        .into_iter()
-        .enumerate()
-    {
-        let half = Rect::from_min_size(
-            pos2(rect.left() + 3.0 + i as f32 * 81.0, rect.top() + 3.0),
-            vec2(79.0, 48.0),
-        );
-        let response = ui.interact(half, ui.scope_id().with(label), Sense::click());
-        let active = editor.shading == shading;
-        if active {
-            ui.painter()
-                .rect_filled(half, egui::CornerRadius::same(8), ORANGE);
-        }
-        ui.painter().text(
-            half.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(14.0),
-            if active {
-                Color32::from_rgb(0x1C, 0x12, 0x06)
-            } else {
-                MUTED
-            },
-        );
-        if response.clicked() {
-            editor.shading = shading;
-        }
     }
 }
 
 fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
-    let timeline_open = editor.show_timeline && matches!(editor.mode, Mode::Object | Mode::Rig);
+    let timeline_open = editor.timeline_open();
     egui::Panel::bottom("ainforge_bottom")
         .exact_size(if timeline_open {
             TIMELINE_H
@@ -7229,28 +7320,38 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                                 RigSubMode::Bones => Tool::Move,
                                 RigSubMode::Pose => Tool::Rotate,
                             };
+                            editor.status = match submode {
+                                RigSubMode::Bones => "Bones — edit rest head/tail/parent",
+                                RigSubMode::Pose => "Pose — rotate bones, Key Bone keys them",
+                            }
+                            .to_string();
                         }
                         ui.add_space(2.0);
                     }
-                    if button(
-                        ui,
-                        "Insert Key",
-                        118.0,
-                        editor.rig_submode == RigSubMode::Pose,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        if editor.rig_submode == RigSubMode::Pose {
-                            editor.key_bone_action(false);
-                        } else {
-                            editor.status = "Switch to Pose to key bones".to_string();
+                    tray(ui, |ui| {
+                        if action(ui, Icon::Add, "Bone", 96.0, true, false).clicked() {
+                            editor.add_bone_action();
                         }
-                    }
-                    ui.add_space(2.0);
-                    if button(ui, "Reset Pose", 118.0, true, false).clicked() {
-                        editor.reset_pose_action();
-                    }
+                        let picked = editor.selected_bone.is_some();
+                        if action(ui, Icon::Delete, "Bone", 96.0, picked, false).clicked() && picked
+                        {
+                            editor.delete_bone_action();
+                        }
+                    });
+                    ui.add_space(8.0);
+                    tray(ui, |ui| {
+                        let pose = editor.rig_submode == RigSubMode::Pose;
+                        if button(ui, "Key Bone", 108.0, pose, false).clicked() {
+                            if pose {
+                                editor.key_bone_action(false);
+                            } else {
+                                editor.status = "Switch to Pose to key bones".to_string();
+                            }
+                        }
+                        if button(ui, "Reset Pose", 112.0, true, false).clicked() {
+                            editor.reset_pose_action();
+                        }
+                    });
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(8.0);
@@ -7336,17 +7437,6 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(8.0);
-                    if button(ui, "Wire", 72.0, true, editor.sculpt_wire).clicked() {
-                        editor.sculpt_wire = !editor.sculpt_wire;
-                        editor.status = if editor.sculpt_wire {
-                            "Sculpt wireframe on".to_string()
-                        } else {
-                            "Sculpt clay shading — wireframe off".to_string()
-                        };
-                    }
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
                     let count = editor.sculpt_vertex_count().unwrap_or(0);
                     if count < 500 {
                         // Pulse so the fix for invisible strokes
@@ -7421,34 +7511,36 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     );
                     return;
                 }
-                if button(ui, "+ Add", 96.0, true, editor.show_add).clicked() {
+                if primary_action(ui, Icon::Add, "Add", 104.0).clicked() {
                     editor.show_add = !editor.show_add;
-                    editor.show_menu = false;
                 }
-                ui.add_space(2.0);
-                let duplicatable = editor.selected_geometry().is_some()
+                ui.add_space(8.0);
+                let usable = editor.selected_geometry().is_some()
                     || editor.selected_light().is_some()
                     || editor.selected_camera().is_some()
                     || editor.selected_armature().is_some();
-                if button(ui, "Duplicate", 132.0, duplicatable, false).clicked() {
-                    if duplicatable {
-                        editor.duplicate_selected();
-                    } else {
-                        editor.status = "Select an object to duplicate".to_string();
+                tray(ui, |ui| {
+                    if action(ui, Icon::Duplicate, "Duplicate", 132.0, usable, false).clicked() {
+                        if usable {
+                            editor.duplicate_selected();
+                        } else {
+                            editor.status = "Select an object to duplicate".to_string();
+                        }
                     }
-                }
-                ui.add_space(2.0);
-                if button(ui, "Delete", 108.0, duplicatable, false).clicked() {
-                    if duplicatable {
-                        editor.delete_selected();
-                    } else {
-                        editor.status = "Select an object to delete".to_string();
+                    if action(ui, Icon::Delete, "Delete", 112.0, usable, false).clicked() {
+                        if usable {
+                            editor.delete_selected();
+                        } else {
+                            editor.status = "Select an object to delete".to_string();
+                        }
                     }
-                }
-                ui.add_space(2.0);
-                if button(ui, "Reset View", 132.0, true, false).clicked() {
-                    editor.camera.reset();
-                }
+                });
+                ui.add_space(8.0);
+                tray(ui, |ui| {
+                    if action(ui, Icon::Reset, "Reset View", 140.0, true, false).clicked() {
+                        editor.camera.reset();
+                    }
+                });
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(8.0);
@@ -7472,7 +7564,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             // Sculpt's strip is wider (sliders + symmetry +
             // vertex count), so the status gets less room
             // there instead of painting over the controls.
-            let reserve = if editor.mode == Mode::Sculpt {
+            let reserve = if matches!(editor.mode, Mode::Sculpt | Mode::Rig) {
                 1180.0
             } else {
                 720.0
@@ -7495,9 +7587,13 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
 }
 
 fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
-    egui::Panel::left("ainforge_tools")
-        .exact_size(LEFT_RAIL_W)
-        .resizable(false)
+    if !editor.show_tools {
+        return;
+    }
+    let shown = egui::Panel::left("ainforge_tools")
+        .default_size(LEFT_RAIL_W)
+        .size_range(LEFT_RAIL_W..=LEFT_RAIL_MAX_W)
+        .resizable(true)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
             let rect = ui.max_rect();
@@ -7512,6 +7608,12 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
             // distance. The press starts outside the viewport
             // rect, so the app never turns it into an orbit.
             // Each mode keeps its own scroll offset.
+            let header = Rect::from_min_size(rect.min, vec2(rect.width(), 40.0));
+            let close = Rect::from_center_size(header.center(), vec2(40.0, 36.0));
+            if close_button(ui, close, "ainforge_close_tools") {
+                editor.show_tools = false;
+            }
+            ui.allocate_rect(header, Sense::hover());
             egui::ScrollArea::vertical()
                 .id_salt(match editor.mode {
                     Mode::Object => "ainforge_tools_object",
@@ -7523,9 +7625,9 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .scroll_source(egui::scroll_area::ScrollSource::ALL)
                 .show(ui, |ui| {
-                    ui.set_width(LEFT_RAIL_W);
+                    ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    ui.add_space(12.0);
+                    ui.add_space(2.0);
                     if editor.mode == Mode::Sculpt {
                         // Brushes in the same 76x64 tiles; size,
                         // strength, and symmetry live in the
@@ -7588,28 +7690,6 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                             }
                             ui.add_space(8.0);
                         }
-                        ui.add_space(8.0);
-                        rail_section(ui, "Bones");
-                        ui.add_space(8.0);
-                        if rail_tile_row(ui, "Add Bone", Icon::Bone, false).clicked() {
-                            editor.add_bone_action();
-                        }
-                        ui.add_space(8.0);
-                        if rail_tile_row(ui, "Delete", Icon::Delete, false).clicked() {
-                            editor.delete_bone_action();
-                        }
-                        ui.add_space(8.0);
-                        if rail_tile_row(ui, "Reset Pose", Icon::Undo, false).clicked() {
-                            editor.reset_pose_action();
-                        }
-                        ui.add_space(8.0);
-                        if rail_tile_row(ui, "Key Bone", Icon::Props, false).clicked() {
-                            if editor.rig_submode == RigSubMode::Pose {
-                                editor.key_bone_action(false);
-                            } else {
-                                editor.status = "Switch to Pose to key bones".to_string();
-                            }
-                        }
                         ui.add_space(4.0);
                         return;
                     }
@@ -7652,8 +7732,6 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                             ui.add_space(8.0);
                         }
                         if editor.curve_edit_active() {
-                            ui.add_space(8.0);
-                            curve_rail(ui, editor);
                             return;
                         }
                         ui.add_space(8.0);
@@ -7706,11 +7784,18 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.add_space(4.0);
                 });
         });
+    // The drag edge reaches into the 3D view; keep that strip
+    // from also orbiting.
+    let edge = shown.response.rect;
+    editor.floating_rects.push(Rect::from_x_y_ranges(
+        edge.right()..=edge.right() + RESIZE_GRAB,
+        edge.y_range(),
+    ));
 }
 
 /// Small centered group heading inside the left rail.
 fn rail_section(ui: &mut egui::Ui, label: &str) {
-    let (rect, _) = ui.allocate_exact_size(vec2(LEFT_RAIL_W, 20.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -7725,77 +7810,163 @@ fn rail_tile_row(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> eg
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         ui.add_space(8.0);
-        tool_tile(ui, label, icon, active)
+        // Tiles stretch with the column as it is dragged wider.
+        let width = (ui.available_width() - 8.0).max(76.0);
+        tile(ui, vec2(width, 64.0), label, icon, active)
     })
     .inner
 }
 
-fn right_rail(ui: &mut egui::Ui, editor: &mut Editor) {
-    egui::Panel::right("ainforge_right_rail")
-        .exact_size(RIGHT_RAIL_W)
-        .resizable(false)
+/// Docked sidebar: the outliner stays on top, the properties
+/// tabs sit under it, like a desktop 3D editor.
+fn dock(ui: &mut egui::Ui, editor: &mut Editor) {
+    if editor.panel.is_none() {
+        return;
+    }
+    let shown = egui::Panel::right("ainforge_dock")
+        .default_size(DOCK_W)
+        .size_range(DOCK_MIN_W..=DOCK_MAX_W)
+        .resizable(true)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
             let rect = ui.max_rect();
             ui.painter()
                 .vline(rect.left(), rect.y_range(), Stroke::new(1.0, LINE));
-            // Same scroll behaviour as the left rail, so a short
-            // landscape screen can still reach every panel tile.
-            egui::ScrollArea::vertical()
-                .id_salt("ainforge_right_rail_scroll")
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .scroll_source(egui::scroll_area::ScrollSource::ALL)
+            let outliner_h = (rect.height() * 0.45).clamp(140.0, 260.0);
+            egui::Panel::top("ainforge_outliner")
+                .exact_size(outliner_h)
+                .resizable(false)
+                .frame(Frame::new().fill(BG))
                 .show(ui, |ui| {
-                    ui.set_width(RIGHT_RAIL_W);
-                    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                    ui.add_space(12.0);
-                    let (head, _) =
-                        ui.allocate_exact_size(vec2(RIGHT_RAIL_W, 20.0), Sense::hover());
-                    ui.painter().text(
-                        head.center(),
-                        Align2::CENTER_CENTER,
-                        "PANELS",
-                        FontId::proportional(11.0),
-                        MUTED,
-                    );
-                    ui.add_space(8.0);
-                    for (panel, label, icon) in [
-                        (RightPanel::Tree, "Tree", Icon::Tree),
-                        (RightPanel::Props, "Props", Icon::Props),
-                        (RightPanel::Mods, "Mods", Icon::Mods),
-                        (RightPanel::Mat, "Mat", Icon::Mat),
-                        (RightPanel::Rig, "Rig", Icon::Bone),
-                        (RightPanel::Files, "Files", Icon::Files),
-                        (RightPanel::Gallery, "Gallery", Icon::Gallery),
-                    ] {
-                        let active = editor.panel == Some(panel);
-                        let clicked = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-                                ui.add_space(8.0);
-                                rail_tile(ui, label, icon, active).clicked()
-                            })
-                            .inner;
-                        if clicked {
-                            // Tap again to collapse; the right
-                            // panel slot closes and the viewport
-                            // takes the space back. Switching
-                            // between panels never resizes it.
-                            editor.set_panel(if active { None } else { Some(panel) });
-                            if editor.panel == Some(RightPanel::Files) {
-                                editor.refresh_files();
-                                editor.save_as_name = editor.project_name.clone();
-                            }
-                            if editor.panel == Some(RightPanel::Mat) {
-                                editor.refresh_texture_files(false);
-                            }
-                        }
-                        ui.add_space(8.0);
+                    let corner = ui.max_rect().right_top();
+                    tree_panel(ui, editor);
+                    // Drawn last so it stays above the outliner.
+                    let close = Rect::from_min_size(corner + vec2(-48.0, 6.0), vec2(40.0, 36.0));
+                    if close_button(ui, close, "ainforge_close_sidebar") {
+                        editor.set_panel(None);
                     }
-                    ui.add_space(4.0);
+                });
+            egui::Panel::top("ainforge_tabs")
+                .exact_size(62.0)
+                .resizable(false)
+                .frame(Frame::new().fill(PANEL))
+                .show(ui, |ui| dock_tabs(ui, editor));
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BG))
+                .show(ui, |ui| {
+                    let Some(panel) = editor.panel else {
+                        return;
+                    };
+                    // New tab content fades in.
+                    let shown = ui.ctx().animate_bool_with_time(
+                        egui::Id::unique(("ainforge_tab_content", panel as u8)),
+                        true,
+                        ANIM_S,
+                    );
+                    for other in DOCK_TABS {
+                        if other.0 != panel {
+                            ui.ctx().animate_bool_with_time(
+                                egui::Id::unique(("ainforge_tab_content", other.0 as u8)),
+                                false,
+                                0.0,
+                            );
+                        }
+                    }
+                    ui.multiply_opacity(0.25 + 0.75 * shown);
+                    match panel {
+                        RightPanel::Props => props_panel(ui, editor),
+                        RightPanel::Mods => mods_panel(ui, editor),
+                        RightPanel::Mat => mat_panel(ui, editor),
+                        RightPanel::Rig => rig_panel(ui, editor),
+                        RightPanel::Files => files_panel(ui, editor),
+                        RightPanel::Gallery => gallery_panel(ui, editor),
+                    }
                 });
         });
+    let edge = shown.response.rect;
+    editor.floating_rects.push(Rect::from_x_y_ranges(
+        edge.left() - RESIZE_GRAB..=edge.left(),
+        edge.y_range(),
+    ));
+}
+
+/// X button that hides a side panel.
+fn close_button(ui: &mut egui::Ui, rect: Rect, id: &str) -> bool {
+    let response = ui.interact(rect, egui::Id::unique(id), Sense::click());
+    card(ui, rect, &response, true, false);
+    let c = rect.center();
+    let stroke = Stroke::new(2.0, TEXT);
+    ui.painter()
+        .line_segment([c + vec2(-6.0, -6.0), c + vec2(6.0, 6.0)], stroke);
+    ui.painter()
+        .line_segment([c + vec2(-6.0, 6.0), c + vec2(6.0, -6.0)], stroke);
+    response.clicked()
+}
+
+/// Edge tabs on the 3D view that bring hidden side panels back.
+fn reopen_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
+    let view = editor.viewport_rect;
+    let size = vec2(34.0, 84.0);
+    let y = view.center().y - size.y / 2.0;
+    let tab = |ui: &mut egui::Ui, editor: &mut Editor, x: f32, label: &str, id: &str| {
+        let rect = Rect::from_min_size(pos2(x, y), size);
+        let response = ui.interact(rect, egui::Id::unique(id), Sense::click());
+        card(ui, rect, &response, true, false);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(20.0),
+            ORANGE,
+        );
+        editor.floating_rects.push(rect);
+        response.clicked()
+    };
+    if !editor.show_tools && tab(ui, editor, view.left() + 4.0, ">", "ainforge_open_tools") {
+        editor.show_tools = true;
+    }
+    if editor.panel.is_none()
+        && tab(
+            ui,
+            editor,
+            view.right() - size.x - 4.0,
+            "<",
+            "ainforge_open_sidebar",
+        )
+    {
+        editor.set_panel(Some(RightPanel::Props));
+    }
+}
+
+const DOCK_TABS: [(RightPanel, &str, Icon); 6] = [
+    (RightPanel::Props, "Object", Icon::Props),
+    (RightPanel::Mods, "Mods", Icon::Mods),
+    (RightPanel::Mat, "Mat", Icon::Mat),
+    (RightPanel::Rig, "Rig", Icon::Bone),
+    (RightPanel::Files, "Files", Icon::Files),
+    (RightPanel::Gallery, "Gallery", Icon::Gallery),
+];
+
+fn dock_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+        ui.add_space(6.0);
+        // Six tabs share whatever width the sidebar has.
+        let width = ((ui.available_width() - 26.0) / 6.0).max(40.0);
+        for (panel, label, icon) in DOCK_TABS {
+            let active = editor.panel == Some(panel);
+            if tile(ui, vec2(width, 54.0), label, icon, active).clicked() && !active {
+                editor.set_panel(Some(panel));
+                if panel == RightPanel::Files {
+                    editor.refresh_files();
+                    editor.save_as_name = editor.project_name.clone();
+                }
+                if panel == RightPanel::Mat {
+                    editor.refresh_texture_files(false);
+                }
+            }
+        }
+    });
 }
 
 fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
@@ -9655,7 +9826,7 @@ fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 [ui.available_width(), 48.0],
                 egui::TextEdit::singleline(&mut editor.save_as_name).hint_text("Project name"),
             );
-            if button(ui, "Save Project", ui.available_width(), true, false).clicked() {
+            if button(ui, "Save As", ui.available_width(), true, false).clicked() {
                 let name = editor.save_as_name.trim().to_string();
                 if name.is_empty() {
                     editor.status = "Project name cannot be empty".to_string();
@@ -10465,6 +10636,7 @@ fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
             draw_gizmo(ui, editor);
             draw_sculpt_cursor(ui, editor);
             draw_viewcube(ui, editor);
+            reopen_tabs(ui, editor);
         });
 }
 
@@ -10686,127 +10858,6 @@ fn floating_frame() -> Frame {
 /// tile, a top-bar button, or start an orbit; the full-screen
 /// rect in `floating_rects` tells the app the same. Every row
 /// action closes the menu.
-fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
-    let screen = ctx.content_rect();
-    let backdrop = egui::Area::new(egui::Id::unique("ainforge_menu_backdrop"))
-        .fixed_pos(screen.min)
-        .order(egui::Order::Middle)
-        .show(ctx, |ui| {
-            ui.allocate_exact_size(screen.size(), Sense::click())
-                .1
-                .clicked()
-        });
-    if backdrop.inner {
-        editor.show_menu = false;
-        return;
-    }
-    // Card top sits 8pt under the top bar, left edge aligned
-    // with the hamburger button; height caps above the bottom
-    // strip so the dropdown never covers the whole left side.
-    let max_height = (screen.height() - TOP_BAR_H - BOTTOM_STRIP_H - 24.0).max(240.0);
-    let response = egui::Area::new(egui::Id::unique("ainforge_menu"))
-        .fixed_pos(pos2(10.0, TOP_BAR_H + 8.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            floating_frame().show(ui, |ui| {
-                ui.set_width(MENU_W - 2.0 * PANEL_PAD);
-                egui::ScrollArea::vertical()
-                    .id_salt("ainforge_menu_scroll")
-                    .max_height(max_height - 2.0 * PANEL_PAD)
-                    .auto_shrink([false, true])
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                        panel_title(ui, "Project");
-                        if menu_button(ui, "New Project").clicked() {
-                            editor.request_new_project();
-                            editor.show_menu = false;
-                        }
-                        if menu_button(ui, "Save").clicked() {
-                            let name = editor.project_name.clone();
-                            editor.request_save(name);
-                            editor.show_menu = false;
-                        }
-                        if menu_button(ui, "Projects...").clicked() {
-                            editor.set_panel(Some(RightPanel::Files));
-                            editor.refresh_files();
-                            editor.save_as_name = editor.project_name.clone();
-                            editor.show_menu = false;
-                        }
-                        if menu_button(ui, "Gallery...").clicked() {
-                            editor.set_panel(Some(RightPanel::Gallery));
-                            editor.show_menu = false;
-                        }
-                        if menu_button(ui, "Publish to Gallery...").clicked() {
-                            editor.open_publish_dialog();
-                            editor.show_menu = false;
-                        }
-                        ui.add_space(10.0);
-                        panel_title(ui, "Export");
-                        if menu_button(ui, "Export OBJ").clicked() {
-                            editor.export(ExportKind::Obj);
-                            editor.show_menu = false;
-                        }
-                        if menu_button(ui, "Export GLB").clicked() {
-                            editor.export(ExportKind::Glb);
-                            editor.show_menu = false;
-                        }
-                        if menu_button(ui, "Export Roblox (.rbxmx)").clicked() {
-                            editor.export(ExportKind::Rbxmx);
-                            editor.show_menu = false;
-                        }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "GLB keeps shape, PBR materials, textures and animation. \
-                                 OBJ and Roblox export the pose at frame {} (static).",
-                                editor.key_frame()
-                            ))
-                            .size(12.5)
-                            .color(MUTED),
-                        );
-                        if (editor.selected_curve().is_some() || editor.selected_text().is_some())
-                            && menu_button(ui, "Convert to Mesh").clicked()
-                        {
-                            editor.convert_selected_to_mesh();
-                            editor.show_menu = false;
-                        }
-                        ui.add_space(10.0);
-                        panel_title(ui, &format!("Quality — {}", editor.quality.label()));
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                            let width = (ui.available_width() - 16.0) / 3.0;
-                            for quality in Quality::ALL {
-                                if button(
-                                    ui,
-                                    quality.short_label(),
-                                    width,
-                                    true,
-                                    editor.quality == quality,
-                                )
-                                .clicked()
-                                {
-                                    editor.set_quality(quality);
-                                    editor.show_menu = false;
-                                }
-                            }
-                        });
-                        ui.add_space(10.0);
-                        panel_title(ui, "Account");
-                        if menu_button(ui, "Discord Account...").clicked() {
-                            editor.show_account = true;
-                            editor.show_menu = false;
-                        }
-                        if menu_button(ui, "About AinForge").clicked() {
-                            editor.show_about = true;
-                            editor.show_menu = false;
-                        }
-                    });
-            });
-        });
-    editor.floating_rects.push(screen);
-    editor.floating_rects.push(response.response.rect);
-}
-
 fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     // Compact rows: 48 tall for thumbs, label left-aligned at
     // readable size, no giant empty button bodies.
@@ -10839,7 +10890,7 @@ fn menu_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
 /// words, never as a dead button.
 fn account_panel(ctx: &egui::Context, editor: &mut Editor) {
     let response = egui::Area::new(egui::Id::unique("ainforge_account"))
-        .anchor(Align2::RIGHT_TOP, vec2(-14.0, 70.0))
+        .anchor(Align2::RIGHT_TOP, vec2(-14.0, MENU_BAR_H + 8.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
@@ -11507,21 +11558,105 @@ fn panel_title(ui: &mut egui::Ui, title: &str) {
     ui.add_space(6.0);
 }
 
-/// The one right-panel slot: every panel (Tree, Props, Mods,
-/// Mat, Files, Gallery) gets the same width, padding, fill,
-/// and left divider, so switching panels never moves the
-/// viewport or restyles the column.
+/// Shared body of every sidebar section: same padding, so
+/// switching tabs never restyles the column.
 fn right_panel_slot(ui: &mut egui::Ui, id: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    egui::Panel::right(id)
-        .exact_size(RIGHT_PANEL_W)
-        .resizable(false)
-        .frame(Frame::new().fill(BG).inner_margin(PANEL_PAD))
+    Frame::new().inner_margin(PANEL_PAD).show(ui, |ui| {
+        ui.set_min_size(ui.available_size());
+        ui.push_id(id, add_contents);
+    });
+}
+
+/// Rounded tray that groups related buttons.
+fn tray(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(PANEL)
+        .corner_radius(RADIUS_PANEL)
+        .inner_margin(2)
         .show(ui, |ui| {
-            let outer = ui.max_rect().expand(PANEL_PAD);
-            ui.painter()
-                .vline(outer.left(), outer.y_range(), Stroke::new(1.0, LINE));
-            add_contents(ui);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
+                contents(ui);
+            });
         });
+}
+
+/// Icon and label side by side.
+fn action(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    width: f32,
+    enabled: bool,
+    active: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 46.0), Sense::click());
+    card(ui, rect, &response, enabled, active);
+    let color = if enabled { TEXT } else { LINE };
+    action_content(ui, rect, icon, label, color);
+    response
+}
+
+/// The one filled orange button of a strip.
+fn primary_action(ui: &mut egui::Ui, icon: Icon, label: &str, width: f32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 50.0), Sense::click());
+    let press = ui.ctx().animate_bool_with_time(
+        response.id.with("press"),
+        response.is_pointer_button_down_on(),
+        ANIM_S * 0.5,
+    );
+    ui.painter().rect_filled(
+        rect.shrink(2.0 * press),
+        egui::CornerRadius::same(RADIUS_PANEL),
+        ORANGE,
+    );
+    action_content(ui, rect, icon, label, Color32::from_rgb(0x1C, 0x12, 0x06));
+    response
+}
+
+fn action_content(ui: &egui::Ui, rect: Rect, icon: Icon, label: &str, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(14.0), color);
+    // 22 for the icon and 8 between it and the text.
+    let left = rect.center().x - (30.0 + galley.size().x) / 2.0;
+    draw_icon(
+        ui.painter(),
+        icon,
+        pos2(left + 11.0, rect.center().y),
+        color,
+    );
+    let text = pos2(left + 30.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text, galley, color);
+}
+
+/// Card behind every button and tile. Hover and selection ease
+/// in, and a press shrinks the card a little.
+fn card(ui: &egui::Ui, rect: Rect, response: &egui::Response, enabled: bool, active: bool) {
+    let ctx = ui.ctx();
+    let id = response.id;
+    let hover = ctx.animate_bool_with_time(id.with("hover"), enabled && response.hovered(), ANIM_S);
+    let press = ctx.animate_bool_with_time(
+        id.with("press"),
+        enabled && response.is_pointer_button_down_on(),
+        ANIM_S * 0.5,
+    );
+    let on = ctx.animate_bool_with_time(id.with("on"), active, ANIM_S);
+    let fill = PANEL
+        .lerp_to_gamma(HOVER, hover)
+        .lerp_to_gamma(ORANGE, 0.2 * on)
+        .lerp_to_gamma(ACTIVE_BG, press);
+    let card = rect.shrink(2.0 * press);
+    ui.painter()
+        .rect_filled(card, egui::CornerRadius::same(RADIUS_CONTROL), fill);
+    if on > 0.0 {
+        ui.painter().rect_stroke(
+            card,
+            egui::CornerRadius::same(RADIUS_CONTROL),
+            Stroke::new(1.2, ORANGE.gamma_multiply(on)),
+            StrokeKind::Inside,
+        );
+    }
 }
 
 /// Flat text button, 48 design points tall. Disabled buttons render dimmed and
@@ -11534,24 +11669,7 @@ fn button(
     active: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 48.0), Sense::click());
-    let fill = if enabled && response.is_pointer_button_down_on() {
-        ACTIVE_BG
-    } else if enabled && response.hovered() {
-        HOVER
-    } else {
-        PANEL
-    };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), fill);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(RADIUS_CONTROL),
-        Stroke::new(
-            if active { 1.2 } else { 1.0 },
-            if active { ORANGE } else { LINE },
-        ),
-        StrokeKind::Inside,
-    );
+    card(ui, rect, &response, enabled, active);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -11562,18 +11680,8 @@ fn button(
     response
 }
 
-/// Left-rail tool tile: icon over label, well above the 48 design points
-/// minimum so thumbs hit it without looking.
-/// Left-rail tile. Object and edit mode use the exact same
-/// 76x64 tile; the rail scrolls instead of shrinking tiles.
-fn tool_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
-    tile(ui, vec2(76.0, 64.0), label, icon, active)
-}
-
-fn rail_tile(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> egui::Response {
-    tile(ui, vec2(52.0, 64.0), label, icon, active)
-}
-
+/// Icon over label, well above the 48 design point minimum so
+/// thumbs hit it without looking.
 fn tile(
     ui: &mut egui::Ui,
     size: egui::Vec2,
@@ -11582,28 +11690,7 @@ fn tile(
     active: bool,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    // Every tile is a filled card with a border, so the rail
-    // reads as one organized grid; orange is active-only.
-    let fill = if response.is_pointer_button_down_on() {
-        ACTIVE_BG
-    } else if active {
-        PANEL_2
-    } else if response.hovered() {
-        HOVER
-    } else {
-        PANEL
-    };
-    ui.painter()
-        .rect_filled(rect, egui::CornerRadius::same(RADIUS_CONTROL), fill);
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(RADIUS_CONTROL),
-        Stroke::new(
-            if active { 1.2 } else { 1.0 },
-            if active { ORANGE } else { LINE },
-        ),
-        StrokeKind::Inside,
-    );
+    card(ui, rect, &response, true, active);
     let icon_center = pos2(rect.center().x, rect.top() + 24.0);
     draw_icon(
         ui.painter(),
@@ -11623,23 +11710,7 @@ fn tile(
 
 fn icon_button(ui: &mut egui::Ui, icon: Icon, dimmed: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::click());
-    ui.painter().rect_filled(
-        rect,
-        egui::CornerRadius::same(RADIUS_CONTROL),
-        if response.is_pointer_button_down_on() {
-            ACTIVE_BG
-        } else if response.hovered() {
-            HOVER
-        } else {
-            PANEL
-        },
-    );
-    ui.painter().rect_stroke(
-        rect,
-        egui::CornerRadius::same(RADIUS_CONTROL),
-        Stroke::new(1.0, LINE),
-        StrokeKind::Inside,
-    );
+    card(ui, rect, &response, !dimmed, false);
     draw_icon(
         ui.painter(),
         icon,
@@ -11651,14 +11722,17 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, dimmed: bool) -> egui::Response {
 
 #[derive(Clone, Copy)]
 enum Icon {
-    Menu,
+    Add,
+    Duplicate,
+    Reset,
+    Render,
+    Anim,
     Cursor,
     Move,
     Rotate,
     Scale,
     Orbit,
     Pan,
-    Tree,
     Props,
     Mods,
     Mat,
@@ -11688,10 +11762,43 @@ enum Icon {
 fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) {
     let stroke = Stroke::new(2.0, color);
     match icon {
-        Icon::Menu => {
-            for dy in [-7.0, 0.0, 7.0] {
-                painter.line_segment([center + vec2(-9.0, dy), center + vec2(9.0, dy)], stroke);
+        Icon::Add => {
+            painter.line_segment([center + vec2(-8.0, 0.0), center + vec2(8.0, 0.0)], stroke);
+            painter.line_segment([center + vec2(0.0, -8.0), center + vec2(0.0, 8.0)], stroke);
+        }
+        Icon::Duplicate => {
+            for offset in [vec2(-3.0, -3.0), vec2(3.0, 3.0)] {
+                painter.rect_stroke(
+                    Rect::from_center_size(center + offset, vec2(12.0, 12.0)),
+                    egui::CornerRadius::same(2),
+                    stroke,
+                    StrokeKind::Middle,
+                );
             }
+        }
+        Icon::Reset => {
+            painter.circle_stroke(center, 8.0, stroke);
+            painter.circle_filled(center, 2.5, color);
+        }
+        Icon::Render => {
+            painter.rect_stroke(
+                Rect::from_center_size(center, vec2(20.0, 15.0)),
+                egui::CornerRadius::same(3),
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.circle_stroke(center, 3.5, stroke);
+        }
+        Icon::Anim => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    center + vec2(-6.0, -8.0),
+                    center + vec2(8.0, 0.0),
+                    center + vec2(-6.0, 8.0),
+                ],
+                color,
+                Stroke::NONE,
+            ));
         }
         Icon::Cursor => {
             let points = vec![
@@ -11774,15 +11881,6 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
             ] {
                 painter.line_segment([center, center + dir * 11.0], stroke);
                 painter.circle_filled(center + dir * 11.0, 2.8, color);
-            }
-        }
-        Icon::Tree => {
-            for (i, width) in [18.0, 12.0, 15.0].into_iter().enumerate() {
-                let y = center.y - 8.0 + i as f32 * 8.0;
-                painter.line_segment(
-                    [pos2(center.x - 9.0, y), pos2(center.x - 9.0 + width, y)],
-                    stroke,
-                );
             }
         }
         Icon::Props => {
@@ -12856,9 +12954,10 @@ mod tests {
             pressed,
             modifiers: Default::default(),
         };
-        // Track geometry at 1540x720: frames 1..60 span x 104..1528,
-        // and the Location row is centred near y 619.
-        let x = |frame: i32| 104.0 + (frame - 1) as f32 * (1424.0 / 59.0);
+        // Track geometry at 1540x720, left of the docked sidebar:
+        // frames 1..60 span x 104..1208 and the Location row is
+        // centred near y 619.
+        let x = |frame: i32| 104.0 + (frame - 1) as f32 * (1104.0 / 59.0);
         let (from, to) = (pos2(x(20), 619.0), pos2(x(30), 619.0));
         run(&mut editor, vec![]);
         run(&mut editor, vec![egui::Event::PointerMoved(from)]);
