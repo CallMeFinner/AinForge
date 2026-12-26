@@ -44,6 +44,10 @@ const MAX_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 /// Decoded-pixel cap on import (e.g. 6000x4000). Past this the
 /// file is rejected instead of allocating an unbounded buffer.
 const MAX_IMPORT_PIXELS: u64 = 32_000_000;
+/// Decoded RGBA bytes all textures in one project may hold together
+/// (32 full-size textures). A few hundred KiB of PNG can otherwise
+/// expand to hundreds of MiB and get the app killed on a phone.
+pub const MAX_PROJECT_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureFormat {
@@ -126,12 +130,7 @@ impl TextureData {
         }
         let format = TextureFormat::sniff(&bytes)
             .ok_or_else(|| "texture is not a PNG or JPEG image".to_string())?;
-        let (width, height, rgba) = decode_image(format, &bytes)?;
-        if width > MAX_TEXTURE_DIMENSION || height > MAX_TEXTURE_DIMENSION {
-            return Err(format!(
-                "texture is {width}x{height}, over the {MAX_TEXTURE_DIMENSION}px cap"
-            ));
-        }
+        let (width, height, rgba) = decode_image(format, &bytes, MAX_TEXTURE_DIMENSION)?;
         Ok(Arc::new(Self {
             format,
             width,
@@ -162,7 +161,7 @@ impl TextureData {
         }
         let format = TextureFormat::sniff(bytes)
             .ok_or_else(|| "only PNG and JPEG images can be textures".to_string())?;
-        let (width, height, rgba) = decode_image(format, bytes)?;
+        let (width, height, rgba) = decode_image(format, bytes, u32::MAX)?;
         if width as u64 * height as u64 > MAX_IMPORT_PIXELS {
             return Err(format!("image is {width}x{height}, too large to import"));
         }
@@ -203,16 +202,31 @@ impl TextureData {
     }
 }
 
-fn decode_image(format: TextureFormat, bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// `max_side` is checked from the image header, before any pixel
+/// buffer is allocated.
+fn decode_image(
+    format: TextureFormat,
+    bytes: &[u8],
+    max_side: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
     match format {
-        TextureFormat::Png => decode_png(bytes),
-        TextureFormat::Jpeg => decode_jpeg(bytes),
+        TextureFormat::Png => decode_png(bytes, max_side),
+        TextureFormat::Jpeg => decode_jpeg(bytes, max_side),
     }
+}
+
+fn check_side(width: u32, height: u32, max_side: u32) -> Result<(), String> {
+    if width > max_side || height > max_side {
+        return Err(format!(
+            "texture is {width}x{height}, over the {max_side}px cap"
+        ));
+    }
+    Ok(())
 }
 
 /// PNG to RGBA8. Palette/grayscale/tRNS expand, 16-bit strips
 /// to 8-bit (same transformations as the avatar decoder).
-fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_png(bytes: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
     // Bound decoder allocations; the pixel cap is checked from
     // the header before the frame buffer is allocated.
@@ -232,6 +246,7 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if width == 0 || height == 0 || width as u64 * height as u64 > MAX_IMPORT_PIXELS {
         return Err(format!("PNG is {width}x{height}, too large to import"));
     }
+    check_side(width, height, max_side)?;
     let buffer_size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG is too large to import".to_string())?;
@@ -268,7 +283,7 @@ fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
 }
 
 /// JPEG to RGBA8 via zune-jpeg (pure Rust, NEON on arm64).
-fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_jpeg(bytes: &[u8], max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
@@ -286,6 +301,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     if width == 0 || height == 0 || width as u64 * height as u64 > MAX_IMPORT_PIXELS {
         return Err(format!("JPEG is {width}x{height}, too large to import"));
     }
+    check_side(width, height, max_side)?;
     let rgba = decoder
         .decode()
         .map_err(|_| "image is not a readable JPEG".to_string())?;

@@ -11,11 +11,16 @@ export function createD1Store(db) {
 
   return {
     // --- login codes ---
-    async createLogin(row) {
-      await run(
-        "INSERT INTO login_codes (code_hash, status, user_code_hash, ip_hash, expires_at, created_at) VALUES (?, 'pending', ?, ?, ?, ?)",
+    // Limits are checked inside the INSERT so parallel requests
+    // cannot all slip past a separate count query.
+    async createLogin(row, limit) {
+      return changed(await run(
+        `INSERT INTO login_codes (code_hash, status, user_code_hash, ip_hash, expires_at, created_at)
+         SELECT ?, 'pending', ?, ?, ?, ?
+          WHERE (SELECT COUNT(*) FROM login_codes WHERE ip_hash = ? AND created_at > ?) < ?`,
         row.code_hash, row.user_code_hash, row.ip_hash, row.expires_at, row.created_at,
-      );
+        row.ip_hash, limit.since, limit.maxPerIp,
+      ));
     },
     getLoginByCodeHash(codeHash) {
       return first("SELECT * FROM login_codes WHERE code_hash = ?", codeHash);
@@ -32,12 +37,12 @@ export function createD1Store(db) {
         stateHash, codeHash,
       ));
     },
-    async setPendingIdentity(codeHash, confirmHash, f) {
+    async setPendingIdentity(codeHash, stateHash, confirmHash, f) {
       return changed(await run(
         `UPDATE login_codes
             SET state_hash = NULL, confirm_hash = ?, user_id = ?, username = ?, avatar = ?
-          WHERE code_hash = ? AND status = 'pending'`,
-        confirmHash, f.user_id, f.username, f.avatar, codeHash,
+          WHERE code_hash = ? AND state_hash = ? AND status = 'pending'`,
+        confirmHash, f.user_id, f.username, f.avatar, codeHash, stateHash,
       ));
     },
     getLoginByConfirmHash(confirmHash) {
@@ -45,7 +50,7 @@ export function createD1Store(db) {
     },
     async addConfirmAttempt(codeHash) {
       const row = await first(
-        "UPDATE login_codes SET confirm_attempts = confirm_attempts + 1 WHERE code_hash = ? RETURNING confirm_attempts",
+        "UPDATE login_codes SET confirm_attempts = confirm_attempts + 1 WHERE code_hash = ? AND status = 'pending' RETURNING confirm_attempts",
         codeHash,
       );
       return row?.confirm_attempts ?? Infinity;
@@ -112,16 +117,21 @@ export function createD1Store(db) {
       const row = await first("SELECT COUNT(*) AS n FROM projects WHERE user_id = ?", userId);
       return row?.n ?? 0;
     },
-    async createProject(row) {
-      await db.batch([
+    async createProject(row, maxPerUser) {
+      const results = await db.batch([
         db.prepare(
-          "INSERT INTO projects (id, user_id, name, data, size, current_version, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
-        ).bind(row.id, row.user_id, row.name, row.data, row.size, row.created_at, row.updated_at),
+          `INSERT INTO projects (id, user_id, name, data, size, current_version, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, 1, ?, ?
+            WHERE (SELECT COUNT(*) FROM projects WHERE user_id = ?) < ?`,
+        ).bind(row.id, row.user_id, row.name, row.data, row.size, row.created_at, row.updated_at,
+          row.user_id, maxPerUser),
         db.prepare(
-          "INSERT INTO project_versions (project_id, version, name, data, size, created_at) VALUES (?, 1, ?, ?, ?, ?)",
-        ).bind(row.id, row.name, row.data, row.size, row.created_at),
+          `INSERT INTO project_versions (project_id, version, name, data, size, created_at)
+           SELECT ?, 1, ?, ?, ?, ?
+            WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?)`,
+        ).bind(row.id, row.name, row.data, row.size, row.created_at, row.id),
       ]);
-      return 1;
+      return changed(results[0]) ? 1 : null;
     },
     getProject(userId, id) {
       return first("SELECT * FROM projects WHERE id = ? AND user_id = ?", id, userId);
@@ -158,11 +168,21 @@ export function createD1Store(db) {
         ]);
       } catch (err) {
         // A concurrent writer took this version number first.
-        const now = await first("SELECT current_version FROM projects WHERE id = ?", id);
-        if (now && now.current_version !== current.current_version) return "conflict";
+        const now = await first(
+          "SELECT current_version FROM projects WHERE id = ? AND user_id = ?",
+          id, userId,
+        );
+        if (!now) return null;
+        if (now.current_version !== current.current_version) return "conflict";
         throw err;
       }
-      return changed(results[0]) ? version : "conflict";
+      if (changed(results[0])) return version;
+      // Nothing updated: deleted meanwhile, or another write won.
+      const exists = await first(
+        "SELECT 1 AS x FROM projects WHERE id = ? AND user_id = ?",
+        id, userId,
+      );
+      return exists ? "conflict" : null;
     },
     async deleteProject(userId, id) {
       const results = await db.batch([
@@ -196,18 +216,21 @@ export function createD1Store(db) {
     },
 
     // --- gallery ---
-    async createGalleryItem(row) {
-      await run(
+    async createGalleryItem(row, limit) {
+      return changed(await run(
         `INSERT INTO gallery_items
            (id, creator_id, creator_username, creator_avatar, title, description,
             thumbnail_png_base64, thumbnail_size, payload_format, payload_base64,
             payload_size, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'visible', ?, ?)`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'visible', ?, ?
+          WHERE (SELECT COUNT(*) FROM gallery_items WHERE creator_id = ? AND status != 'removed') < ?
+            AND (SELECT COUNT(*) FROM gallery_items WHERE creator_id = ? AND created_at >= ?) < ?`,
         row.id, row.creator_id, row.creator_username, row.creator_avatar,
         row.title, row.description, row.thumbnail_png_base64, row.thumbnail_size,
         row.payload_format, row.payload_base64, row.payload_size,
         row.created_at, row.updated_at,
-      );
+        row.creator_id, limit.maxItems, row.creator_id, limit.since, limit.maxPerDay,
+      ));
     },
     async countGalleryItemsByUser(userId) {
       const row = await first(
@@ -257,7 +280,7 @@ export function createD1Store(db) {
       const results = await db.batch([
         db.prepare(
           `DELETE FROM likes WHERE item_id = ?
-             AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ? AND creator_id = ?)`,
+             AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ? AND creator_id = ? AND deleted_at IS NULL)`,
         ).bind(id, id, userId),
         db.prepare(
           `UPDATE gallery_items SET status = 'removed', deleted_at = ?, updated_at = ?,
@@ -279,6 +302,14 @@ export function createD1Store(db) {
           `UPDATE gallery_items SET status = ?, updated_at = ?${clear} WHERE id = ? AND deleted_at IS NULL`,
         ).bind(status, updatedAt, id),
       ];
+      if (status === "removed") {
+        statements.push(
+          db.prepare(
+            `DELETE FROM likes WHERE item_id = ?
+               AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ? AND deleted_at IS NULL)`,
+          ).bind(id, id),
+        );
+      }
       if (status === "hidden" || status === "removed") {
         statements.push(
           db.prepare(
@@ -353,14 +384,15 @@ export function createD1Store(db) {
     },
 
     // --- reports / moderation ---
-    async createReport(row) {
+    async createReport(row, limit) {
       // UNIQUE (item_id, reporter_id): a second report inserts nothing.
       return changed(await run(
         `INSERT OR IGNORE INTO reports
            (id, item_id, reporter_id, reporter_username, reason, status, created_at)
-         VALUES (?, ?, ?, ?, ?, 'open', ?)`,
+         SELECT ?, ?, ?, ?, ?, 'open', ?
+          WHERE (SELECT COUNT(*) FROM reports WHERE reporter_id = ? AND created_at >= ?) < ?`,
         row.id, row.item_id, row.reporter_id, row.reporter_username,
-        row.reason, row.created_at,
+        row.reason, row.created_at, row.reporter_id, limit.since, limit.max,
       ));
     },
     async countReportsSince(userId, since) {

@@ -65,7 +65,7 @@ tasks.register("buildRustLibs", Exec) {
     commandLine(["cargo", "ndk"] + rustTargets +
             ["-P", "28",
              "-o", "android/app/src/main/jniLibs",
-             "build", "-p", "ainforge", "--release"])
+             "build", "-p", "ainforge", "--release", "--locked"])
 }
 
 // Hooked into preBuild so `gradle assembleDebug` alone can never

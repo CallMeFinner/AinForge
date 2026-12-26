@@ -64,7 +64,9 @@ use crate::animation::{
 use crate::camera::{CameraSettings, OrbitCamera, MAX_DISTANCE, MAX_PITCH, MIN_DISTANCE};
 use crate::curve::{CurveData, CurvePoint, HandleType};
 use crate::edit_mesh::EditMesh;
-use crate::material::{Light, LightKind, Material, MaterialId, TextureData, TextureFormat};
+use crate::material::{
+    Light, LightKind, Material, MaterialId, TextureData, TextureFormat, MAX_PROJECT_TEXTURE_BYTES,
+};
 use crate::material_nodes::{Connection, MathOp, Node, NodeGraph, NodeId, NodeKind};
 use crate::modifiers::{Axis, Modifier, ModifierKind};
 use crate::rig::{
@@ -782,6 +784,16 @@ fn default_visible() -> bool {
 
 /// Scene invariants shared by load and save. Keeping one checker
 /// means save can never write a file load would reject.
+fn check_texture_budget(decoded_bytes: usize) -> Result<(), String> {
+    if decoded_bytes > MAX_PROJECT_TEXTURE_BYTES {
+        return Err(format!(
+            "project textures are over the {} MiB total cap",
+            MAX_PROJECT_TEXTURE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
 fn validate_objects(
     objects: &[SceneObject],
     materials: &[Material],
@@ -793,6 +805,13 @@ fn validate_objects(
             materials.len()
         ));
     }
+    check_texture_budget(
+        materials
+            .iter()
+            .filter_map(|material| material.texture.as_ref())
+            .map(|texture| texture.rgba.len())
+            .sum(),
+    )?;
     let mut seen_materials = HashSet::new();
     for material in materials {
         if !seen_materials.insert(material.id) {
@@ -1402,6 +1421,24 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
 }
 
 pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
+    load_json_inner(text, false).map(|(name, scene, camera, _)| (name, scene, camera))
+}
+
+/// Like `load_json`, but textures past the total budget are dropped
+/// (material kept, texture removed) instead of rejecting the whole
+/// project. Returns how many were dropped so the caller can warn
+/// and keep the original file. Used for autosave recovery: losing
+/// a few textures beats losing the scene.
+pub fn load_json_recovering_textures(
+    text: &str,
+) -> Result<(String, Scene, OrbitCamera, usize), String> {
+    load_json_inner(text, true)
+}
+
+fn load_json_inner(
+    text: &str,
+    drop_over_budget_textures: bool,
+) -> Result<(String, Scene, OrbitCamera, usize), String> {
     let file: ProjectFile =
         serde_json::from_str(text).map_err(|e| format!("not a valid .aforge file: {e}"))?;
     match file.format.as_deref() {
@@ -1465,6 +1502,11 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
     if version < 3 && !file.materials.is_empty() {
         return Err(format!("project has materials but is version {version}"));
     }
+    if file.materials.len() > MAX_MATERIALS {
+        return Err(format!("project has over {MAX_MATERIALS} materials"));
+    }
+    let mut texture_bytes = 0usize;
+    let mut dropped_textures = 0usize;
     let mut materials: Vec<Material> = Vec::with_capacity(file.materials.len());
     for material in &file.materials {
         let texture = match &material.texture {
@@ -1484,7 +1526,19 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
                 if decoded.format != format {
                     return Err("texture format does not match its data in project".to_string());
                 }
-                Some(decoded)
+                if check_texture_budget(texture_bytes + decoded.rgba.len()).is_err() {
+                    if !drop_over_budget_textures {
+                        return Err(format!(
+                            "project textures are over the {} MiB total cap",
+                            MAX_PROJECT_TEXTURE_BYTES / (1024 * 1024)
+                        ));
+                    }
+                    dropped_textures += 1;
+                    None
+                } else {
+                    texture_bytes += decoded.rgba.len();
+                    Some(decoded)
+                }
             }
             None => None,
         };
@@ -1857,7 +1911,7 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
         distance: file.camera.distance,
     };
     validate_camera(&camera)?;
-    Ok((file.name, scene, clamped_camera(&camera)))
+    Ok((file.name, scene, clamped_camera(&camera), dropped_textures))
 }
 
 #[cfg(test)]
@@ -2713,5 +2767,73 @@ mod tests {
             "objects":[{"id":0,"kind":"Cube","material_slots":[0],
               "curve":{"points":[{"co":[0,0,0]},{"co":[1,0,0]}]}}]}"#;
         assert!(load_json(mismatched).is_err());
+    }
+
+    #[test]
+    fn rejects_textures_over_the_total_budget() {
+        let mut scene = Scene::starter();
+        let png = crate::material::TextureData::import(&big_png()).expect("imports");
+        for _ in 0..33 {
+            let id = scene.add_material();
+            scene.material_mut(id).unwrap().texture = Some(png.clone());
+        }
+        let error = save_json("x", &scene, &OrbitCamera::starter()).expect_err("over budget");
+        assert!(error.contains("total cap"), "{error}");
+    }
+
+    fn big_png() -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 1024, 1024);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&vec![128; 1024 * 1024]).unwrap();
+        writer.finish().unwrap();
+        out
+    }
+
+    #[test]
+    fn recovering_load_drops_only_over_budget_textures() {
+        // Build a file by hand: save_json refuses over-budget scenes,
+        // so serialize a fitting scene then clone its texture entry.
+        let mut scene = Scene::starter();
+        let png = crate::material::TextureData::import(&big_png()).expect("imports");
+        let id = scene.add_material();
+        scene.material_mut(id).unwrap().texture = Some(png);
+        let text = save_json("x", &scene, &OrbitCamera::starter()).expect("fits");
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entry = value["materials"][1].clone();
+        let mut next = 2;
+        for _ in 0..33 {
+            let mut e = entry.clone();
+            e["id"] = next.into();
+            next += 1;
+            value["materials"].as_array_mut().unwrap().push(e);
+        }
+        value["next_material_id"] = next.into();
+        let text = value.to_string();
+        assert!(load_json(&text).is_err());
+        let (_, scene, _, dropped) = load_json_recovering_textures(&text).expect("recovers");
+        assert!(dropped >= 1, "dropped {dropped}");
+        let kept = scene
+            .materials()
+            .iter()
+            .filter(|m| m.texture.is_some())
+            .count();
+        assert!(
+            kept >= 1 && kept + dropped == 34,
+            "kept {kept} dropped {dropped}"
+        );
+    }
+
+    #[test]
+    fn rejects_overflowing_frame_range() {
+        let text = valid_file("").replace(
+            "\"version\":1,",
+            "\"version\":4,\"animation\":{\"fps\":30,\"frame_start\":-2147483648,\"frame_end\":2147483647},",
+        );
+        let text = text.replace("\"version\":4", "\"version\":4,\"materials\":[{\"id\":0,\"name\":\"m\",\"base_color\":[1,1,1,1]}],\"next_material_id\":1");
+        let error = load_json(&text).expect_err("overflowing range");
+        assert!(error.contains("frames"), "{error}");
     }
 }

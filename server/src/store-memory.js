@@ -17,8 +17,13 @@ export function createMemoryStore() {
 
   return {
     // --- login codes ---
-    async createLogin(row) {
+    async createLogin(row, limit) {
+      if (row.ip_hash && limit &&
+          [...logins.values()].filter((r) => r.ip_hash === row.ip_hash && r.created_at > limit.since).length >= limit.maxPerIp) {
+        return false;
+      }
       logins.set(row.code_hash, { state_hash: null, status: "pending", session_token: null, user_id: null, username: null, avatar: null, confirm_hash: null, confirm_attempts: 0, ...row });
+      return true;
     },
     async getLoginByCodeHash(codeHash) {
       return clone(logins.get(codeHash));
@@ -35,9 +40,9 @@ export function createMemoryStore() {
       Object.assign(row, { state_hash: stateHash, confirm_hash: null, user_id: null, username: null, avatar: null });
       return true;
     },
-    async setPendingIdentity(codeHash, confirmHash, fields) {
+    async setPendingIdentity(codeHash, stateHash, confirmHash, fields) {
       const row = logins.get(codeHash);
-      if (!row || row.status !== "pending") return false;
+      if (!row || row.status !== "pending" || row.state_hash !== stateHash) return false;
       Object.assign(row, fields, { state_hash: null, confirm_hash: confirmHash });
       return true;
     },
@@ -49,7 +54,7 @@ export function createMemoryStore() {
     },
     async addConfirmAttempt(codeHash) {
       const row = logins.get(codeHash);
-      return row ? ++row.confirm_attempts : Infinity;
+      return row && row.status === "pending" ? ++row.confirm_attempts : Infinity;
     },
     async completeLogin(codeHash, confirmHash, sessionToken) {
       const row = logins.get(codeHash);
@@ -99,7 +104,8 @@ export function createMemoryStore() {
       for (const p of projects.values()) if (p.user_id === userId) n++;
       return n;
     },
-    async createProject(row) {
+    async createProject(row, maxPerUser) {
+      if ([...projects.values()].filter((p) => p.user_id === row.user_id).length >= maxPerUser) return null;
       projects.set(row.id, { ...row, current_version: 1 });
       versions.set(`${row.id}:1`, {
         project_id: row.id, version: 1, name: row.name, data: row.data,
@@ -148,8 +154,14 @@ export function createMemoryStore() {
     },
 
     // --- gallery ---
-    async createGalleryItem(row) {
+    async createGalleryItem(row, limit) {
+      const mine = [...galleryItems.values()].filter((i) => i.creator_id === row.creator_id);
+      if (mine.filter((i) => i.status !== "removed").length >= limit.maxItems ||
+          mine.filter((i) => i.created_at >= limit.since).length >= limit.maxPerDay) {
+        return false;
+      }
       galleryItems.set(row.id, { status: "visible", ...row, _seq: ++seq });
+      return true;
     },
     async countGalleryItemsByUser(userId) {
       let n = 0;
@@ -181,7 +193,7 @@ export function createMemoryStore() {
     },
     async deleteGalleryItem(userId, id, deletedAt) {
       const item = galleryItems.get(id);
-      if (!item || item.creator_id !== userId) return false;
+      if (!item || item.creator_id !== userId || item.deleted_at) return false;
       Object.assign(item, {
         status: "removed", deleted_at: deletedAt, updated_at: deletedAt,
         payload_base64: "", payload_size: 0, thumbnail_png_base64: "", thumbnail_size: 0,
@@ -200,6 +212,7 @@ export function createMemoryStore() {
         item.payload_size = 0;
         item.thumbnail_png_base64 = "";
         item.thumbnail_size = 0;
+        for (const [key, like] of [...likes]) if (like.item_id === id) likes.delete(key);
       }
       if (status === "hidden" || status === "removed") {
         for (const report of reports.values()) {
@@ -252,7 +265,10 @@ export function createMemoryStore() {
     },
 
     // --- reports / moderation ---
-    async createReport(row) {
+    async createReport(row, limit) {
+      if ([...reports.values()].filter((r) => r.reporter_id === row.reporter_id && r.created_at >= limit.since).length >= limit.max) {
+        return false;
+      }
       for (const report of reports.values()) {
         if (report.item_id === row.item_id && report.reporter_id === row.reporter_id) return false;
       }

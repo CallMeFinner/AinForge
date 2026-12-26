@@ -5,11 +5,6 @@
 
     <!-- Package/namespace is declared in android/app/build.gradle;
          the manifest package attribute is ignored by modern AGP. -->
-    <!-- Android 9 (API 28) and up, 32-bit and 64-bit. -->
-    <uses-sdk
-        android:minSdkVersion="28"
-        android:targetSdkVersion="35" />
-
     <!-- GLES 3.0 is our fallback renderer; Vulkan is used when the
          driver is healthy. Neither is required to install. -->
     <!-- Cloud projects and Discord sign-in (Phase 1B). -->
@@ -22,6 +17,9 @@
     <application
         android:label="AinForge"
         android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:fullBackupContent="@xml/backup_rules"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:hasCode="false">
 
         <activity

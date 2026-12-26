@@ -950,6 +950,38 @@ impl Editor {
                             );
                         }
                     }
+                    Err(error) if error.contains("total cap") => {
+                        // Over the texture budget is not damage:
+                        // restore the scene, drop excess textures,
+                        // keep the original file as a backup copy.
+                        match forge_core::project::load_json_recovering_textures(&text) {
+                            Ok((name, scene, camera, dropped)) => {
+                                let stamp =
+                                    std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+                                let backup = format!("autosave.full-textures-{stamp}.bak");
+                                let kept = std::fs::copy(&autosave, dir.join(&backup)).is_ok();
+                                editor.project_name = name;
+                                editor.scene = scene;
+                                editor.camera = camera;
+                                editor.unsaved = true;
+                                editor.autosave_restored = true;
+                                editor.status = if kept {
+                                    format!(
+                                        "Restored autosave without {dropped} textures (over budget), original kept as {backup}"
+                                    )
+                                } else {
+                                    format!(
+                                        "Restored autosave without {dropped} textures (over budget)"
+                                    )
+                                };
+                            }
+                            Err(_) => {
+                                editor.status =
+                                    "Autosave textures over budget and could not recover"
+                                        .to_string();
+                            }
+                        }
+                    }
                     Err(_) => {
                         // Move it aside so the next autosave cannot
                         // overwrite the only copy of the work.
@@ -4857,6 +4889,12 @@ impl Editor {
         self.status = "Importing texture…".to_string();
         match TextureData::import(&bytes) {
             Ok(texture) => {
+                if !self.scene.texture_fits(material_id, &texture) {
+                    self.status =
+                        "Texture budget full. Remove a texture from another material first"
+                            .to_string();
+                    return;
+                }
                 let (width, height, format, size) = (
                     texture.width,
                     texture.height,

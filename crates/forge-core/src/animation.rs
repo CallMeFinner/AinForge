@@ -641,7 +641,7 @@ impl Animation {
         if self.frame_end < self.frame_start {
             return Err("animation frame range ends before it starts in project".to_string());
         }
-        if self.frame_end - self.frame_start > MAX_ANIMATION_FRAMES {
+        if self.frame_end.saturating_sub(self.frame_start) > MAX_ANIMATION_FRAMES {
             return Err(format!(
                 "animation range is over {MAX_ANIMATION_FRAMES} frames in project"
             ));

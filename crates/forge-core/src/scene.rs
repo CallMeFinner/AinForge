@@ -19,7 +19,9 @@ use crate::animation::Animation;
 use crate::camera::{ray_aabb, CameraSettings, Ray};
 use crate::curve::CurveData;
 use crate::edit_mesh::{EditError, EditMesh};
-use crate::material::{Light, LightKind, Material, MaterialId};
+use crate::material::{
+    Light, LightKind, Material, MaterialId, TextureData, MAX_PROJECT_TEXTURE_BYTES,
+};
 use crate::modifiers::{evaluate, Modifier};
 use crate::rig::{
     normalize_all_weights, normalize_influences, Armature, ArmatureBinding, BoneId, ShapeKey,
@@ -583,6 +585,20 @@ impl Scene {
     /// project files so IDs stay unique across save/load.
     pub fn next_material_id(&self) -> u32 {
         self.next_material_id
+    }
+
+    /// Whether `texture` can go on `material` without pushing the
+    /// project past its total texture budget (the same budget that
+    /// save and load enforce).
+    pub fn texture_fits(&self, material: MaterialId, texture: &TextureData) -> bool {
+        let others: usize = self
+            .materials
+            .iter()
+            .filter(|m| m.id != material)
+            .filter_map(|m| m.texture.as_ref())
+            .map(|t| t.rgba.len())
+            .sum();
+        others + texture.rgba.len() <= MAX_PROJECT_TEXTURE_BYTES
     }
 
     /// Add a default-gray material with a fresh ID and a unique

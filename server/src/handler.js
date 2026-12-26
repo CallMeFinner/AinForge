@@ -29,6 +29,10 @@ const MAX_LOGIN_CODES_PER_IP = 20; // per LOGIN_TTL window
 const MAX_CONFIRM_ATTEMPTS = 5;
 // No 0/O, 1/I/L: the code is typed by hand.
 const USER_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+// Largest request body read into memory. JSON escaping can roughly
+// double a 1 MiB project, so this leaves generous headroom.
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const MAX_FORM_BYTES = 4 * 1024;
 const MAX_REPORTS_PER_DAY = 10; // rolling 24 h, counted from report rows
 const DAY_SECONDS = 24 * 60 * 60;
 const DEFAULT_PAGE_LIMIT = 20;
@@ -175,13 +179,14 @@ async function authCode(ctx) {
   // Shown only inside the app that asked. The browser page must get it
   // back before the sign-in completes, so a forwarded link is not enough.
   const userCode = randomUserCode();
-  await ctx.store.createLogin({
+  const created = await ctx.store.createLogin({
     user_code_hash: await sha256Hex(userCode),
     ip_hash: ipHash,
     code_hash: await sha256Hex(code),
     expires_at: t + LOGIN_TTL_SECONDS,
     created_at: t,
-  });
+  }, { maxPerIp: MAX_LOGIN_CODES_PER_IP, since: t - LOGIN_TTL_SECONDS });
+  if (!created) return json({ error: "rate_limited" }, 429);
   return json({
     code,
     user_code: userCode,
@@ -280,8 +285,14 @@ async function authCallback(ctx) {
   }
   // Identity is only parked on the login row here. No session exists
   // until this same browser submits the code shown in the app.
+  // The Discord round trips take time, so check expiry again.
+  if (login.expires_at <= ctx.now()) {
+    await ctx.store.deleteLogin(login.code_hash);
+    return signInFailed(410);
+  }
   const confirmToken = randomHex(32);
-  const stored = await ctx.store.setPendingIdentity(login.code_hash, await sha256Hex(confirmToken), {
+  // Only the first callback for this state wins.
+  const stored = await ctx.store.setPendingIdentity(login.code_hash, login.state_hash, await sha256Hex(confirmToken), {
     user_id: me.id,
     username: me.username,
     avatar: me.avatar ?? null,
@@ -291,7 +302,9 @@ async function authCallback(ctx) {
 }
 
 async function authConfirm(ctx) {
-  const form = new URLSearchParams(await ctx.request.text());
+  const raw = await readText(ctx.request, MAX_FORM_BYTES);
+  if (raw === null) return signInFailed(413);
+  const form = new URLSearchParams(raw);
   const token = form.get("token") ?? "";
   const typed = (form.get("user_code") ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   if (!token) return signInFailed(400);
@@ -413,7 +426,8 @@ async function createProject(ctx) {
     created_at: t,
     updated_at: t,
   };
-  const version = await ctx.store.createProject(row);
+  const version = await ctx.store.createProject(row, MAX_PROJECTS_PER_USER);
+  if (version === null) return json({ error: "quota_exceeded" }, 403);
   return json({ ...projectSummary(row), version }, 201);
 }
 
@@ -566,7 +580,12 @@ async function publishGalleryItem(ctx) {
     liked_by_me: 0,
     following_creator: 0,
   };
-  await ctx.store.createGalleryItem(row);
+  const published = await ctx.store.createGalleryItem(row, {
+    maxItems: MAX_GALLERY_ITEMS_PER_USER,
+    maxPerDay: MAX_PUBLISHES_PER_DAY,
+    since: t - DAY_SECONDS,
+  });
+  if (!published) return json({ error: "rate_limited" }, 429);
   return json(gallerySummary(row), 201);
 }
 
@@ -604,7 +623,9 @@ async function downloadGalleryItem(ctx, id) {
     payload_size: row.payload_size,
   };
   if (row.payload_format === "aforge") {
-    out.payload = new TextDecoder().decode(decodeBase64(row.payload_base64).bytes);
+    const decoded = decodeBase64(row.payload_base64);
+    if (!decoded) return json({ error: "corrupt_payload" }, 500);
+    out.payload = new TextDecoder().decode(decoded.bytes);
   }
   return json(out);
 }
@@ -654,7 +675,11 @@ async function reportGalleryItem(ctx, id) {
     reason,
     created_at: t,
   };
-  if (!(await ctx.store.createReport(report))) {
+  const limit = { max: MAX_REPORTS_PER_DAY, since: t - DAY_SECONDS };
+  if (!(await ctx.store.createReport(report, limit))) {
+    if ((await ctx.store.countReportsSince(session.user_id, limit.since)) >= limit.max) {
+      return json({ error: "rate_limited" }, 429);
+    }
     return json({ error: "already_reported" }, 409);
   }
   return json({ id: report.id, item_id: id, status: "open" }, 201);
@@ -734,6 +759,7 @@ async function dismissReport(ctx, id) {
   if (error) return error;
   if (!(await ctx.store.dismissReport(id))) return json({ error: "not_found" }, 404);
   const report = await ctx.store.getReport(id);
+  if (!report) return json({ error: "not_found" }, 404);
   return json({ ok: true, id, status: report.status });
 }
 
@@ -817,11 +843,11 @@ function parsePagination(url) {
     return { error: json({ error: "invalid_pagination" }, 400) };
   }
   const limit = rawLimit === null ? DEFAULT_PAGE_LIMIT : Number(rawLimit);
-  if (limit < 1) return { error: json({ error: "invalid_pagination" }, 400) };
-  return {
-    limit: Math.min(limit, MAX_PAGE_LIMIT),
-    offset: rawOffset === null ? 0 : Number(rawOffset),
-  };
+  const offset = rawOffset === null ? 0 : Number(rawOffset);
+  if (limit < 1 || !Number.isSafeInteger(limit) || !Number.isSafeInteger(offset)) {
+    return { error: json({ error: "invalid_pagination" }, 400) };
+  }
+  return { limit: Math.min(limit, MAX_PAGE_LIMIT), offset };
 }
 
 function validateGalleryBody(body) {
@@ -952,9 +978,29 @@ function json(body, status = 200) {
   });
 }
 
+// Reads a body as text, giving up (null) once it passes maxBytes.
+async function readText(request, maxBytes) {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  return new Blob(chunks).text();
+}
+
 async function readJson(request) {
   try {
-    return await request.json();
+    const text = await readText(request, MAX_BODY_BYTES);
+    return text === null ? null : JSON.parse(text);
   } catch {
     return null;
   }
