@@ -684,7 +684,7 @@ fn vec3_row(ui: &mut egui::Ui, label: &str, value: &mut Vec3, speed: f32) -> boo
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.add_sized(
-            [44.0, 48.0],
+            [32.0, 48.0],
             egui::Label::new(egui::RichText::new(label).size(14.0).color(MUTED)),
         );
         for component in [&mut value.x, &mut value.y, &mut value.z] {
@@ -766,13 +766,13 @@ pub fn rig_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 if let Some(armature_id) = editor.selected_armature() {
                     egui::CollapsingHeader::new("Bones / Pose")
                         .default_open(true)
-                        .show(ui, |ui| {
+                        .show_unindented(ui, |ui| {
                             armature_section(ui, editor, armature_id, &frame_before)
                         });
                 } else if let Some(mesh) = editor.selected_mesh() {
                     egui::CollapsingHeader::new("Weights / Shape Keys")
                         .default_open(true)
-                        .show(ui, |ui| mesh_section(ui, editor, mesh, &frame_before));
+                        .show_unindented(ui, |ui| mesh_section(ui, editor, mesh, &frame_before));
                 } else {
                     ui.label(
                         egui::RichText::new(

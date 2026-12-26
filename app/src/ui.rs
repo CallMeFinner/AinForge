@@ -349,6 +349,8 @@ struct OpRedo {
 /// editor's scene revision. Rebuilt only when the revision (or
 /// the edit-cage flag) changes, so an unchanged scene never
 /// re-evaluates modifiers or rebuilds GPU buffers per frame.
+type EdgeLines = (Arc<Vec<(u32, u32)>>, Vec<(Vec3, Vec3)>);
+
 struct CachedMesh {
     revision: u64,
     /// True when this is the base mesh shown in edit mode
@@ -387,6 +389,11 @@ struct CachedMesh {
     frame_bits: Option<u32>,
     /// Weight-overlay stamp (active bone + toggle).
     overlay_stamp: u64,
+    /// Whether edge lines were built (selected outline or
+    /// wireframe shading). Unselected Solid objects skip the
+    /// edge scan + line buffer, a real cost on evaluated
+    /// modifier stacks.
+    edges_wanted: bool,
     /// Weight-overlay vertex colors, when the overlay is on
     /// for this object.
     colors: Option<Arc<Vec<[f32; 3]>>>,
@@ -3951,8 +3958,21 @@ impl Editor {
     /// evaluation error when the stack does not evaluate (the
     /// viewport shows the base mesh until it does).
     fn modifier_status(&self, id: ObjectId, action: &str) -> String {
-        match self.scene.get(id).and_then(|o| o.evaluated_mesh()) {
-            Some(Err(error)) => format!("{action} — does not evaluate: {error}"),
+        // Never evaluate here: this runs on every modifier
+        // slider frame, and frame_scene evaluates the stack
+        // again for the viewport — evaluating twice per frame
+        // halved FPS on heavy stacks (6-7 FPS in kaizen's
+        // screenshots). The Mods panel reads the error from
+        // the evaluated cache after the next frame builds it.
+        match self.eval_cache.get(&id).and_then(|c| c.error.as_deref()) {
+            Some(error)
+                if self
+                    .eval_cache
+                    .get(&id)
+                    .is_some_and(|c| c.revision == self.revision) =>
+            {
+                format!("{action} — does not evaluate: {error}")
+            }
             _ => format!("{action} done"),
         }
     }
@@ -4155,14 +4175,18 @@ impl Editor {
                 });
                 continue;
             }
+            let edges_wanted =
+                self.scene.selected == Some(id) || self.shading == Shading::Wireframe;
             let stale = self.eval_cache.get(&id).is_none_or(|cached| {
                 cached.revision != self.revision
                     || cached.edit_cage != cage
                     || cached.frame_bits != frame_bits
                     || cached.overlay_stamp != overlay_stamp
+                    || cached.edges_wanted != edges_wanted
             });
             if stale {
-                let entry = self.build_cached_mesh(id, kind, cage, frame, overlay_stamp);
+                let entry =
+                    self.build_cached_mesh(id, kind, cage, frame, overlay_stamp, edges_wanted);
                 self.eval_cache.insert(id, entry);
             }
             let cached = self.eval_cache.get(&id).expect("just built");
@@ -4310,6 +4334,7 @@ impl Editor {
         cage: bool,
         frame: Option<f32>,
         overlay_stamp: u64,
+        edges_wanted: bool,
     ) -> CachedMesh {
         let buffer_key = self.fresh_buffer_key();
         let ghost_buffer_key = self.fresh_buffer_key();
@@ -4360,18 +4385,25 @@ impl Editor {
                     .unwrap_or(Vec3::splat(0.5)),
             ));
         let topology_hash = topology_hash(&mesh);
-        let edge_indices: Arc<Vec<(u32, u32)>> = match self.eval_cache.get(&id) {
-            Some(previous)
-                if previous.edit_cage == cage && previous.topology_hash == topology_hash =>
-            {
-                previous.edge_indices.clone()
-            }
-            _ => Arc::new(mesh.edges()),
+        let (edge_indices, edges): EdgeLines = if edges_wanted {
+            let indices: Arc<Vec<(u32, u32)>> = match self.eval_cache.get(&id) {
+                Some(previous)
+                    if previous.edit_cage == cage
+                        && previous.topology_hash == topology_hash
+                        && !previous.edge_indices.is_empty() =>
+                {
+                    previous.edge_indices.clone()
+                }
+                _ => Arc::new(mesh.edges()),
+            };
+            let lines = indices
+                .iter()
+                .map(|&(a, b)| (mesh.vertices[a as usize], mesh.vertices[b as usize]))
+                .collect();
+            (indices, lines)
+        } else {
+            (Arc::new(Vec::new()), Vec::new())
         };
-        let edges: Vec<(Vec3, Vec3)> = edge_indices
-            .iter()
-            .map(|&(a, b)| (mesh.vertices[a as usize], mesh.vertices[b as usize]))
-            .collect();
         // Ghost preview: evaluated edges behind the cage, built
         // once per revision with the cage, never per frame.
         let ghost_edges: Vec<(Vec3, Vec3)> = if cage
@@ -4416,6 +4448,7 @@ impl Editor {
                 None
             },
             overlay_stamp,
+            edges_wanted,
             colors: self.weight_overlay_colors(id, &mesh, overlay_stamp),
         }
     }
@@ -7125,191 +7158,214 @@ fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
     let (start, end) = (animation.frame_start, animation.frame_end);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+        // Scrubber: orange progress fill, round thumb. egui
+        // sliders size from spacing.slider_width, not the
+        // add_sized rect, which is why the scrubber stayed
+        // tiny inside its wide slot.
+        let visuals = ui.visuals_mut();
+        visuals.selection.bg_fill = ORANGE;
+        visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Circle;
         // Row 1: transport + scrub + range + fps.
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            let play_label = if editor.playing { "Pause" } else { "Play" };
-            if button(ui, play_label, 96.0, true, editor.playing).clicked() {
-                let playing = !editor.playing;
-                editor.set_playing(playing);
-            }
-            // Stepper, never a text field: tapping a DragValue
-            // popped the phone keyboard over the timeline.
-            if button(ui, "−", 48.0, true, false).clicked() {
-                editor.playing = false;
-                editor.posed_unkeyed = None;
-                editor.current_frame = (editor.key_frame() - 1).clamp(start, end) as f32;
-            }
-            ui.add_sized(
-                [72.0, 48.0],
-                egui::Label::new(
-                    egui::RichText::new(format!("F {}", editor.key_frame()))
-                        .size(16.0)
-                        .strong()
-                        .color(TEXT),
-                ),
-            );
-            if button(ui, "+", 48.0, true, false).clicked() {
-                editor.playing = false;
-                editor.posed_unkeyed = None;
-                editor.current_frame = (editor.key_frame() + 1).clamp(start, end) as f32;
-            }
-            // Scrub slider takes the flexible middle.
-            let slider_w = (ui.available_width() - 470.0).max(220.0);
-            let mut scrub = editor.current_frame;
-            let scrub_response = ui.add_sized(
-                [slider_w, 48.0],
-                egui::Slider::new(&mut scrub, start as f32..=end as f32).show_value(false),
-            );
-            if scrub_response.changed() {
-                editor.playing = false;
-                editor.posed_unkeyed = None;
-                editor.current_frame = scrub;
-            }
-            // Range steppers (no keyboard): S/E labels with
-            // −/+ taps, range clamped ordered + capped.
-            for (label, value, is_start) in [("S", start, true), ("E", end, false)] {
-                ui.label(
-                    egui::RichText::new(format!("{label} {value}"))
-                        .size(14.0)
-                        .color(MUTED),
-                );
-                for delta in [-10, 10] {
-                    if button(ui, if delta < 0 { "−" } else { "+" }, 48.0, true, false).clicked()
-                    {
-                        let (mut ns, mut ne) = (start, end);
-                        if is_start {
-                            ns += delta
-                        } else {
-                            ne += delta
-                        }
-                        let ns = ns.clamp(-3600, 3600).min(ne);
-                        let ne = ne
-                            .clamp(-3600, 3600)
-                            .max(ns)
-                            .min(ns + forge_core::animation::MAX_ANIMATION_FRAMES);
-                        editor.set_frame_range(ns, ne);
+        egui::Frame::new()
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(12.0)
+            .inner_margin(3.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    let play_label = if editor.playing { "Pause" } else { "Play" };
+                    if button(ui, play_label, 96.0, true, editor.playing).clicked() {
+                        let playing = !editor.playing;
+                        editor.set_playing(playing);
                     }
-                }
-            }
-            for fps in ANIMATION_FPS_CHOICES {
-                if button(ui, &format!("{fps}"), 56.0, true, animation.fps == fps).clicked() {
-                    editor.set_animation_fps(fps);
-                }
-            }
-            ui.label(egui::RichText::new("fps").size(13.0).color(MUTED));
-        });
-        // Row 2: key actions + easing + autokey + key list.
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            let selected = editor.scene.selected;
-            if button(ui, "Insert Key", 128.0, true, false).clicked() {
-                editor.insert_key();
-            }
-            let frame = editor.key_frame();
-            let has_key = selected.is_some_and(|id| {
-                editor
-                    .scene
-                    .animation
-                    .track(id)
-                    .is_some_and(|track| track.has_key_at(frame))
-                    || editor.scene.animation.rig_key_frames(id).contains(&frame)
-            });
-            if button(ui, "Delete Key", 118.0, has_key, false).clicked() && has_key {
-                editor.delete_key();
-            }
-            let active_easing = selected
-                .and_then(|id| editor.scene.animation.interpolation_at(id, frame))
-                .unwrap_or(editor.key_interpolation);
-            for interpolation in Interpolation::ALL {
-                if button(
-                    ui,
-                    interpolation.short_label(),
-                    92.0,
-                    true,
-                    active_easing == interpolation,
-                )
-                .clicked()
-                {
-                    editor.set_key_interpolation(interpolation);
-                }
-            }
-            if button(ui, "Auto Key", 108.0, true, editor.autokey).clicked() {
-                editor.autokey = !editor.autokey;
-                editor.status = if editor.autokey {
-                    "Auto Key on — dragging keys the channel at this frame".to_string()
-                } else {
-                    "Auto Key off — pose, then Insert Key".to_string()
-                };
-            }
-            // Dope-sheet-lite: the selected object's key frames
-            // as tappable chips, orange at the current frame.
-            let key_frames: Vec<i32> = selected
-                .map(|id| {
-                    let mut frames = editor
-                        .scene
-                        .animation
-                        .track(id)
-                        .map(|track| track.key_frames())
-                        .unwrap_or_default();
-                    frames.extend(editor.scene.animation.rig_key_frames(id));
-                    frames.sort_unstable();
-                    frames.dedup();
-                    frames
-                })
-                .unwrap_or_default();
-            // Status stays visible with the timeline open: it
-            // gets the right end of row 2, chips scroll in the
-            // space left of it.
-            let remaining = ui.available_width();
-            let status_w = if remaining > 560.0 { 360.0 } else { 0.0 };
-            if key_frames.is_empty() {
-                ui.label(
-                    egui::RichText::new(
-                        "1 Pose  ·  2 Insert Key  ·  3 Move frame  ·  4 Pose again",
-                    )
-                    .size(15.5)
-                    .strong()
-                    .color(ORANGE),
-                );
-            } else {
-                egui::ScrollArea::horizontal()
-                    .id_salt("ainforge_timeline_keys")
-                    .max_width((remaining - status_w - 8.0).max(80.0))
-                    .auto_shrink([false, false])
-                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for key_frame in key_frames {
-                                if button(
-                                    ui,
-                                    &format!("F {key_frame}"),
-                                    84.0,
-                                    true,
-                                    key_frame == frame,
-                                )
+                    // Stepper, never a text field: tapping a DragValue
+                    // popped the phone keyboard over the timeline.
+                    if button(ui, "−", 48.0, true, false).clicked() {
+                        editor.playing = false;
+                        editor.posed_unkeyed = None;
+                        editor.current_frame = (editor.key_frame() - 1).clamp(start, end) as f32;
+                    }
+                    ui.add_sized(
+                        [72.0, 48.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("F {}", editor.key_frame()))
+                                .size(16.0)
+                                .strong()
+                                .color(TEXT),
+                        ),
+                    );
+                    if button(ui, "+", 48.0, true, false).clicked() {
+                        editor.playing = false;
+                        editor.posed_unkeyed = None;
+                        editor.current_frame = (editor.key_frame() + 1).clamp(start, end) as f32;
+                    }
+                    // Scrub slider takes the flexible middle.
+                    let slider_w = (ui.available_width() - 490.0).max(220.0);
+                    ui.spacing_mut().slider_width = slider_w - 16.0;
+                    let mut scrub = editor.current_frame;
+                    let scrub_response = ui.add_sized(
+                        [slider_w, 48.0],
+                        egui::Slider::new(&mut scrub, start as f32..=end as f32).show_value(false),
+                    );
+                    if scrub_response.changed() {
+                        editor.playing = false;
+                        editor.posed_unkeyed = None;
+                        editor.current_frame = scrub;
+                    }
+                    // Range steppers (no keyboard): S/E labels with
+                    // −/+ taps, range clamped ordered + capped.
+                    for (label, value, is_start) in [("S", start, true), ("E", end, false)] {
+                        ui.label(
+                            egui::RichText::new(format!("{label} {value}"))
+                                .size(14.0)
+                                .color(MUTED),
+                        );
+                        for delta in [-10, 10] {
+                            if button(ui, if delta < 0 { "−" } else { "+" }, 48.0, true, false)
                                 .clicked()
-                                {
-                                    editor.playing = false;
-                                    editor.posed_unkeyed = None;
-                                    editor.current_frame = key_frame as f32;
+                            {
+                                let (mut ns, mut ne) = (start, end);
+                                if is_start {
+                                    ns += delta
+                                } else {
+                                    ne += delta
                                 }
+                                let ns = ns.clamp(-3600, 3600).min(ne);
+                                let ne = ne
+                                    .clamp(-3600, 3600)
+                                    .max(ns)
+                                    .min(ns + forge_core::animation::MAX_ANIMATION_FRAMES);
+                                editor.set_frame_range(ns, ne);
                             }
-                        });
+                        }
+                    }
+                    for fps in ANIMATION_FPS_CHOICES {
+                        if button(ui, &format!("{fps}"), 56.0, true, animation.fps == fps).clicked()
+                        {
+                            editor.set_animation_fps(fps);
+                        }
+                    }
+                    ui.label(egui::RichText::new("fps").size(13.0).color(MUTED));
+                });
+            });
+        // Row 2: key actions + easing + autokey + key list.
+        egui::Frame::new()
+            .stroke(Stroke::new(1.0, LINE))
+            .corner_radius(12.0)
+            .inner_margin(3.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    let selected = editor.scene.selected;
+                    if button(ui, "Insert Key", 128.0, true, false).clicked() {
+                        editor.insert_key();
+                    }
+                    let frame = editor.key_frame();
+                    let has_key = selected.is_some_and(|id| {
+                        editor
+                            .scene
+                            .animation
+                            .track(id)
+                            .is_some_and(|track| track.has_key_at(frame))
+                            || editor.scene.animation.rig_key_frames(id).contains(&frame)
                     });
-            }
-            if status_w > 0.0 {
-                ui.add_sized(
-                    [status_w, 48.0],
-                    egui::Label::new(
-                        egui::RichText::new(truncate(&editor.status, 52))
-                            .size(13.5)
-                            .color(TEXT),
-                    )
-                    .truncate(),
-                );
-            }
-        });
+                    if button(ui, "Delete Key", 118.0, has_key, false).clicked() && has_key {
+                        editor.delete_key();
+                    }
+                    let active_easing = selected
+                        .and_then(|id| editor.scene.animation.interpolation_at(id, frame))
+                        .unwrap_or(editor.key_interpolation);
+                    for interpolation in Interpolation::ALL {
+                        if button(
+                            ui,
+                            interpolation.short_label(),
+                            92.0,
+                            true,
+                            active_easing == interpolation,
+                        )
+                        .clicked()
+                        {
+                            editor.set_key_interpolation(interpolation);
+                        }
+                    }
+                    if button(ui, "Auto Key", 108.0, true, editor.autokey).clicked() {
+                        editor.autokey = !editor.autokey;
+                        editor.status = if editor.autokey {
+                            "Auto Key on — dragging keys the channel at this frame".to_string()
+                        } else {
+                            "Auto Key off — pose, then Insert Key".to_string()
+                        };
+                    }
+                    // Dope-sheet-lite: the selected object's key frames
+                    // as tappable chips, orange at the current frame.
+                    let key_frames: Vec<i32> = selected
+                        .map(|id| {
+                            let mut frames = editor
+                                .scene
+                                .animation
+                                .track(id)
+                                .map(|track| track.key_frames())
+                                .unwrap_or_default();
+                            frames.extend(editor.scene.animation.rig_key_frames(id));
+                            frames.sort_unstable();
+                            frames.dedup();
+                            frames
+                        })
+                        .unwrap_or_default();
+                    // Status stays visible with the timeline open: it
+                    // gets the right end of row 2, chips scroll in the
+                    // space left of it.
+                    let remaining = ui.available_width();
+                    let status_w = if remaining > 560.0 { 360.0 } else { 0.0 };
+                    if key_frames.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "1 Pose  ·  2 Insert Key  ·  3 Move frame  ·  4 Pose again",
+                            )
+                            .size(15.5)
+                            .strong()
+                            .color(ORANGE),
+                        );
+                    } else {
+                        egui::ScrollArea::horizontal()
+                            .id_salt("ainforge_timeline_keys")
+                            .max_width((remaining - status_w - 8.0).max(80.0))
+                            .auto_shrink([false, false])
+                            .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    for key_frame in key_frames {
+                                        if button(
+                                            ui,
+                                            &format!("F {key_frame}"),
+                                            84.0,
+                                            true,
+                                            key_frame == frame,
+                                        )
+                                        .clicked()
+                                        {
+                                            editor.playing = false;
+                                            editor.posed_unkeyed = None;
+                                            editor.current_frame = key_frame as f32;
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                    if status_w > 0.0 {
+                        ui.add_sized(
+                            [status_w, 48.0],
+                            egui::Label::new(
+                                egui::RichText::new(truncate(&editor.status, 52))
+                                    .size(13.5)
+                                    .color(TEXT),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            });
     });
 }
 
@@ -8386,7 +8442,10 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             // as the Properties transform editor).
             let interacting = ui.input(|input| input.pointer.any_down())
                 || ui.ctx().memory(|memory| memory.focused().is_some());
-            let frame_before = if interacting || editor.pending_edit.is_some() {
+            // Clone only to start a pending edit; cloning the
+            // whole scene every frame while the finger is down
+            // cost real FPS on heavy meshes.
+            let frame_before = if interacting && editor.pending_edit.is_none() {
                 Some(editor.scene.clone())
             } else {
                 None
@@ -11125,6 +11184,12 @@ fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
+                // The Add list grew past the screen top on
+                // short landscape phones; cap + scroll it.
+                let max_h = (editor.viewport_rect.height() - 24.0).max(240.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_h)
+                    .show(ui, |ui| {
                 panel_title(ui, "Add Object");
                 let at_cap =
                     editor.geometry_count() >= forge_render::MAX_RENDERABLE_OBJECTS;
@@ -11214,6 +11279,7 @@ fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
                     .size(12.5)
                     .color(MUTED),
                 );
+                    });
             });
         });
     editor.floating_rects.push(response.response.rect);

@@ -172,7 +172,7 @@ fn shadow_factor(
     texel_world: f32,
     n_dot_l: f32,
 ) -> f32 {
-    let normal_offset = texel_world * (0.75 + 2.25 * (1.0 - n_dot_l));
+    let normal_offset = texel_world * (1.0 + 2.5 * (1.0 - n_dot_l));
     let pos = world + normal * normal_offset;
     let clip = scene_lights.shadow_view_proj[index] * vec4<f32>(pos, 1.0);
     if (clip.w <= 0.0) {
@@ -183,7 +183,7 @@ fn shadow_factor(
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    let bias = max(0.002 * (1.0 - n_dot_l), 0.0005);
+    let bias = max(0.003 * (1.0 - n_dot_l), 0.0008);
     let depth = ndc.z - bias;
     let texel = 1.0 / max(scene_lights.params.w, 1.0);
     var pcf = 0.0;
