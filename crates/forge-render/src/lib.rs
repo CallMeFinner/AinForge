@@ -596,6 +596,9 @@ struct PrimitiveBuffers {
     groups: Vec<IndexGroup>,
     edge_vertices: wgpu::Buffer,
     edge_vertex_count: u32,
+    /// The surface has a hole or border, so its inside can be
+    /// seen and back faces must draw.
+    open: bool,
 }
 
 /// GPU buffers for one cached [`EditOverlay`].
@@ -2308,7 +2311,9 @@ impl Renderer {
         let Some(index_group) = buffers.groups.get(group.group_index) else {
             return;
         };
-        let double_sided = object.kind == Some(PrimitiveKind::Plane) || object.overlay.is_some();
+        // Back-face culling stays on for closed meshes; open ones
+        // would look invisible from inside through the hole.
+        let double_sided = buffers.open || object.overlay.is_some();
         let node_set = group
             .node_hash
             .and_then(|hash| self.node_pipelines.get(&hash));
@@ -2928,9 +2933,56 @@ fn mesh_buffers(
         vertices: vertex_buffer(device, &verts, "ainforge mesh vertices"),
         indices: index_buffer(device, &indices),
         groups,
+        open: is_open(mesh),
         edge_vertex_count: edge_verts.len() as u32,
         edge_vertices: vertex_buffer(device, &edge_verts, "ainforge mesh edges"),
     }
+}
+
+/// Whether any triangle edge lacks an opposite partner. Matches
+/// corners by position, because render meshes duplicate vertices
+/// per face. A flipped face also reads as open, which is the
+/// safe fallback: it draws double-sided instead of vanishing
+/// from one side. Runs once per buffer build (cached by mesh
+/// key), but sculpt strokes rebuild often, so it sorts one
+/// edge list instead of hashing every edge.
+fn is_open(mesh: &MeshData) -> bool {
+    // Adding 0.0 turns -0.0 into 0.0 so both compare equal.
+    let key = |index: u32| {
+        mesh.positions[index as usize]
+            .to_array()
+            .map(|v| (v + 0.0).to_bits())
+    };
+    let mut edges: Vec<([u32; 3], [u32; 3], i32)> = Vec::with_capacity(mesh.indices.len());
+    for triangle in mesh.indices.as_chunks::<3>().0 {
+        for i in 0..3 {
+            let (a, b) = (key(triangle[i]), key(triangle[(i + 1) % 3]));
+            if a == b {
+                // Degenerate corner: no surface, no border.
+                continue;
+            }
+            if a < b {
+                edges.push((a, b, 1));
+            } else {
+                edges.push((b, a, -1));
+            }
+        }
+    }
+    edges.sort_unstable();
+    let mut run = 0_i32;
+    for (index, edge) in edges.iter().enumerate() {
+        run += edge.2;
+        let next_differs = edges
+            .get(index + 1)
+            .is_none_or(|next| (next.0, next.1) != (edge.0, edge.1));
+        if next_differs {
+            if run != 0 {
+                return true;
+            }
+            run = 0;
+        }
+    }
+    false
 }
 
 /// Triangle indices sorted by material slot with the group
@@ -3216,6 +3268,31 @@ mod tests {
         // stay inside it.
         assert!(std::mem::size_of::<Uniforms>() <= SLOT as usize);
     }
+    #[test]
+    fn only_meshes_with_holes_are_open() {
+        let mut mesh = forge_core::EditMesh::from_primitive(PrimitiveKind::Sphere);
+        assert!(!is_open(&mesh.to_mesh_data()));
+        assert!(!is_open(&mesh.to_mesh_data_smooth_by_angle(50.0)));
+        mesh.delete_faces(&[30]).expect("delete");
+        assert!(is_open(&mesh.to_mesh_data_smooth_by_angle(50.0)));
+        for kind in PrimitiveKind::ALL {
+            assert_eq!(
+                is_open(&primitive_mesh(kind)),
+                kind == PrimitiveKind::Plane,
+                "{kind:?}"
+            );
+        }
+        // One flipped face in a closed mesh reads as open, so it
+        // draws double-sided instead of vanishing from one side.
+        let mut flipped = primitive_mesh(PrimitiveKind::Cube);
+        flipped.indices.swap(1, 2);
+        assert!(is_open(&flipped));
+        // A degenerate triangle adds no border.
+        let mut degenerate = primitive_mesh(PrimitiveKind::Cube);
+        degenerate.indices.extend_from_slice(&[0, 0, 1]);
+        assert!(!is_open(&degenerate));
+    }
+
     #[test]
     fn grouped_indices_sort_by_slot() {
         let mut mesh = forge_core::EditMesh::from_primitive(PrimitiveKind::Cube);
