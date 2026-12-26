@@ -74,6 +74,16 @@ pub struct EditMesh {
     /// slot of the face they split or extend; new faces from
     /// fill/bevel inherit a neighbouring face's slot.
     pub face_materials: Vec<u16>,
+    /// Linear RGBA vertex colors, parallel to `vertices`.
+    /// Empty means unpainted (white). Operators that change
+    /// topology resize this with white for new vertices (see
+    /// `commit`), so painting never blocks an edit.
+    pub vertex_colors: Vec<[f32; 4]>,
+    /// Per-face-corner UVs, parallel to `faces`
+    /// (`uv_corners[face][corner]`). Empty means box-projected
+    /// UVs. A topology edit that does not carry corners clears
+    /// this instead of leaving stale UVs on new faces.
+    pub uv_corners: Vec<Vec<[f32; 2]>>,
 }
 
 impl EditMesh {
@@ -82,6 +92,8 @@ impl EditMesh {
             vertices,
             faces,
             face_materials: Vec::new(),
+            vertex_colors: Vec::new(),
+            uv_corners: Vec::new(),
         }
     }
 
@@ -103,6 +115,41 @@ impl EditMesh {
     pub fn normalize_face_materials(&mut self) {
         if self.face_materials.iter().all(|&slot| slot == 0) {
             self.face_materials.clear();
+        }
+    }
+
+    /// Color of one vertex, white when unpainted.
+    pub fn vertex_color(&self, vertex: usize) -> [f32; 4] {
+        self.vertex_colors.get(vertex).copied().unwrap_or([1.0; 4])
+    }
+
+    /// UV of one face corner, `None` when this mesh uses
+    /// box-projected UVs (no authored map).
+    pub fn uv_corner(&self, face: usize, corner: usize) -> Option<[f32; 2]> {
+        self.uv_corners
+            .get(face)
+            .and_then(|corners| corners.get(corner))
+            .copied()
+    }
+
+    /// Keep colors/UVs parallel after a topology change:
+    /// colors resize (new vertices white), a UV map whose
+    /// shape no longer matches the faces is dropped.
+    pub fn normalize_attributes(&mut self) {
+        if !self.vertex_colors.is_empty() {
+            self.vertex_colors.resize(self.vertices.len(), [1.0; 4]);
+            if self.vertex_colors.iter().all(|c| *c == [1.0; 4]) {
+                self.vertex_colors.clear();
+            }
+        }
+        let uv_matches = self.uv_corners.len() == self.faces.len()
+            && self
+                .uv_corners
+                .iter()
+                .zip(&self.faces)
+                .all(|(corners, face)| corners.len() == face.len());
+        if !uv_matches {
+            self.uv_corners.clear();
         }
     }
 
@@ -129,7 +176,7 @@ impl EditMesh {
     /// Keep the faces `keep(index, face)` accepts, carrying
     /// their material slots along.
     fn retain_faces(&mut self, keep: impl Fn(usize, &[u32]) -> bool) {
-        if self.face_materials.is_empty() {
+        if self.face_materials.is_empty() && self.uv_corners.is_empty() {
             let mut index = 0;
             self.faces.retain(|face| {
                 let kept = keep(index, face);
@@ -139,19 +186,25 @@ impl EditMesh {
         } else {
             let mut kept_faces = Vec::with_capacity(self.faces.len());
             let mut kept_materials = Vec::with_capacity(self.faces.len());
-            for (index, (face, slot)) in self
-                .faces
-                .drain(..)
-                .zip(self.face_materials.drain(..))
-                .enumerate()
-            {
+            let mut kept_uvs = Vec::with_capacity(self.faces.len());
+            let materials: Vec<u16> = (0..self.faces.len())
+                .map(|face| self.face_material(face))
+                .collect();
+            let uvs = std::mem::take(&mut self.uv_corners);
+            for (index, face) in self.faces.drain(..).enumerate() {
                 if keep(index, &face) {
+                    kept_materials.push(materials[index]);
+                    if let Some(corners) = uvs.get(index) {
+                        kept_uvs.push(corners.clone());
+                    }
                     kept_faces.push(face);
-                    kept_materials.push(slot);
                 }
             }
             self.faces = kept_faces;
-            self.face_materials = kept_materials;
+            if !self.face_materials.is_empty() {
+                self.face_materials = kept_materials;
+            }
+            self.uv_corners = kept_uvs;
         }
     }
 
@@ -332,6 +385,37 @@ impl EditMesh {
         }
         if !self.face_materials.is_empty() && self.face_materials.len() != self.faces.len() {
             return Err(invalid("mesh face material count does not match faces"));
+        }
+        if !self.vertex_colors.is_empty() && self.vertex_colors.len() != self.vertices.len() {
+            return Err(invalid("mesh vertex color count does not match vertices"));
+        }
+        if self
+            .vertex_colors
+            .iter()
+            .flatten()
+            .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+        {
+            return Err(invalid("mesh vertex colors must be within 0..=1"));
+        }
+        if !self.uv_corners.is_empty() {
+            if self.uv_corners.len() != self.faces.len()
+                || self
+                    .uv_corners
+                    .iter()
+                    .zip(&self.faces)
+                    .any(|(corners, face)| corners.len() != face.len())
+            {
+                return Err(invalid("mesh uv corners do not match faces"));
+            }
+            if self
+                .uv_corners
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|v| !v.is_finite())
+            {
+                return Err(invalid("mesh uv corners must be finite"));
+            }
         }
         for face in &self.faces {
             if face.len() < 3 {
@@ -556,13 +640,19 @@ impl EditMesh {
         for (index, face) in self.faces.iter().enumerate() {
             let normal = self.face_normal(index);
             let base = mesh.positions.len() as u32;
-            for &vertex in face {
+            for (corner, &vertex) in face.iter().enumerate() {
                 let position = self.vertices[vertex as usize];
                 mesh.positions.push(position);
                 mesh.normals.push(normal);
-                // Per-face box projection: the face normal picks
-                // the projection plane for the whole face.
-                mesh.uvs.push(box_uv(position, normal));
+                // Authored UV map when present, else per-face
+                // box projection (face normal picks the plane).
+                mesh.uvs.push(
+                    self.uv_corner(index, corner)
+                        .unwrap_or_else(|| box_uv(position, normal)),
+                );
+                if !self.vertex_colors.is_empty() {
+                    mesh.colors.push(self.vertex_color(vertex as usize));
+                }
             }
             for i in 1..face.len() as u32 - 1 {
                 mesh.indices
@@ -595,7 +685,7 @@ impl EditMesh {
         for (index, face) in self.faces.iter().enumerate() {
             let face_normal = face_normals[index];
             let base = mesh.positions.len() as u32;
-            for &vertex in face {
+            for (corner, &vertex) in face.iter().enumerate() {
                 let position = self.vertices[vertex as usize];
                 let mut normal = Vec3::ZERO;
                 for &other in &incident[vertex as usize] {
@@ -610,7 +700,13 @@ impl EditMesh {
                 };
                 mesh.positions.push(position);
                 mesh.normals.push(normal);
-                mesh.uvs.push(box_uv(position, face_normal));
+                mesh.uvs.push(
+                    self.uv_corner(index, corner)
+                        .unwrap_or_else(|| box_uv(position, face_normal)),
+                );
+                if !self.vertex_colors.is_empty() {
+                    mesh.colors.push(self.vertex_color(vertex as usize));
+                }
             }
             for i in 1..face.len() as u32 - 1 {
                 mesh.indices
@@ -680,6 +776,7 @@ impl EditMesh {
         let mut work = self.clone();
         let result = op(&mut work)?;
         work.normalize_face_materials();
+        work.normalize_attributes();
         work.validate()?;
         *self = work;
         Ok(result)
@@ -689,21 +786,33 @@ impl EditMesh {
     /// then remove vertices no face uses, renumbering the rest in
     /// their original order.
     fn compact(&mut self) {
-        if self.face_materials.is_empty() {
-            self.faces.retain(|face| {
-                face.len() >= 3 && face.iter().collect::<HashSet<_>>().len() == face.len()
-            });
+        let keep = |face: &[u32]| {
+            face.len() >= 3 && face.iter().collect::<HashSet<_>>().len() == face.len()
+        };
+        if self.face_materials.is_empty() && self.uv_corners.is_empty() {
+            self.faces.retain(|face| keep(face));
         } else {
             let mut kept_faces = Vec::with_capacity(self.faces.len());
             let mut kept_materials = Vec::with_capacity(self.faces.len());
-            for (face, slot) in self.faces.drain(..).zip(self.face_materials.drain(..)) {
-                if face.len() >= 3 && face.iter().collect::<HashSet<_>>().len() == face.len() {
+            let mut kept_uvs = Vec::with_capacity(self.faces.len());
+            let materials: Vec<u16> = (0..self.faces.len())
+                .map(|face| self.face_material(face))
+                .collect();
+            let uvs = std::mem::take(&mut self.uv_corners);
+            for (index, face) in self.faces.drain(..).enumerate() {
+                if keep(&face) {
+                    kept_materials.push(materials[index]);
+                    if let Some(corners) = uvs.get(index) {
+                        kept_uvs.push(corners.clone());
+                    }
                     kept_faces.push(face);
-                    kept_materials.push(slot);
                 }
             }
             self.faces = kept_faces;
-            self.face_materials = kept_materials;
+            if !self.face_materials.is_empty() {
+                self.face_materials = kept_materials;
+            }
+            self.uv_corners = kept_uvs;
         }
         // Preserve original vertex order for the survivors so
         // indices stay as stable as compaction allows.
@@ -717,10 +826,15 @@ impl EditMesh {
         order.sort_unstable();
         let mut ordered_remap: HashMap<u32, u32> = HashMap::new();
         let mut ordered_vertices = Vec::new();
+        let mut ordered_colors = Vec::new();
         for old in order {
             ordered_remap.insert(old, ordered_vertices.len() as u32);
             ordered_vertices.push(self.vertices[old as usize]);
+            if !self.vertex_colors.is_empty() {
+                ordered_colors.push(self.vertex_color(old as usize));
+            }
         }
+        self.vertex_colors = ordered_colors;
         for face in &mut self.faces {
             for index in face.iter_mut() {
                 *index = ordered_remap[index];

@@ -22,6 +22,8 @@ impl Editor {
         }
         self.commit_pending_edits();
         self.gizmo_cancel();
+        self.paint_release();
+        self.phase7.paint_cursor = None;
         self.sculpt_release();
         self.sculpt_cursor = None;
         self.commit_shape_edit();
@@ -973,6 +975,7 @@ fn armature_section(
             }
         });
     }
+    super::phase7_ui::ik_section(ui, editor, armature_id, bone_id, frame_before);
     // Bound meshes, tap to jump to weights/shape keys.
     let bound: Vec<(ObjectId, String)> = editor
         .scene
@@ -1023,7 +1026,7 @@ fn mesh_section(
                 .iter()
                 .map(|key| (key.name.clone(), key.value))
                 .collect::<Vec<_>>(),
-            object.has_active_modifiers(),
+            object.has_active_modifiers() || object.has_geometry_nodes(),
             object
                 .base_mesh()
                 .map(|base| base.vertices.len())
@@ -1167,7 +1170,8 @@ fn mesh_section(
             editor.revision += 1;
             editor.status = if editor.weight_overlay {
                 if has_modifiers {
-                    "Overlay needs modifiers off — weights map to base vertices".to_string()
+                    "Overlay needs modifiers/geometry nodes off — weights map to base vertices"
+                        .to_string()
                 } else {
                     "Weight overlay on — blue 0, green, yellow, red 1".to_string()
                 }
@@ -1176,11 +1180,33 @@ fn mesh_section(
             };
         }
     });
+    ui.add_space(4.0);
+    let weight_paint_ready = binding.is_some()
+        && editor.selected_bone.is_some_and(|bone| {
+            groups
+                .iter()
+                .any(|(_, group_bone)| *group_bone == Some(bone))
+        });
+    if button(
+        ui,
+        "Weight Paint",
+        ui.available_width(),
+        weight_paint_ready,
+        false,
+    )
+    .clicked()
+    {
+        if let Some(bone) = editor.selected_bone.filter(|_| weight_paint_ready) {
+            editor.enter_weight_paint(mesh, bone);
+        } else {
+            editor.status = "Bind the mesh and select a bone group first".to_string();
+        }
+    }
     ui.label(
         egui::RichText::new(
-            "Assign Sel. uses the Edit-mode vertex selection. No brush: exact value, \
-             exact vertices. Unweighted verts stay put in the viewport and follow \
-             joint 0 in GLB.",
+            "Assign Sel. uses the Edit-mode vertex selection for an exact value. \
+             Weight Paint brushes Add/Subtract/Smooth on the base cage. \
+             Unweighted verts stay put in the viewport and follow joint 0 in GLB.",
         )
         .size(14.0)
         .color(MUTED),

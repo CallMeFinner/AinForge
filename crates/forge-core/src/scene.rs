@@ -17,17 +17,24 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 
 use crate::animation::Animation;
 use crate::camera::{ray_aabb, CameraSettings, Ray};
+use crate::constraints::{
+    evaluate as evaluate_constraints, pose_degrees_for, solve_two_bone_ik, Constraint,
+    ObjectConstraint, TwoBoneIk,
+};
 use crate::curve::CurveData;
 use crate::edit_mesh::{EditError, EditMesh};
+use crate::geometry_nodes::GeometryNodeGraph;
 use crate::material::{
     Light, LightKind, Material, MaterialId, TextureData, MAX_PROJECT_TEXTURE_BYTES,
 };
 use crate::modifiers::{evaluate, Modifier};
+use crate::paint::VertexColors;
 use crate::rig::{
     normalize_all_weights, normalize_influences, Armature, ArmatureBinding, BoneId, ShapeKey,
     VertexGroup, MAX_DEFORM_VERTICES, MAX_SHAPE_KEYS, MAX_VERTEX_GROUPS,
 };
 use crate::text::TextData;
+use crate::uv::{SeamEdges, UvMap};
 
 /// Most material slots one object may hold. Face material
 /// indices are `u16`, so this is a UI sanity cap, not a format
@@ -126,6 +133,9 @@ pub enum ObjectKind {
     Curve,
     /// Stroke-font text; data in [`SceneObject::text`].
     Text,
+    /// Grouping node with no geometry (Phase 7 import):
+    /// carries transform/children/animation only.
+    Empty,
 }
 
 /// Local transform. Rotation is Euler XYZ in degrees because that
@@ -225,6 +235,20 @@ pub struct SceneObject {
     /// Text data, present exactly when `kind` is
     /// [`ObjectKind::Text`] (Phase 6).
     pub text: Option<TextData>,
+    /// Geometry node graph (Phase 7, geometry objects):
+    /// evaluated over the base mesh before modifiers.
+    pub geometry_nodes: Option<GeometryNodeGraph>,
+    /// Authored UV map (Phase 7), parallel to base faces.
+    /// `None` = box-projected UVs.
+    pub uv_map: Option<UvMap>,
+    /// Authored UV seam edges (Phase 7), base-mesh vertex pairs.
+    pub uv_seams: SeamEdges,
+    /// Vertex colors (Phase 7), parallel to base vertices.
+    /// `None` = unpainted (white).
+    pub vertex_colors: Option<VertexColors>,
+    /// Object constraints (Phase 7), applied in list order to
+    /// the evaluated world transform.
+    pub constraints: Vec<ObjectConstraint>,
 }
 
 impl SceneObject {
@@ -252,6 +276,10 @@ impl SceneObject {
         matches!(self.kind, ObjectKind::Text)
     }
 
+    pub fn is_empty(&self) -> bool {
+        matches!(self.kind, ObjectKind::Empty)
+    }
+
     /// True when the object draws real geometry with material
     /// slots: a mesh, a curve, or text. Fixtures (camera,
     /// light, armature) have none.
@@ -263,6 +291,19 @@ impl SceneObject {
     /// this mesh (viewport must evaluate, not share buffers).
     pub fn has_deformation(&self) -> bool {
         self.is_mesh() && (!self.shape_keys.is_empty() || self.armature_binding.is_some())
+    }
+
+    /// True when a geometry graph is attached (it may still
+    /// evaluate to the base mesh unchanged).
+    pub fn has_geometry_nodes(&self) -> bool {
+        self.geometry_nodes.is_some()
+    }
+
+    /// True when vertex colors or an authored UV map ride on
+    /// this object, so the pristine-primitive render path
+    /// (shared buffers, box UVs, white) is not enough.
+    pub fn has_paint_data(&self) -> bool {
+        self.vertex_colors.is_some() || self.uv_map.is_some()
     }
 
     pub fn light_kind(&self) -> Option<LightKind> {
@@ -296,25 +337,58 @@ impl SceneObject {
     /// render, export, picking bounds and thumbnails share.
     /// `None` for fixtures.
     pub fn base_mesh(&self) -> Option<EditMesh> {
-        if let Some(curve) = &self.curve {
-            return Some(curve.evaluate_mesh());
+        let mut mesh = if let Some(curve) = &self.curve {
+            curve.evaluate_mesh()
+        } else if let Some(text) = &self.text {
+            text.evaluate_mesh()
+        } else {
+            let kind = self.primitive()?;
+            match &self.edited_mesh {
+                Some(mesh) => mesh.clone(),
+                None => EditMesh::from_primitive(kind),
+            }
+        };
+        // Phase 7 attributes ride on the evaluated mesh so
+        // geometry nodes, modifiers, render and export all
+        // carry them. A stale map (topology changed under it)
+        // is dropped here rather than misapplied; the stored
+        // data stays for the UV panel to report/repair.
+        if let Some(colors) = &self.vertex_colors {
+            if colors.colors.len() == mesh.vertices.len() {
+                mesh.vertex_colors = colors.colors.clone();
+            }
         }
-        if let Some(text) = &self.text {
-            return Some(text.evaluate_mesh());
+        if let Some(uv) = &self.uv_map {
+            if uv.validate(&mesh).is_ok() {
+                mesh.uv_corners = uv.corners.clone();
+            }
         }
-        let kind = self.primitive()?;
-        Some(match &self.edited_mesh {
-            Some(mesh) => mesh.clone(),
-            None => EditMesh::from_primitive(kind),
-        })
+        Some(mesh)
     }
 
-    /// Base mesh with the modifier stack evaluated. `None` for
-    /// fixtures; an error means a modifier parameter is invalid
-    /// or the stack evaluates past the vertex cap.
+    /// Evaluated mesh: base -> geometry nodes -> modifiers.
+    /// (Shape keys / skinning run before this in
+    /// [`Scene::deformed_mesh_at`]: their data is parallel to
+    /// base vertices, so they cannot apply after a topology
+    /// change; that is also the pre-Phase-7 order relative to
+    /// modifiers.) `None` for fixtures; an error means a
+    /// graph/modifier parameter is invalid or evaluation
+    /// passed the vertex cap — the caller shows the base mesh
+    /// and this message.
     pub fn evaluated_mesh(&self) -> Option<Result<EditMesh, EditError>> {
         let base = self.base_mesh()?;
-        Some(evaluate(&base, &self.modifiers))
+        Some(self.evaluate_over(base))
+    }
+
+    /// Geometry nodes then modifiers over an already-deformed
+    /// (or plain base) mesh. Shared by `evaluated_mesh` and
+    /// `Scene::deformed_mesh_at` so there is one order.
+    pub(crate) fn evaluate_over(&self, base: EditMesh) -> Result<EditMesh, EditError> {
+        let mesh = match &self.geometry_nodes {
+            Some(graph) => graph.evaluate(&base).map_err(EditError::Unsupported)?,
+            None => base,
+        };
+        evaluate(&mesh, &self.modifiers)
     }
 
     /// Local `(center, half_extents)` for bounds and picking.
@@ -326,7 +400,11 @@ impl SceneObject {
         if !self.has_geometry() {
             return None;
         }
-        if self.is_mesh() && !self.is_edited() && !self.has_active_modifiers() {
+        if self.is_mesh()
+            && !self.is_edited()
+            && !self.has_active_modifiers()
+            && !self.has_geometry_nodes()
+        {
             // Pristine primitive: fixed bounds, no evaluation.
             let kind = self.primitive()?;
             return Some((Vec3::ZERO, kind.half_extents()));
@@ -488,6 +566,11 @@ impl Scene {
                 armature_binding: None,
                 curve: None,
                 text: None,
+                geometry_nodes: None,
+                uv_map: None,
+                uv_seams: SeamEdges::new(),
+                vertex_colors: None,
+                constraints: Vec::new(),
             },
             SceneObject {
                 id: ObjectId(1),
@@ -507,6 +590,11 @@ impl Scene {
                 armature_binding: None,
                 curve: None,
                 text: None,
+                geometry_nodes: None,
+                uv_map: None,
+                uv_seams: SeamEdges::new(),
+                vertex_colors: None,
+                constraints: Vec::new(),
             },
             SceneObject {
                 id: ObjectId(2),
@@ -526,6 +614,11 @@ impl Scene {
                 armature_binding: None,
                 curve: None,
                 text: None,
+                geometry_nodes: None,
+                uv_map: None,
+                uv_seams: SeamEdges::new(),
+                vertex_colors: None,
+                constraints: Vec::new(),
             },
         ];
         Self {
@@ -796,25 +889,9 @@ impl Scene {
     /// chain's rotations only (scales ignored, so a light under
     /// a scaled parent still points where its rotation says).
     pub fn world_rotation(&self, id: ObjectId) -> Quat {
-        let mut chain = Vec::new();
-        let mut seen = HashSet::new();
-        let mut current = Some(id);
-        while let Some(current_id) = current {
-            if !seen.insert(current_id) {
-                break;
-            }
-            match self.get(current_id) {
-                Some(object) => {
-                    chain.push(object.transform.rotation_quat());
-                    current = object.parent;
-                }
-                None => break,
-            }
-        }
-        let mut rotation = Quat::IDENTITY;
-        for quat in chain.iter().rev() {
-            rotation *= *quat;
-        }
+        // From the constrained world matrix, so a Track To /
+        // Copy Rotation light or camera points where it draws.
+        let (_, rotation, _) = self.world_matrix(id).to_scale_rotation_translation();
         rotation
     }
 
@@ -832,37 +909,9 @@ impl Scene {
         if !object.is_light() {
             return None;
         }
-        let rotation = match frame {
-            Some(frame) => {
-                // World rotation from the evaluated chain:
-                // compose each ancestor's evaluated rotation.
-                let mut chain = Vec::new();
-                let mut seen = HashSet::new();
-                let mut current = Some(id);
-                while let Some(current_id) = current {
-                    if !seen.insert(current_id) {
-                        break;
-                    }
-                    match self.get(current_id) {
-                        Some(object) => {
-                            chain.push(
-                                self.animation
-                                    .evaluate(current_id, frame, object.transform)
-                                    .rotation_quat(),
-                            );
-                            current = object.parent;
-                        }
-                        None => break,
-                    }
-                }
-                let mut rotation = Quat::IDENTITY;
-                for quat in chain.iter().rev() {
-                    rotation *= *quat;
-                }
-                rotation
-            }
-            None => self.world_rotation(id),
-        };
+        let (_, rotation, _) = self
+            .world_matrix_at(id, frame)
+            .to_scale_rotation_translation();
         let direction = (rotation * Vec3::NEG_Z).normalize_or_zero();
         Some((self.world_location_at(id, frame), direction))
     }
@@ -916,6 +965,11 @@ impl Scene {
             armature_binding: None,
             curve: None,
             text: None,
+            geometry_nodes: None,
+            uv_map: None,
+            uv_seams: SeamEdges::new(),
+            vertex_colors: None,
+            constraints: Vec::new(),
         });
         self.selected = Some(id);
         id
@@ -950,6 +1004,11 @@ impl Scene {
             armature_binding: None,
             curve: None,
             text: None,
+            geometry_nodes: None,
+            uv_map: None,
+            uv_seams: SeamEdges::new(),
+            vertex_colors: None,
+            constraints: Vec::new(),
         });
         self.selected = Some(id);
         id
@@ -981,6 +1040,11 @@ impl Scene {
             armature_binding: None,
             curve: None,
             text: None,
+            geometry_nodes: None,
+            uv_map: None,
+            uv_seams: SeamEdges::new(),
+            vertex_colors: None,
+            constraints: Vec::new(),
         });
         self.selected = Some(id);
         id
@@ -1010,6 +1074,11 @@ impl Scene {
             armature_binding: None,
             curve: None,
             text: None,
+            geometry_nodes: None,
+            uv_map: None,
+            uv_seams: SeamEdges::new(),
+            vertex_colors: None,
+            constraints: Vec::new(),
         });
         self.selected = Some(id);
         id
@@ -1050,6 +1119,11 @@ impl Scene {
             armature_binding: None,
             curve: Some(preset.data()),
             text: None,
+            geometry_nodes: None,
+            uv_map: None,
+            uv_seams: SeamEdges::new(),
+            vertex_colors: None,
+            constraints: Vec::new(),
         });
         self.selected = Some(id);
         id
@@ -1080,6 +1154,11 @@ impl Scene {
             armature_binding: None,
             curve: None,
             text: Some(TextData::default()),
+            geometry_nodes: None,
+            uv_map: None,
+            uv_seams: SeamEdges::new(),
+            vertex_colors: None,
+            constraints: Vec::new(),
         });
         self.selected = Some(id);
         id
@@ -1110,6 +1189,17 @@ impl Scene {
         }
         let object = self.get_mut(id).expect("object still exists");
         object.kind = ObjectKind::Mesh(PrimitiveKind::Cube);
+        if !mesh.vertex_colors.is_empty() && object.vertex_colors.is_none() {
+            object.vertex_colors = Some(VertexColors {
+                colors: mesh.vertex_colors.clone(),
+            });
+        }
+        if !mesh.uv_corners.is_empty() && object.uv_map.is_none() {
+            object.uv_map = Some(UvMap::new(mesh.uv_corners.clone()));
+        }
+        let mut mesh = mesh;
+        mesh.vertex_colors.clear();
+        mesh.uv_corners.clear();
         object.edited_mesh = Some(mesh);
         object.curve = None;
         object.text = None;
@@ -1205,6 +1295,32 @@ impl Scene {
                 }
             }
         }
+        // Constraint / IK targets inside the copied subtree
+        // retarget to the copies; outside targets stay shared.
+        let remap = |target: Option<ObjectId>| {
+            target.map(|id| {
+                id_map
+                    .iter()
+                    .find(|(old, _)| *old == id)
+                    .map(|(_, new)| *new)
+                    .unwrap_or(id)
+            })
+        };
+        for object in &mut self.objects {
+            if !id_map.iter().any(|(_, new)| *new == object.id) {
+                continue;
+            }
+            for constraint in &mut object.constraints {
+                constraint.target = remap(constraint.target);
+            }
+            if let Some(armature) = &mut object.armature {
+                for bone in &mut armature.bones {
+                    if let Some(ik) = &mut bone.ik {
+                        ik.target = remap(ik.target);
+                    }
+                }
+            }
+        }
         for (old_id, new_id) in id_map {
             self.animation.copy_track(old_id, new_id);
         }
@@ -1231,6 +1347,22 @@ impl Scene {
                 .is_some_and(|binding| doomed.contains(&binding.armature))
             {
                 object.armature_binding = None;
+            }
+        }
+        for object in &mut self.objects {
+            for constraint in &mut object.constraints {
+                if constraint.target.is_some_and(|t| doomed.contains(&t)) {
+                    constraint.target = None;
+                }
+            }
+            if let Some(armature) = &mut object.armature {
+                for bone in &mut armature.bones {
+                    if let Some(ik) = &mut bone.ik {
+                        if ik.target.is_some_and(|t| doomed.contains(&t)) {
+                            ik.target = None;
+                        }
+                    }
+                }
             }
         }
         let live: Vec<ObjectId> = self.objects.iter().map(|o| o.id).collect();
@@ -1260,8 +1392,19 @@ impl Scene {
     /// World matrix with every ancestor evaluated at `frame`
     /// (a keyed parent carries its children, keyed or not).
     pub fn world_matrix_at(&self, id: ObjectId, frame: Option<f32>) -> Mat4 {
-        let mut matrix = Mat4::IDENTITY;
-        let mut chain = Vec::new();
+        self.world_matrix_depth(id, frame, 0)
+    }
+
+    /// World matrix with constraints: each object's local
+    /// (animation-evaluated) transform composes onto its
+    /// parent's constrained world, then its constraint stack
+    /// applies in world space (target snapshots filled from
+    /// the targets' constrained worlds). `depth` bounds
+    /// constraint cycles (A tracks B, B tracks A): past the
+    /// cap constraints stop applying instead of recursing
+    /// forever, and a self-target never applies.
+    fn world_matrix_depth(&self, id: ObjectId, frame: Option<f32>, depth: usize) -> Mat4 {
+        let mut chain: Vec<&SceneObject> = Vec::new();
         let mut seen = HashSet::new();
         let mut current = Some(id);
         while let Some(current_id) = current {
@@ -1270,20 +1413,49 @@ impl Scene {
             }
             match self.get(current_id) {
                 Some(object) => {
-                    let local = match frame {
-                        Some(frame) => self.animation.evaluate(current_id, frame, object.transform),
-                        None => object.transform,
-                    };
-                    chain.push(local.matrix());
+                    chain.push(object);
                     current = object.parent;
                 }
                 None => break,
             }
         }
-        for local in chain.iter().rev() {
-            matrix *= *local;
+        let mut world = Mat4::IDENTITY;
+        for object in chain.iter().rev() {
+            let local = match frame {
+                Some(frame) => self.animation.evaluate(object.id, frame, object.transform),
+                None => object.transform,
+            };
+            world *= local.matrix();
+            if !object.constraints.is_empty() && depth < 8 {
+                let mut stack: Vec<Constraint> = Vec::with_capacity(object.constraints.len());
+                for stored in &object.constraints {
+                    let constraint = match stored.target {
+                        Some(target) if target != object.id && self.get(target).is_some() => {
+                            let target_world = self.world_matrix_depth(target, frame, depth + 1);
+                            stored.with_target_snapshot(Transform::from_matrix(target_world))
+                        }
+                        // Unassigned/missing/self target: copy and
+                        // track constraints do nothing (their
+                        // snapshot is stale); limits still apply.
+                        _ if stored.needs_target() => continue,
+                        _ => stored.constraint,
+                    };
+                    stack.push(constraint);
+                }
+                if !stack.is_empty() {
+                    let evaluated = evaluate_constraints(&stack, Transform::from_matrix(world));
+                    // Keep the composed scale: constraints move
+                    // location/rotation only, and decomposing a
+                    // sheared parent would lose shear silently.
+                    // Rebuild from evaluated loc/rot + prior scale
+                    // only when rotation/location actually changed
+                    // is over-engineering; shear under a constrained
+                    // object is documented as dropped.
+                    world = evaluated.matrix();
+                }
+            }
         }
-        matrix
+        world
     }
 
     pub fn world_location(&self, id: ObjectId) -> Vec3 {
@@ -1482,7 +1654,8 @@ impl Scene {
         }
         if let Some(parent_id) = parent {
             match self.get(parent_id) {
-                Some(object) if object.has_geometry() || object.is_armature() => {}
+                Some(object)
+                    if object.has_geometry() || object.is_armature() || object.is_empty() => {}
                 _ => return false,
             }
             if self.subtree_ids(id).contains(&parent_id) {
@@ -1568,6 +1741,23 @@ impl Scene {
         }
         for group in &mut object.vertex_groups {
             group.resize(count);
+        }
+        if let Some(colors) = &mut object.vertex_colors {
+            colors.resize(count, [1.0; 4]);
+        }
+        // Topology edits can renumber faces/vertices. Authored
+        // UVs and seams are parallel to the old topology, so a
+        // stale map must clear instead of making save fail or
+        // silently applying to unrelated faces.
+        let uv_stale = object
+            .uv_map
+            .as_ref()
+            .is_some_and(|uv| uv.validate(&base).is_err());
+        if uv_stale {
+            object.uv_map = None;
+        }
+        if object.uv_seams.validate(&base).is_err() {
+            object.uv_seams.clear();
         }
     }
 
@@ -1776,8 +1966,44 @@ impl Scene {
     }
 
     /// Bone pose rotation at `frame` (authored when `None` or
-    /// unkeyed).
+    /// unkeyed), with two-bone IK applied: a bone carrying IK
+    /// settings and its parent form the chain, solved in
+    /// armature-local space toward the target object's
+    /// constrained world position. Influence blends from the
+    /// authored/keyed pose. Ancestors above the chain use
+    /// their authored/keyed pose (a second IK chain above is
+    /// not composed — documented limit). Stretch only changes
+    /// the solver's reach; pose is rotation-only, so bone
+    /// lengths never scale.
     pub fn bone_pose_deg(&self, armature: ObjectId, bone: BoneId, frame: Option<f32>) -> Vec3 {
+        let authored = self.authored_bone_pose_deg(armature, bone, frame);
+        let Some(ik_deg) = self.ik_pose_deg(armature, bone, frame) else {
+            return authored;
+        };
+        let influence = self
+            .get(armature)
+            .and_then(|o| o.armature.as_ref())
+            .and_then(|a| a.bone(bone))
+            .and_then(|b| b.ik)
+            .map(|ik| ik.influence.clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        // Parent of an IK end bone is posed by the same solve;
+        // its influence is the end bone's.
+        let influence = if influence > 0.0 {
+            influence
+        } else {
+            self.ik_influence_for_parent(armature, bone)
+        };
+        if influence <= 0.0 {
+            return authored;
+        }
+        let blended = crate::rig::euler_deg_quat(authored)
+            .slerp(crate::rig::euler_deg_quat(ik_deg), influence)
+            .normalize();
+        crate::rig::quat_euler_deg(blended)
+    }
+
+    fn authored_bone_pose_deg(&self, armature: ObjectId, bone: BoneId, frame: Option<f32>) -> Vec3 {
         let authored = self
             .get(armature)
             .and_then(|object| object.armature.as_ref())
@@ -1789,6 +2015,102 @@ impl Scene {
                 .animation
                 .evaluate_bone(armature, bone, frame, authored),
             None => authored,
+        }
+    }
+
+    fn ik_influence_for_parent(&self, armature: ObjectId, bone: BoneId) -> f32 {
+        let Some(arm) = self.get(armature).and_then(|o| o.armature.as_ref()) else {
+            return 0.0;
+        };
+        arm.bones
+            .iter()
+            .find(|b| b.parent == Some(bone) && b.ik.is_some_and(|ik| ik.target.is_some()))
+            .and_then(|b| b.ik)
+            .map(|ik| ik.influence.clamp(0.0, 1.0))
+            .unwrap_or(0.0)
+    }
+
+    /// IK pose degrees for `bone` when it ends a chain (its
+    /// own IK) or starts one (its child's IK). `None` when no
+    /// solvable chain involves this bone.
+    fn ik_pose_deg(&self, armature: ObjectId, bone: BoneId, frame: Option<f32>) -> Option<Vec3> {
+        let arm = self.get(armature)?.armature.as_ref()?;
+        // End bone: itself with IK, else a child with IK.
+        let end = if arm.bone(bone).is_some_and(|b| b.ik.is_some()) {
+            arm.bone(bone)?
+        } else {
+            arm.bones
+                .iter()
+                .find(|b| b.parent == Some(bone) && b.ik.is_some())?
+        };
+        let ik = end.ik?;
+        let target_id = ik.target?;
+        if target_id == armature {
+            return None;
+        }
+        let upper = arm.bone(end.parent?)?;
+        // Ancestor pose matrices (authored/keyed) place the
+        // chain root; the chain bones themselves are solved.
+        let pose = arm.pose_matrices(&|id| self.authored_bone_pose_deg(armature, id, frame));
+        let index_of = |id: BoneId| arm.bones.iter().position(|b| b.id == id);
+        let upper_index = index_of(upper.id)?;
+        let root = pose[upper_index].transform_point3(Vec3::ZERO);
+        // Target into armature-local space.
+        let armature_world = self.world_matrix_at(armature, frame);
+        if !matrix_invertible(armature_world) {
+            return None;
+        }
+        let target_world = self.world_location_at(target_id, frame);
+        let target = armature_world.inverse().transform_point3(target_world);
+        // Pole: keep the authored joint side — the posed joint
+        // position hints the bend direction.
+        let joint_hint = pose[upper_index]
+            .transform_point3(upper.rest_matrix().inverse().transform_point3(upper.tail));
+        let solution = solve_two_bone_ik(TwoBoneIk {
+            root,
+            length_a: upper.length(),
+            length_b: end.length(),
+            target,
+            pole: Some(joint_hint),
+            stretch: ik.stretch,
+        })?;
+        // Parent-frame factor: orientation = parent_pose *
+        // parent_rest^-1 * rest * pose (see rig pose matrices).
+        let parent_factor = |bone_id: BoneId| -> Quat {
+            let Some(b) = arm.bone(bone_id) else {
+                return Quat::IDENTITY;
+            };
+            match b
+                .parent
+                .and_then(|parent| index_of(parent).map(|i| (parent, i)))
+            {
+                Some((parent, parent_index)) => {
+                    let parent_pose_q = pose[parent_index].to_scale_rotation_translation().1;
+                    let parent_rest_q = arm
+                        .bone(parent)
+                        .map(|p| p.rest_matrix().to_scale_rotation_translation().1)
+                        .unwrap_or(Quat::IDENTITY);
+                    parent_pose_q * parent_rest_q.inverse()
+                }
+                None => Quat::IDENTITY,
+            }
+        };
+        if bone == end.id {
+            // End bone's parent factor uses the solved upper
+            // orientation instead of the authored one.
+            let upper_rest_q = upper.rest_matrix().to_scale_rotation_translation().1;
+            let factor = solution.root_quat * upper_rest_q.inverse();
+            let rest_q = end.rest_matrix().to_scale_rotation_translation().1;
+            Some(pose_degrees_for(solution.joint_quat, rest_q, factor))
+        } else if bone == upper.id {
+            let rest_q = upper.rest_matrix().to_scale_rotation_translation().1;
+            Some(pose_degrees_for(
+                solution.root_quat,
+                rest_q,
+                parent_factor(upper.id),
+            ))
+        } else {
+            None
         }
     }
 
@@ -1810,7 +2132,10 @@ impl Scene {
 
     /// The mesh as it deforms at `frame`, in mesh-local space:
     /// basis + shape keys, then linear-blend skinning, then
-    /// the modifier stack. `None` for fixtures. Past
+    /// geometry nodes, then the modifier stack. Shape/skin
+    /// data is parallel to base vertices, so it runs before
+    /// any topology change (the pre-Phase-7 order relative to
+    /// modifiers is preserved). `None` for fixtures. Past
     /// [`MAX_DEFORM_VERTICES`] base vertices deformation is
     /// skipped (modifiers still evaluate) rather than
     /// crawling — the Rig panel states the cap.
@@ -1908,7 +2233,7 @@ impl Scene {
                 }
             }
         }
-        Some(evaluate(&mesh, &object.modifiers))
+        Some(object.evaluate_over(mesh))
     }
 
     /// Nearest effectively-visible mesh whose bounds the ray hits.
@@ -1948,6 +2273,28 @@ impl Scene {
             }
         }
         best.map(|(_, id)| id)
+    }
+}
+
+impl Scene {
+    /// Fresh object ID (append/import allocation).
+    pub(crate) fn alloc_object_id(&mut self) -> ObjectId {
+        self.fresh_id()
+    }
+
+    /// Fresh material ID (append/import allocation).
+    pub(crate) fn alloc_material_id(&mut self) -> MaterialId {
+        let id = MaterialId(self.next_material_id);
+        self.next_material_id += 1;
+        id
+    }
+
+    pub(crate) fn push_material(&mut self, material: Material) {
+        self.materials.push(material);
+    }
+
+    pub(crate) fn push_object(&mut self, object: SceneObject) {
+        self.objects.push(object);
     }
 }
 

@@ -77,6 +77,9 @@ struct Press {
     /// finger); moves lay dabs, release commits one undo
     /// entry. It never orbits, even off the mesh.
     sculpt: bool,
+    /// This press is a paint stroke (paint mode, one finger);
+    /// moves lay dabs, release commits one undo entry.
+    paint: bool,
     /// Leftover finger after its pinch partner lifted. It must
     /// not orbit/pan until it lifts and presses again (or a
     /// new finger joins and pinch resumes from fresh
@@ -215,11 +218,13 @@ impl App {
             }
             self.editor.box_cancel();
             self.editor.sculpt_release();
+            self.editor.paint_release();
             for press in self.presses.values_mut() {
                 press.multi_touch = true;
                 press.gizmo = false;
                 press.box_select = false;
                 press.sculpt = false;
+                press.paint = false;
             }
         }
         // Box select owns the drag while its toggle is on.
@@ -236,6 +241,12 @@ impl App {
             && !force_pan
             && !box_select
             && self.editor.sculpt_press(self.to_points(pos));
+        let paint = in_viewport
+            && !multi_touch
+            && !force_pan
+            && !box_select
+            && !sculpt
+            && self.editor.paint_press(self.to_points(pos));
         // Transform tools grab a gizmo axis first; a press that
         // misses every axis falls through to orbiting, so the
         // viewport never feels dead.
@@ -244,6 +255,7 @@ impl App {
             && !force_pan
             && !box_select
             && !sculpt
+            && !paint
             && self.editor.gizmo_press(self.to_points(pos));
         let now = Instant::now();
         self.presses.insert(
@@ -259,6 +271,7 @@ impl App {
                 gizmo,
                 box_select,
                 sculpt,
+                paint,
                 dead: false,
                 last_move: now,
                 camera_drag: false,
@@ -327,6 +340,7 @@ impl App {
         let gizmo = press.gizmo;
         let box_select = press.box_select;
         let sculpt = press.sculpt;
+        let paint = press.paint;
         let dead = press.dead;
         press.last = pos;
         if !was_in_viewport || dead {
@@ -344,6 +358,10 @@ impl App {
         }
         if sculpt {
             self.editor.sculpt_drag_to(self.to_points(pos));
+            return;
+        }
+        if paint {
+            self.editor.paint_drag_to(self.to_points(pos));
             return;
         }
 
@@ -456,6 +474,7 @@ impl App {
                     remaining.gizmo = false;
                     remaining.box_select = false;
                     remaining.sculpt = false;
+                    remaining.paint = false;
                     remaining.camera_drag = false;
                 }
             }
@@ -482,6 +501,14 @@ impl App {
                 self.editor.sculpt_cancel();
             } else {
                 self.editor.sculpt_release();
+            }
+            return;
+        }
+        if press.paint {
+            if cancelled {
+                self.editor.paint_cancel();
+            } else {
+                self.editor.paint_release();
             }
             return;
         }

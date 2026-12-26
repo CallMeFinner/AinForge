@@ -1,4 +1,4 @@
-//! `.aforge` project files: JSON, format version 6.
+//! `.aforge` project files: JSON, format version 7.
 //!
 //! Shape: `{"format":"aforge","version":4,"name":...,"camera":
 //! {target,yaw,pitch,distance},"selected":id|null,"next_id":n,
@@ -26,14 +26,19 @@
 //! Version 5 adds armature objects (bones, pose), vertex
 //! groups, armature bindings, shape keys, and bone/shape
 //! animation tracks. Version 6 adds curve and text objects
-//! and per-material node graphs.
+//! and per-material node graphs. Version 7 adds geometry
+//! node graphs, UV maps/seams, vertex colors, object
+//! constraints, bone IK settings, the text font choice,
+//! and Empty grouping objects.
 //! Older files still load: their `"SunLight"` fixture migrates
 //! to a real sun light with the old fixed direction, every mesh
 //! gets slot 0 of a fresh default material, the single camera
 //! fixture gets default lens settings and is aimed at the saved
 //! viewport target (its old rotation meant nothing), animation
 //! starts empty at 24 fps, node graphs start absent
-//! (flat materials), and saving always writes version 6.
+//! (flat materials), Phase 7 data starts absent (stroke
+//! font, box UVs, unpainted, unconstrained), and saving
+//! always writes version 7.
 //! Fields from a newer version in an older file are rejected
 //! rather than half-read.
 //!
@@ -62,28 +67,33 @@ use crate::animation::{
     Animation, BoneTrack, Interpolation, Keyframe, ObjectAnimation, ShapeTrack,
 };
 use crate::camera::{CameraSettings, OrbitCamera, MAX_DISTANCE, MAX_PITCH, MIN_DISTANCE};
+use crate::constraints::{AxisMask, Constraint, ObjectConstraint, TrackAxis, MAX_CONSTRAINTS};
 use crate::curve::{CurveData, CurvePoint, HandleType};
 use crate::edit_mesh::EditMesh;
+use crate::geometry_nodes::GeometryNodeGraph;
 use crate::material::{
     Light, LightKind, Material, MaterialId, TextureData, TextureFormat, MAX_PROJECT_TEXTURE_BYTES,
 };
 use crate::material_nodes::{Connection, MathOp, Node, NodeGraph, NodeId, NodeKind};
 use crate::modifiers::{Axis, Modifier, ModifierKind};
+use crate::paint::VertexColors;
 use crate::rig::{
-    Armature, ArmatureBinding, Bone, BoneId, ShapeKey, VertexGroup, MAX_BONES, MAX_SHAPE_KEYS,
-    MAX_VERTEX_GROUPS,
+    Armature, ArmatureBinding, Bone, BoneId, BoneIk, ShapeKey, VertexGroup, MAX_BONES,
+    MAX_SHAPE_KEYS, MAX_VERTEX_GROUPS,
 };
 use crate::scene::{
     camera_transform_at, ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform,
     MAX_MATERIAL_SLOTS,
 };
-use crate::text::{TextAlign, TextData};
+use crate::text::{TextAlign, TextData, TextFont};
+use crate::uv::{SeamEdges, UvMap};
 
 const FORMAT_NAME: &str = "aforge";
 /// Written by save. Load also accepts versions 1 (pre-edit-mode),
 /// 2 (pre-materials), 3 (pre-animation/cameras), 4
-/// (pre-rigging), and 5 (pre-curve/text/nodes), migrating.
-const FORMAT_VERSION: u32 = 6;
+/// (pre-rigging), 5 (pre-curve/text/nodes), and 6
+/// (pre-geometry-nodes/UV/paint/constraints), migrating.
+const FORMAT_VERSION: u32 = 7;
 const OLDEST_SUPPORTED_VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile file from exhausting the
 /// phone: a cloud project is at most 1 MiB, so a mesh past these
@@ -97,6 +107,8 @@ const MAX_CAMERAS: usize = 64;
 const MAX_ARMATURES: usize = 64;
 const MAX_CURVES: usize = 64;
 const MAX_TEXTS: usize = 64;
+const MAX_EMPTIES: usize = 4096;
+const MAX_OBJECTS: usize = 16384;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -576,6 +588,158 @@ struct ObjectFile {
     /// Version 6 text data (text objects only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     text: Option<TextFile>,
+    /// Version 7 geometry node graph (geometry objects only).
+    /// Stored as the graph's own serde shape; validated on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    geometry_nodes: Option<GeometryNodeGraph>,
+    /// Version 7 authored UV map (geometry objects only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uv_map: Option<UvMap>,
+    /// Version 7 UV seam edges (geometry objects only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    uv_seams: Option<SeamEdges>,
+    /// Version 7 vertex colors (geometry objects only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vertex_colors: Option<VertexColors>,
+    /// Version 7 object constraints (any object).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    constraints: Vec<ConstraintFile>,
+}
+
+/// One stored constraint. The `type` tag names the kind;
+/// target/parameters sit beside it so the file stays readable.
+#[derive(Serialize, Deserialize)]
+struct ConstraintFile {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offset: Option<[f32; 3]>,
+    #[serde(default = "default_axes")]
+    axes: [bool; 3],
+    #[serde(default = "default_visible_f32")]
+    influence: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    up: Option<String>,
+}
+
+fn default_axes() -> [bool; 3] {
+    [true, true, true]
+}
+
+impl From<&ObjectConstraint> for ConstraintFile {
+    fn from(stored: &ObjectConstraint) -> Self {
+        let axes_of = |axes: AxisMask| [axes.x, axes.y, axes.z];
+        let mut file = ConstraintFile {
+            kind: stored.label().to_string(),
+            target: stored.target.map(|id| id.0),
+            offset: None,
+            axes: default_axes(),
+            influence: stored.constraint.influence(),
+            min: None,
+            max: None,
+            track: None,
+            up: None,
+        };
+        match stored.constraint {
+            Constraint::CopyLocation { offset, axes, .. } => {
+                file.offset = Some(offset.to_array());
+                file.axes = axes_of(axes);
+            }
+            Constraint::CopyRotation { axes, .. } => file.axes = axes_of(axes),
+            Constraint::LimitLocation { min, max, axes, .. } => {
+                file.min = Some(min.to_array());
+                file.max = Some(max.to_array());
+                file.axes = axes_of(axes);
+            }
+            Constraint::LimitRotation {
+                min_deg,
+                max_deg,
+                axes,
+                ..
+            } => {
+                file.min = Some(min_deg.to_array());
+                file.max = Some(max_deg.to_array());
+                file.axes = axes_of(axes);
+            }
+            Constraint::TrackTo { track, up, .. } => {
+                file.track = Some(track.label().to_string());
+                file.up = Some(up.label().to_string());
+            }
+        }
+        file
+    }
+}
+
+impl TryFrom<&ConstraintFile> for ObjectConstraint {
+    type Error = String;
+
+    fn try_from(file: &ConstraintFile) -> Result<Self, String> {
+        let axes = AxisMask {
+            x: file.axes[0],
+            y: file.axes[1],
+            z: file.axes[2],
+        };
+        let influence = file.influence;
+        let need = |value: Option<[f32; 3]>, what: &str| {
+            value
+                .map(Vec3::from_array)
+                .ok_or_else(|| format!("constraint {:?} is missing {what} in project", file.kind))
+        };
+        // Target snapshots start at zero; evaluation fills
+        // them from the target object every frame.
+        let constraint = match file.kind.as_str() {
+            "Copy Location" => Constraint::CopyLocation {
+                target: Vec3::ZERO,
+                offset: file.offset.map(Vec3::from_array).unwrap_or(Vec3::ZERO),
+                axes,
+                influence,
+            },
+            "Copy Rotation" => Constraint::CopyRotation {
+                target_deg: Vec3::ZERO,
+                axes,
+                influence,
+            },
+            "Limit Location" => Constraint::LimitLocation {
+                min: need(file.min, "min")?,
+                max: need(file.max, "max")?,
+                axes,
+                influence,
+            },
+            "Limit Rotation" => Constraint::LimitRotation {
+                min_deg: need(file.min, "min")?,
+                max_deg: need(file.max, "max")?,
+                axes,
+                influence,
+            },
+            "Track To" => Constraint::TrackTo {
+                target: Vec3::ZERO,
+                track: file
+                    .track
+                    .as_deref()
+                    .and_then(TrackAxis::from_label)
+                    .ok_or_else(|| "track to constraint has unknown track axis".to_string())?,
+                up: file
+                    .up
+                    .as_deref()
+                    .and_then(TrackAxis::from_label)
+                    .ok_or_else(|| "track to constraint has unknown up axis".to_string())?,
+                influence,
+            },
+            other => return Err(format!("unknown constraint type {other:?} in project")),
+        };
+        Ok(ObjectConstraint {
+            target: file.target.map(ObjectId),
+            constraint,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -629,6 +793,13 @@ struct TextFile {
     align: String,
     #[serde(default = "default_line_spacing")]
     line_spacing: f32,
+    /// Version 7 font choice; absent = stroke font.
+    #[serde(default = "default_text_font")]
+    font: String,
+}
+
+fn default_text_font() -> String {
+    TextFont::Stroke.label().to_string()
 }
 
 fn default_text_align() -> String {
@@ -657,6 +828,19 @@ struct BoneFile {
     parent: Option<u32>,
     #[serde(default)]
     pose_rotation_deg: [f32; 3],
+    /// Version 7 two-bone IK settings (end bone only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ik: Option<IkFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct IkFile {
+    #[serde(default)]
+    target: Option<u32>,
+    #[serde(default = "default_visible_f32")]
+    influence: f32,
+    #[serde(default)]
+    stretch: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -831,6 +1015,13 @@ fn validate_objects(
     let mut armatures = 0;
     let mut curves = 0;
     let mut texts = 0;
+    let mut empties = 0;
+    if objects.len() > MAX_OBJECTS {
+        return Err(format!(
+            "project has {} objects, over the {MAX_OBJECTS} cap",
+            objects.len()
+        ));
+    }
     for object in objects {
         if !seen_ids.insert(object.id) {
             return Err(format!("duplicate object id {} in project", object.id.0));
@@ -845,6 +1036,7 @@ fn validate_objects(
             ObjectKind::Armature => armatures += 1,
             ObjectKind::Curve => curves += 1,
             ObjectKind::Text => texts += 1,
+            ObjectKind::Empty => empties += 1,
         }
         let transform = &object.transform;
         if !transform.location.is_finite()
@@ -876,6 +1068,75 @@ fn validate_objects(
                 "non-mesh object {} ({:?}) must not have an edited mesh, shape keys, vertex groups, or an armature binding in project",
                 object.id.0, object.name
             ));
+        }
+        if !object.has_geometry()
+            && (object.geometry_nodes.is_some()
+                || object.uv_map.is_some()
+                || !object.uv_seams.is_empty()
+                || object.vertex_colors.is_some())
+        {
+            return Err(format!(
+                "fixture object {} ({:?}) must not have geometry nodes, UV data, or vertex colors in project",
+                object.id.0, object.name
+            ));
+        }
+        // Phase 7 data validates against the base mesh.
+        if object.has_geometry()
+            && (object.geometry_nodes.is_some()
+                || object.uv_map.is_some()
+                || !object.uv_seams.is_empty()
+                || object.vertex_colors.is_some())
+        {
+            if let Some(graph) = &object.geometry_nodes {
+                graph.validate().map_err(|error| {
+                    format!(
+                        "object {} ({:?}) geometry nodes: {error}",
+                        object.id.0, object.name
+                    )
+                })?;
+            }
+            let base = object.base_mesh().unwrap_or_default();
+            if let Some(uv) = &object.uv_map {
+                uv.validate(&base).map_err(|error| {
+                    format!("object {} ({:?}) uv map: {error}", object.id.0, object.name)
+                })?;
+            }
+            if !object.uv_seams.is_empty() {
+                object.uv_seams.validate(&base).map_err(|error| {
+                    format!(
+                        "object {} ({:?}) uv seams: {error}",
+                        object.id.0, object.name
+                    )
+                })?;
+            }
+            if let Some(colors) = &object.vertex_colors {
+                colors.validate(&base).map_err(|error| {
+                    format!(
+                        "object {} ({:?}) vertex colors: {error}",
+                        object.id.0, object.name
+                    )
+                })?;
+            }
+        }
+        if object.constraints.len() > MAX_CONSTRAINTS {
+            return Err(format!(
+                "object {} ({:?}) has over {MAX_CONSTRAINTS} constraints in project",
+                object.id.0, object.name
+            ));
+        }
+        for constraint in &object.constraints {
+            constraint.validate().map_err(|error| {
+                format!(
+                    "object {} ({:?}) constraint: {error}",
+                    object.id.0, object.name
+                )
+            })?;
+            if constraint.target == Some(object.id) {
+                return Err(format!(
+                    "object {} ({:?}) constrains itself in project",
+                    object.id.0, object.name
+                ));
+            }
         }
         if !object.has_geometry() && !object.modifiers.is_empty() {
             return Err(format!(
@@ -1112,6 +1373,11 @@ fn validate_objects(
             "project has {texts} text objects, over the {MAX_TEXTS} cap"
         ));
     }
+    if empties > MAX_EMPTIES {
+        return Err(format!(
+            "project has {empties} empty objects, over the {MAX_EMPTIES} cap"
+        ));
+    }
     if lights > MAX_LIGHTS {
         return Err(format!(
             "project has {lights} lights, over the {MAX_LIGHTS} cap"
@@ -1130,7 +1396,9 @@ fn validate_objects(
             }
             seen.push(parent_id);
             match objects.iter().find(|o| o.id == parent_id) {
-                Some(parent) if parent.has_geometry() || parent.is_armature() => {
+                Some(parent)
+                    if parent.has_geometry() || parent.is_armature() || parent.is_empty() =>
+                {
                     current = parent.parent
                 }
                 Some(parent) => {
@@ -1158,6 +1426,32 @@ fn validate_objects(
                         "object {} armature binding points at missing/non-armature {} in project",
                         object.id.0, binding.armature.0
                     ))
+                }
+            }
+        }
+    }
+    for object in objects {
+        for constraint in &object.constraints {
+            if let Some(target) = constraint.target {
+                if !seen_ids.contains(&target) {
+                    return Err(format!(
+                        "object {} constraint target {} does not exist in project",
+                        object.id.0, target.0
+                    ));
+                }
+            }
+        }
+        if let Some(armature) = &object.armature {
+            for bone in &armature.bones {
+                if let Some(ik) = &bone.ik {
+                    if let Some(target) = ik.target {
+                        if target == object.id || !seen_ids.contains(&target) {
+                            return Err(format!(
+                                "bone {:?} IK target {} is missing or its own armature in project",
+                                bone.name, target.0
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1288,6 +1582,7 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     ObjectKind::Armature => "Armature".to_string(),
                     ObjectKind::Curve => "Curve".to_string(),
                     ObjectKind::Text => "Text".to_string(),
+                    ObjectKind::Empty => "Empty".to_string(),
                 },
                 location: object.transform.location.to_array(),
                 rotation_deg: object.transform.rotation_deg.to_array(),
@@ -1326,6 +1621,11 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                             tail: bone.tail.to_array(),
                             parent: bone.parent.map(|id| id.0),
                             pose_rotation_deg: bone.pose_rotation_deg.to_array(),
+                            ik: bone.ik.map(|ik| IkFile {
+                                target: ik.target.map(|id| id.0),
+                                influence: ik.influence,
+                                stretch: ik.stretch,
+                            }),
                         })
                         .collect(),
                 }),
@@ -1377,7 +1677,21 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     bevel: text.bevel,
                     align: text.align.label().to_string(),
                     line_spacing: text.line_spacing,
+                    font: text.font.label().to_string(),
                 }),
+                geometry_nodes: object.geometry_nodes.clone(),
+                uv_map: object.uv_map.clone(),
+                uv_seams: if object.uv_seams.is_empty() {
+                    None
+                } else {
+                    Some(object.uv_seams.clone())
+                },
+                vertex_colors: object.vertex_colors.clone(),
+                constraints: object
+                    .constraints
+                    .iter()
+                    .map(ConstraintFile::from)
+                    .collect(),
             })
             .collect(),
         animation: Some(AnimationFile {
@@ -1496,6 +1810,29 @@ fn load_json_inner(
             ));
         }
     }
+    if version < 7 {
+        let has_phase7 = file.objects.iter().any(|object| {
+            object.geometry_nodes.is_some()
+                || object.uv_map.is_some()
+                || object.uv_seams.is_some()
+                || object.vertex_colors.is_some()
+                || !object.constraints.is_empty()
+                || object.kind == "Empty"
+                || object
+                    .armature
+                    .as_ref()
+                    .is_some_and(|armature| armature.bones.iter().any(|bone| bone.ik.is_some()))
+                || object
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| text.font != TextFont::Stroke.label())
+        });
+        if has_phase7 {
+            return Err(format!(
+                "project has geometry-node/UV/paint/constraint data but is version {version}"
+            ));
+        }
+    }
     // Material library. Versions 1/2 predate materials: they
     // migrate to one default material every mesh slots into.
     // A version 3 file must carry its library.
@@ -1582,6 +1919,7 @@ fn load_json_inner(
             "Armature" => ObjectKind::Armature,
             "Curve" => ObjectKind::Curve,
             "Text" => ObjectKind::Text,
+            "Empty" => ObjectKind::Empty,
             "SunLight" => ObjectKind::Light(LightKind::Sun),
             "Light" => {
                 let light = object.light.as_ref().ok_or_else(|| {
@@ -1633,6 +1971,10 @@ fn load_json_inner(
             vertices: mesh.vertices.iter().map(|v| Vec3::from_array(*v)).collect(),
             faces: mesh.faces.clone(),
             face_materials: mesh.face_materials.clone(),
+            // Colors/UVs live on the object (Phase 7 fields),
+            // not inside the edited mesh.
+            vertex_colors: Vec::new(),
+            uv_corners: Vec::new(),
         });
         let mut modifiers = Vec::with_capacity(object.modifiers.len());
         for modifier in &object.modifiers {
@@ -1733,6 +2075,11 @@ fn load_json_inner(
                     tail: Vec3::from_array(bone.tail),
                     parent: bone.parent.map(BoneId),
                     pose_rotation_deg: Vec3::from_array(bone.pose_rotation_deg),
+                    ik: bone.ik.as_ref().map(|ik| BoneIk {
+                        target: ik.target.map(ObjectId),
+                        influence: ik.influence,
+                        stretch: ik.stretch,
+                    }),
                 })
                 .collect(),
         });
@@ -1815,10 +2162,16 @@ fn load_json_inner(
                     format!("unknown text align {:?} in project", file_text.align)
                 })?,
                 line_spacing: file_text.line_spacing,
+                font: TextFont::from_label(&file_text.font)
+                    .ok_or_else(|| format!("unknown text font {:?} in project", file_text.font))?,
             }),
             None if kind == ObjectKind::Text => Some(TextData::default()),
             None => None,
         };
+        let mut constraints = Vec::with_capacity(object.constraints.len());
+        for constraint in &object.constraints {
+            constraints.push(ObjectConstraint::try_from(constraint)?);
+        }
         objects.push(SceneObject {
             id: ObjectId(object.id),
             name: if object.name.is_empty() {
@@ -1841,6 +2194,11 @@ fn load_json_inner(
             armature_binding,
             curve,
             text,
+            geometry_nodes: object.geometry_nodes.clone(),
+            uv_map: object.uv_map.clone(),
+            uv_seams: object.uv_seams.clone().unwrap_or_default(),
+            vertex_colors: object.vertex_colors.clone(),
+            constraints,
         });
     }
     let animation = match &file.animation {
@@ -2224,7 +2582,7 @@ mod tests {
         object.modifiers.push(Modifier::solidify(-0.2));
 
         let text = save_json("Edited", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 6"#), "{text}");
+        assert!(text.contains(r#""version": 7"#), "{text}");
         assert!(text.contains(r#""edited_mesh""#));
         assert!(text.contains(r#""type": "Mirror""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
@@ -2267,7 +2625,7 @@ mod tests {
         assert!((direction + toward_sun).length() < 1e-4, "dir {direction}");
         // Re-saving upgrades to version 4 and still loads.
         let saved = save_json(&name, &scene, &OrbitCamera::starter()).expect("resaves");
-        assert!(saved.contains(r#""version": 6"#));
+        assert!(saved.contains(r#""version": 7"#));
         assert!(load_json(&saved).is_ok());
         // Pristine objects omit the edit-mode fields entirely.
         assert!(!saved.contains("edited_mesh"));
@@ -2381,7 +2739,7 @@ mod tests {
         assert!(scene.set_parent(spot, Some(ObjectId(0))));
 
         let text = save_json("V3", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 6"#));
+        assert!(text.contains(r#""version": 7"#));
         assert!(text.contains(r#""face_materials""#));
         assert!(text.contains(r#""kind": "Light""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
@@ -2501,7 +2859,7 @@ mod tests {
         assert!(scene.set_parent(second, Some(ObjectId(0))));
 
         let text = save_json("Anim", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 6"#));
+        assert!(text.contains(r#""version": 7"#));
         assert!(text.contains(r#""animation""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
         assert_eq!(loaded.animation, scene.animation, "animation round trip");
@@ -2541,7 +2899,7 @@ mod tests {
         assert!((forward - to_target).length() < 1e-4, "aim {forward}");
         // Re-saving writes v4 and still loads.
         let saved = save_json("Old", &scene, &OrbitCamera::starter()).expect("resaves");
-        assert!(saved.contains(r#""version": 6"#));
+        assert!(saved.contains(r#""version": 7"#));
         assert!(load_json(&saved).is_ok());
     }
 
@@ -2636,7 +2994,7 @@ mod tests {
             crate::animation::Interpolation::Linear,
         );
         let text = save_json("Rigged", &scene, &OrbitCamera::starter()).unwrap();
-        assert!(text.contains(r#""version": 6"#));
+        assert!(text.contains(r#""version": 7"#));
         let (_, loaded, _) = load_json(&text).unwrap();
         let loaded_cube = loaded.get(cube).unwrap();
         assert_eq!(loaded_cube.shape_keys.len(), 1);
@@ -2681,7 +3039,7 @@ mod tests {
         assert!(scene.armatures().next().is_none());
         assert!(scene.get(ObjectId(0)).unwrap().shape_keys.is_empty());
         let saved = save_json("Old", &scene, &OrbitCamera::starter()).unwrap();
-        assert!(saved.contains(r#""version": 6"#));
+        assert!(saved.contains(r#""version": 7"#));
         // Rig data in a v4 file is rejected, not half-read.
         let bad = text.replace(
             r#"{"id":0,"kind":"Cube","material_slots":[0]}"#,
@@ -2705,7 +3063,7 @@ mod tests {
         }
         scene.material_mut(MaterialId(0)).unwrap().node_graph = Some(NodeGraph::preset_marble());
         let saved = save_json("P6", &scene, &OrbitCamera::starter()).unwrap();
-        assert!(saved.contains(r#""version": 6"#), "{saved}");
+        assert!(saved.contains(r#""version": 7"#), "{saved}");
         let (_, loaded, _) = load_json(&saved).unwrap();
         assert_eq!(
             loaded.get(curve).unwrap().curve,
@@ -2720,7 +3078,7 @@ mod tests {
             scene.material(MaterialId(0)).unwrap().node_graph
         );
         // Phase 6 data in a v5 file is rejected, not half-read.
-        let old = saved.replace(r#""version": 6"#, r#""version": 5"#);
+        let old = saved.replace(r#""version": 7"#, r#""version": 5"#);
         assert!(load_json(&old).is_err());
     }
 
@@ -2736,7 +3094,7 @@ mod tests {
         let (_, scene, _) = load_json(text).unwrap();
         assert!(scene.material(MaterialId(0)).unwrap().node_graph.is_none());
         let saved = save_json("Old", &scene, &OrbitCamera::starter()).unwrap();
-        assert!(saved.contains(r#""version": 6"#));
+        assert!(saved.contains(r#""version": 7"#));
     }
 
     #[test]

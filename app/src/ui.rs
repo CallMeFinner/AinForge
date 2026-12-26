@@ -14,11 +14,16 @@
 
 mod node_editor;
 mod phase6_ui;
+mod phase7_ui;
 mod rig_ui;
 mod timeline;
 
 use node_editor::node_editor_overlay;
 use phase6_ui::{curve_props, curve_strip, draw_curve_overlay, text_dialog, text_props};
+use phase7_ui::{
+    assets_panel, constraints_section, draw_paint_cursor, geometry_editor_overlay, import_panel,
+    paint_rail, paint_strip, uv_panel, GalleryDownloadIntent, ImportMode,
+};
 use rig_ui::{draw_bones, rig_panel};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -134,6 +139,8 @@ pub enum RightPanel {
     Mods,
     Mat,
     Rig,
+    UV,
+    Assets,
     Files,
     Gallery,
 }
@@ -159,6 +166,9 @@ pub enum Mode {
     Object,
     Edit,
     Sculpt,
+    /// Paint (Phase 7): vertex colors, texture canvas, or
+    /// bone weights on the selected mesh cage.
+    Paint,
     /// Rigging (Phase 5): Edit Bones / Pose sub-modes on the
     /// selected armature, toggled in the bottom strip. Bones
     /// edits rest head/tail/parent; Pose rotates bones and
@@ -776,6 +786,8 @@ pub struct Editor {
     text_edit_body: String,
     /// Full-screen material node editor session, when open.
     node_editor: Option<node_editor::NodeEditorState>,
+    /// Phase 7 import/assets/geometry/UV/paint/constraints/IK state.
+    phase7: phase7_ui::Phase7State,
 }
 
 /// Render dialog resolutions (16:9).
@@ -933,6 +945,7 @@ impl Editor {
             text_edit_for: None,
             text_edit_body: String::new(),
             node_editor: None,
+            phase7: phase7_ui::Phase7State::default(),
         };
         if let Some(dir) = editor.projects_dir() {
             let _ = std::fs::create_dir_all(&dir);
@@ -1007,6 +1020,7 @@ impl Editor {
             let _ = std::fs::create_dir_all(&dir);
         }
         editor.quality = crate::quality::load_quality(editor.data_dir.as_deref());
+        editor.load_asset_library();
         editor.save_as_name = editor.project_name.clone();
         // Restore a previous sign-in, if any, and validate it in
         // the background. Guest mode (no session file) starts
@@ -1049,7 +1063,14 @@ impl Editor {
             .scene
             .objects()
             .iter()
-            .filter(|o| o.is_mesh() && (!o.shape_keys.is_empty() || !o.vertex_groups.is_empty()))
+            .filter(|o| {
+                o.has_geometry()
+                    && (!o.shape_keys.is_empty()
+                        || !o.vertex_groups.is_empty()
+                        || o.vertex_colors.is_some()
+                        || o.uv_map.is_some()
+                        || !o.uv_seams.is_empty())
+            })
             .map(|o| o.id)
             .collect();
         for id in rig_meshes {
@@ -1149,14 +1170,28 @@ impl Editor {
         // progress instead of dropping or merging it.
         let leaving_editor_panel = matches!(
             self.panel,
-            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat | RightPanel::Rig)
+            Some(
+                RightPanel::Props
+                    | RightPanel::Mods
+                    | RightPanel::Mat
+                    | RightPanel::Rig
+                    | RightPanel::UV
+                    | RightPanel::Assets
+            )
         ) && panel != self.panel;
         if leaving_editor_panel {
             self.commit_pending_edits();
         }
         if matches!(
             panel,
-            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat | RightPanel::Rig)
+            Some(
+                RightPanel::Props
+                    | RightPanel::Mods
+                    | RightPanel::Mat
+                    | RightPanel::Rig
+                    | RightPanel::UV
+                    | RightPanel::Assets
+            )
         ) {
             self.op_redo = None;
         }
@@ -1190,6 +1225,8 @@ impl Editor {
     }
 
     fn undo(&mut self) {
+        self.close_geometry_editor();
+        self.paint_cancel();
         // A stroke still under the finger is abandoned first,
         // so undo steps over the last finished entry, never a
         // half-applied stroke.
@@ -1204,6 +1241,8 @@ impl Editor {
     }
 
     fn redo(&mut self) {
+        self.close_geometry_editor();
+        self.paint_cancel();
         self.sculpt_cancel();
         self.commit_pending_edits();
         if let Some(label) = self.history.redo(&mut self.scene) {
@@ -1280,6 +1319,13 @@ impl Editor {
             self.mode = Mode::Object;
             self.selected_bone = None;
         }
+        if self.mode == Mode::Paint {
+            self.phase7.paint_cursor = None;
+            let live = self.selected_mesh().is_some();
+            if !live {
+                self.mode = Mode::Object;
+            }
+        }
         if self.mode == Mode::Sculpt {
             // Stay in sculpt while the sculpted object is
             // still selected with its mesh; undoing past its
@@ -1318,7 +1364,11 @@ impl Editor {
     /// after a cancel. The dirty flag stays set, so the write
     /// happens on the first frame after release/cancel.
     pub fn tick_autosave(&mut self) {
-        if self.gizmo_drag.is_some() || self.sculpt_drag.is_some() || self.shape_editing.is_some() {
+        if self.gizmo_drag.is_some()
+            || self.sculpt_drag.is_some()
+            || self.paint_active()
+            || self.shape_editing.is_some()
+        {
             // Shape-key session: the edited mesh holds
             // basis+delta; autosaving it would double-apply.
             return;
@@ -1341,6 +1391,8 @@ impl Editor {
         // the autosave holds the sculpted mesh, not the
         // pre-stroke one.
         self.sculpt_release();
+        self.paint_release();
+        self.close_geometry_editor();
         self.box_cancel();
         self.commit_pending_edits();
         self.commit_shape_edit();
@@ -1424,6 +1476,8 @@ impl Editor {
     /// open asks first; overwriting your own open project is
     /// the normal Save and goes straight through.
     fn request_save(&mut self, name: String) {
+        self.paint_release();
+        self.close_geometry_editor();
         self.commit_pending_edits();
         self.commit_shape_edit();
         let file_name = format!("{}.aforge", file_stem(&name));
@@ -1469,6 +1523,8 @@ impl Editor {
     }
 
     fn export(&mut self, kind: ExportKind) {
+        self.paint_release();
+        self.close_geometry_editor();
         self.commit_pending_edits();
         self.commit_shape_edit();
         let stem = file_stem(&self.project_name);
@@ -1553,6 +1609,8 @@ impl Editor {
     }
 
     fn new_project(&mut self) {
+        self.paint_cancel();
+        self.reset_phase7_transient();
         self.scene = Scene::starter();
         self.camera = OrbitCamera::starter();
         self.project_name = "Untitled".to_string();
@@ -1604,6 +1662,8 @@ impl Editor {
         saved_file: Option<String>,
         cloud_id: Option<String>,
     ) {
+        self.paint_cancel();
+        self.reset_phase7_transient();
         self.project_name = name;
         self.save_as_name = self.project_name.clone();
         self.scene = scene;
@@ -2127,28 +2187,32 @@ impl Editor {
         self.cloud.gallery_delete(token, id);
     }
 
-    fn download_gallery_item(&mut self, item: &GalleryItem) {
+    fn download_gallery_item(&mut self, item: &GalleryItem, intent: GalleryDownloadIntent) {
         if self.gallery_action_busy {
             return;
         }
+        self.phase7.gallery_intent = intent;
         self.gallery_action_busy = true;
         self.gallery_status = format!("Downloading {}…", item.title);
         self.cloud
             .gallery_download(self.gallery_token(), item.id.clone(), item.title.clone());
     }
 
-    /// Downloaded payload arrived. `.aforge` opens as a new
-    /// project copy (confirm first if it would discard unsaved
-    /// work); GLB saves to Downloads — the editor cannot
-    /// import GLB yet, and the status says so.
+    /// Downloaded payload arrived. `.aforge` opens as a copy
+    /// or appends into the current scene; GLB imports directly
+    /// or saves to Downloads, per the detail button chosen.
     fn receive_gallery_download(&mut self, title: String, download: GalleryDownload) {
+        let intent = self.phase7.gallery_intent;
+        self.phase7.gallery_intent = GalleryDownloadIntent::OpenOrImport;
         match download.format.as_str() {
             "aforge" => {
                 let Some(payload) = download.payload else {
                     self.gallery_status = "The downloaded model was damaged.".to_string();
                     return;
                 };
-                if self.has_unsaved_work() {
+                if intent == GalleryDownloadIntent::Append {
+                    self.append_gallery_aforge(&title, &payload);
+                } else if self.has_unsaved_work() {
                     self.pending_gallery_open = Some((title.clone(), payload));
                     self.confirm = Some(ConfirmAction::OpenGalleryCopy { name: title });
                 } else {
@@ -2160,20 +2224,21 @@ impl Editor {
                     self.gallery_status = "The downloaded model was damaged.".to_string();
                     return;
                 };
-                let file_name = self.unique_export_name(&file_stem(&title), "glb");
-                match crate::downloads::save_export(&file_name, &bytes, "model/gltf-binary") {
-                    Ok(location) => {
-                        self.exported_names.push(file_name);
-                        self.gallery_status = format!(
-                            "Saved GLB to {location}. AinForge cannot import GLB \
-                             into the editor yet."
-                        );
+                if intent == GalleryDownloadIntent::SaveOnly {
+                    let file_name = self.unique_export_name(&file_stem(&title), "glb");
+                    match crate::downloads::save_export(&file_name, &bytes, "model/gltf-binary") {
+                        Ok(location) => {
+                            self.exported_names.push(file_name);
+                            self.gallery_status = format!("Saved GLB to {location}.");
+                        }
+                        Err(error) => {
+                            self.gallery_status = format!("GLB download save failed: {error}");
+                        }
                     }
-                    Err(error) => {
-                        self.gallery_status = format!("GLB download save failed: {error}");
-                    }
+                    self.status = self.gallery_status.clone();
+                } else {
+                    self.import_gallery_glb(&title, &bytes);
                 }
-                self.status = self.gallery_status.clone();
             }
             other => {
                 self.gallery_status = format!("Gallery format {other} is not supported yet.");
@@ -2231,6 +2296,8 @@ impl Editor {
             self.publish_status = "Description must be 500 characters or less.".to_string();
             return;
         }
+        self.paint_release();
+        self.close_geometry_editor();
         self.commit_pending_edits();
         let payload = match forge_core::project::save_json(&title, &self.scene, &self.camera) {
             Ok(payload) => payload,
@@ -2995,6 +3062,7 @@ impl Editor {
         self.curve_handle = None;
         self.text_edit_for = None;
         self.node_editor = None;
+        self.reset_phase7_transient();
         self.eval_cache.clear();
         self.overlay_cache = None;
         self.revision += 1;
@@ -3016,6 +3084,7 @@ impl Editor {
         match mode {
             Mode::Edit => self.enter_edit(),
             Mode::Sculpt => self.enter_sculpt(),
+            Mode::Paint => self.enter_paint(),
             Mode::Rig => self.enter_rig(),
             Mode::Object => self.exit_edit(),
         }
@@ -3051,6 +3120,8 @@ impl Editor {
         // commit any stroke under the finger and swap tools.
         self.gizmo_cancel();
         self.sculpt_release();
+        self.paint_release();
+        self.phase7.paint_cursor = None;
         self.sculpt_cursor = None;
         // Curve Edit: points/handles, no cage conversion.
         self.commit_pending_edits();
@@ -3116,6 +3187,8 @@ impl Editor {
         }
         self.gizmo_cancel();
         self.sculpt_release();
+        self.paint_release();
+        self.phase7.paint_cursor = None;
         self.sculpt_cursor = None;
         self.commit_pending_edits();
         self.commit_shape_edit();
@@ -3153,6 +3226,8 @@ impl Editor {
         if self.mode == Mode::Sculpt {
             return;
         }
+        self.paint_release();
+        self.phase7.paint_cursor = None;
         self.gizmo_cancel();
         self.box_select = false;
         self.box_drag = None;
@@ -3625,6 +3700,7 @@ impl Editor {
             ),
             Mode::Edit => true,
             Mode::Sculpt => false,
+            Mode::Paint => false,
             Mode::Rig => true,
         }
     }
@@ -4194,7 +4270,7 @@ impl Editor {
         // behind it; only Edit adds the selection overlay.
         // Object mode with the timeline open draws the
         // evaluated pose at the current frame.
-        let edit_id = if matches!(self.mode, Mode::Edit | Mode::Sculpt) {
+        let edit_id = if matches!(self.mode, Mode::Edit | Mode::Sculpt | Mode::Paint) {
             self.selected_mesh()
         } else {
             None
@@ -4213,6 +4289,7 @@ impl Editor {
                 && self.scene.selected == Some(id)
                 && self.selected_bone.is_some()
                 && !object.has_active_modifiers()
+                && !object.has_geometry_nodes()
             {
                 self.selected_bone
                     .map(|bone| bone.0 as u64 + 1)
@@ -4229,6 +4306,8 @@ impl Editor {
                 || kind.is_none()
                 || object.is_edited()
                 || object.has_active_modifiers()
+                || object.has_geometry_nodes()
+                || object.has_paint_data()
                 || object.has_deformation()
                 || overlay_stamp != 0;
             if !needs_dynamic {
@@ -4297,7 +4376,9 @@ impl Editor {
                 // Solid sculpt cage reads as clean clay, with
                 // no outline. Wire looks the same in every mode.
                 outline: self.scene.selected == Some(id)
-                    && !(cage && self.mode == Mode::Sculpt && self.shading == Shading::Solid),
+                    && !(cage
+                        && matches!(self.mode, Mode::Sculpt | Mode::Paint)
+                        && self.shading == Shading::Solid),
                 mesh,
                 local_center,
                 half_extents,
@@ -4318,7 +4399,9 @@ impl Editor {
             shading: self.shading,
             shadow_map_size: self.quality.shadow_map_size(),
             show_grid: true,
-            interaction_drag: self.gizmo_drag.is_some() || self.sculpt_drag.is_some(),
+            interaction_drag: self.gizmo_drag.is_some()
+                || self.sculpt_drag.is_some()
+                || self.paint_active(),
         }
     }
 
@@ -4435,7 +4518,11 @@ impl Editor {
             match evaluated {
                 Some(Ok(mesh)) => (mesh, None, true),
                 Some(Err(error)) => {
-                    if object.is_edited() || kind.is_none() {
+                    if object.is_edited()
+                        || kind.is_none()
+                        || object.has_geometry_nodes()
+                        || object.has_paint_data()
+                    {
                         (
                             object.base_mesh().unwrap_or_default(),
                             Some(error.to_string()),
@@ -4482,7 +4569,9 @@ impl Editor {
         // once per revision with the cage, never per frame.
         let ghost_edges: Vec<(Vec3, Vec3)> = if cage
             && self.preview_modifiers_edit
-            && (object.has_active_modifiers() || object.has_deformation())
+            && (object.has_active_modifiers()
+                || object.has_geometry_nodes()
+                || object.has_deformation())
         {
             match self.scene.deformed_mesh_at(id, None) {
                 Some(Ok(evaluated)) => evaluated
@@ -4651,6 +4740,8 @@ impl Editor {
                     | "Shape value"
                     | "Edit curve"
                     | "Edit text"
+                    | "Edit constraint"
+                    | "Edit IK"
             )
         {
             self.commit_pending_edits();
@@ -5460,6 +5551,7 @@ impl Editor {
             .or_else(|| self.selected_light())
             .or_else(|| self.selected_camera())
             .or_else(|| self.selected_armature())
+            .or(self.scene.selected)
         else {
             return;
         };
@@ -5510,6 +5602,7 @@ impl Editor {
             .or_else(|| self.selected_light())
             .or_else(|| self.selected_camera())
             .or_else(|| self.selected_armature())
+            .or(self.scene.selected)
         else {
             return;
         };
@@ -6054,6 +6147,7 @@ impl Editor {
             Mode::Edit => self.edit_tool.to_tool(),
             // No gizmo in sculpt mode; the brush owns drags.
             Mode::Sculpt => Tool::Select,
+            Mode::Paint => Tool::Select,
             Mode::Rig => self.rig_tool,
         }
     }
@@ -6159,8 +6253,14 @@ impl Editor {
             let id = self
                 .selected_geometry()
                 .or_else(|| self.selected_light())
-                .or_else(|| self.selected_camera())?;
-            if self.active_tool() == Tool::Scale && self.selected_geometry() != Some(id) {
+                .or_else(|| self.selected_camera())
+                .or_else(|| self.selected_armature())
+                .or(self.scene.selected)?;
+            if self.active_tool() == Tool::Scale
+                && self.selected_geometry() != Some(id)
+                && self.selected_armature() != Some(id)
+                && !self.scene.get(id).is_some_and(|o| o.is_empty())
+            {
                 return None;
             }
             id
@@ -6917,6 +7017,8 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
         confirm_dialog(ctx, editor);
     }
     text_dialog(ctx, editor);
+    import_panel(ctx, editor);
+    geometry_editor_overlay(ctx, editor);
     node_editor_overlay(ctx, editor);
     // An open dropdown owns the whole screen, so the tap that
     // dismisses it never also orbits or sculpts the 3D view.
@@ -6993,6 +7095,13 @@ fn file_menu(ui: &mut egui::Ui, editor: &mut Editor) {
             editor.open_publish_dialog();
         }
         ui.separator();
+        if menu_item(ui, "Import GLB/OBJ...") {
+            editor.open_import_panel(ImportMode::Import);
+        }
+        if menu_item(ui, "Append...") {
+            editor.open_import_panel(ImportMode::Append);
+        }
+        ui.separator();
         if menu_item(ui, "Export OBJ") {
             editor.export(ExportKind::Obj);
         }
@@ -7004,8 +7113,9 @@ fn file_menu(ui: &mut egui::Ui, editor: &mut Editor) {
         }
         ui.label(
             egui::RichText::new(format!(
-                "GLB keeps shape, PBR materials, textures and animation. \
-                 OBJ and Roblox export the pose at frame {} (static).",
+                "Import/Append GLB, OBJ, or .aforge into this scene. \
+                 GLB keeps shape, PBR, textures, vertex colors and animation; \
+                 OBJ/Roblox export the pose at frame {} (static).",
                 editor.key_frame()
             ))
             .size(12.5)
@@ -7096,15 +7206,23 @@ fn toolbar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 // but still answer with why, never a dead button.
                 let mesh_selected =
                     editor.selected_mesh().is_some() || editor.selected_curve().is_some();
-                let modes = [Mode::Object, Mode::Edit, Mode::Sculpt, Mode::Rig];
+                let paint_selected = editor.selected_mesh().is_some();
+                let modes = [
+                    Mode::Object,
+                    Mode::Edit,
+                    Mode::Sculpt,
+                    Mode::Paint,
+                    Mode::Rig,
+                ];
                 let segments = [
                     ("Object", true),
                     ("Edit", mesh_selected),
                     ("Sculpt", mesh_selected),
+                    ("Paint", paint_selected),
                     ("Rig", true),
                 ];
                 let selected = modes.iter().position(|m| *m == editor.mode).unwrap_or(0);
-                if let Some(i) = segmented(ui, "ainforge_modes", &segments, selected, 84.0) {
+                if let Some(i) = segmented(ui, "ainforge_modes", &segments, selected, 76.0) {
                     editor.set_mode(modes[i]);
                 }
                 ui.add_space(12.0);
@@ -7356,6 +7474,10 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     );
                     return;
                 }
+                if editor.mode == Mode::Paint {
+                    paint_strip(ui, editor);
+                    return;
+                }
                 if editor.mode == Mode::Sculpt {
                     // Sculpt context strip, same fixed slot:
                     // brush size/strength sliders, symmetry
@@ -7496,10 +7618,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     editor.show_add = !editor.show_add;
                 }
                 ui.add_space(8.0);
-                let usable = editor.selected_geometry().is_some()
-                    || editor.selected_light().is_some()
-                    || editor.selected_camera().is_some()
-                    || editor.selected_armature().is_some();
+                let usable = editor.scene.selected.is_some();
                 tray(ui, |ui| {
                     if action(ui, Icon::Duplicate, "Duplicate", 132.0, usable, false).clicked() {
                         if usable {
@@ -7545,7 +7664,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             // Sculpt's strip is wider (sliders + symmetry +
             // vertex count), so the status gets less room
             // there instead of painting over the controls.
-            let reserve = if matches!(editor.mode, Mode::Sculpt | Mode::Rig) {
+            let reserve = if matches!(editor.mode, Mode::Sculpt | Mode::Paint | Mode::Rig) {
                 1180.0
             } else {
                 720.0
@@ -7600,6 +7719,7 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                     Mode::Object => "ainforge_tools_object",
                     Mode::Edit => "ainforge_tools_edit",
                     Mode::Sculpt => "ainforge_tools_sculpt",
+                    Mode::Paint => "ainforge_tools_paint",
                     Mode::Rig => "ainforge_tools_rig",
                 })
                 .auto_shrink([false, false])
@@ -7609,6 +7729,10 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.add_space(2.0);
+                    if editor.mode == Mode::Paint {
+                        paint_rail(ui, editor);
+                        return;
+                    }
                     if editor.mode == Mode::Sculpt {
                         // Brushes in the same 76x64 tiles; size,
                         // strength, and symmetry live in the
@@ -7828,7 +7952,7 @@ fn dock(ui: &mut egui::Ui, editor: &mut Editor) {
                     }
                 });
             egui::Panel::top("ainforge_tabs")
-                .exact_size(62.0)
+                .exact_size(124.0)
                 .resizable(false)
                 .frame(Frame::new().fill(PANEL))
                 .show(ui, |ui| dock_tabs(ui, editor));
@@ -7859,6 +7983,8 @@ fn dock(ui: &mut egui::Ui, editor: &mut Editor) {
                         RightPanel::Mods => mods_panel(ui, editor),
                         RightPanel::Mat => mat_panel(ui, editor),
                         RightPanel::Rig => rig_panel(ui, editor),
+                        RightPanel::UV => uv_panel(ui, editor),
+                        RightPanel::Assets => assets_panel(ui, editor),
                         RightPanel::Files => files_panel(ui, editor),
                         RightPanel::Gallery => gallery_panel(ui, editor),
                     }
@@ -7919,33 +8045,42 @@ fn reopen_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
     }
 }
 
-const DOCK_TABS: [(RightPanel, &str, Icon); 6] = [
+const DOCK_TABS: [(RightPanel, &str, Icon); 8] = [
     (RightPanel::Props, "Object", Icon::Props),
     (RightPanel::Mods, "Mods", Icon::Mods),
     (RightPanel::Mat, "Mat", Icon::Mat),
     (RightPanel::Rig, "Rig", Icon::Bone),
+    (RightPanel::UV, "UV", Icon::Props),
+    (RightPanel::Assets, "Assets", Icon::Files),
     (RightPanel::Files, "Files", Icon::Files),
     (RightPanel::Gallery, "Gallery", Icon::Gallery),
 ];
 
 fn dock_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
-    ui.horizontal_centered(|ui| {
-        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
-        ui.add_space(6.0);
-        // Six tabs share whatever width the sidebar has.
-        let width = ((ui.available_width() - 26.0) / 6.0).max(40.0);
-        for (panel, label, icon) in DOCK_TABS {
-            let active = editor.panel == Some(panel);
-            if tile(ui, vec2(width, 54.0), label, icon, active).clicked() && !active {
-                editor.set_panel(Some(panel));
-                if panel == RightPanel::Files {
-                    editor.refresh_files();
-                    editor.save_as_name = editor.project_name.clone();
+    // Eight tabs in two rows of four: every tile stays at
+    // least 48 points wide even at the minimum dock width.
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+        ui.add_space(4.0);
+        for row in DOCK_TABS.chunks(4) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                ui.add_space(6.0);
+                let width = ((ui.available_width() - 18.0) / 4.0).max(48.0);
+                for (panel, label, icon) in row {
+                    let active = editor.panel == Some(*panel);
+                    if tile(ui, vec2(width, 54.0), label, *icon, active).clicked() && !active {
+                        editor.set_panel(Some(*panel));
+                        if *panel == RightPanel::Files {
+                            editor.refresh_files();
+                            editor.save_as_name = editor.project_name.clone();
+                        }
+                        if *panel == RightPanel::Mat {
+                            editor.refresh_texture_files(false);
+                        }
+                    }
                 }
-                if panel == RightPanel::Mat {
-                    editor.refresh_texture_files(false);
-                }
-            }
+            });
         }
     });
 }
@@ -7961,7 +8096,7 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             None => {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} meshes · {} curves · {} texts · {} lights · {} cameras · {} armatures",
+                        "{} meshes · {} curves · {} texts · {} empties · {} lights · {} cameras · {} armatures",
                         editor.mesh_count(),
                         editor
                             .scene
@@ -7974,6 +8109,12 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                             .objects()
                             .iter()
                             .filter(|o| o.is_text())
+                            .count(),
+                        editor
+                            .scene
+                            .objects()
+                            .iter()
+                            .filter(|o| o.is_empty())
                             .count(),
                         editor.scene.lights().count(),
                         editor.scene.cameras().count(),
@@ -8050,6 +8191,7 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                             ObjectKind::Armature => format!("{name} · Armature"),
                             ObjectKind::Curve => format!("{name} · Curve"),
                             ObjectKind::Text => format!("{name} · Text"),
+                            ObjectKind::Empty => format!("{name} · Empty"),
                             _ => name.clone(),
                         },
                         FontId::proportional(14.5),
@@ -8235,6 +8377,28 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     }
                     ObjectKind::Curve => curve_props(ui, editor, id),
                     ObjectKind::Text => text_props(ui, editor, id),
+                    ObjectKind::Empty => {
+                        ui.label(
+                            egui::RichText::new("Empty · group / target")
+                                .size(12.5)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "No geometry and no export mesh. Parent objects to it, or use it as a constraint / IK target.",
+                            )
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                        ui.add_space(6.0);
+                        name_editor(ui, editor, id);
+                        ui.add_space(10.0);
+                        transform_editor(ui, editor, id, true);
+                        ui.add_space(10.0);
+                        visible_checkbox(ui, editor, id);
+                        ui.add_space(10.0);
+                        parent_picker(ui, editor, id);
+                    }
                     ObjectKind::Armature => {
                         let bone_count = editor
                             .scene
@@ -8270,6 +8434,7 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                         parent_picker(ui, editor, id);
                     }
                 }
+                constraints_section(ui, editor, id);
             });
     });
 }
@@ -8309,7 +8474,7 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
         if editor.mode != Mode::Object {
             ui.label(
                 egui::RichText::new(
-                    "Edit/Sculpt work on the base mesh; the evaluated result ghosts behind it in teal. Apply bakes it for denser sculpting.",
+                    "Edit/Sculpt/Paint work on the base mesh; geometry nodes then modifiers ghost behind it in teal. Apply bakes modifiers only.",
                 )
                 .size(13.0)
                 .color(MUTED),
@@ -8349,6 +8514,34 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 );
             }
         }
+        ui.add_space(10.0);
+        let geometry_nodes = editor
+            .scene
+            .get(id)
+            .and_then(|object| object.geometry_nodes.as_ref())
+            .map(|graph| graph.nodes.len());
+        if button(
+            ui,
+            &match geometry_nodes {
+                Some(count) => format!("Geometry Nodes · {count} nodes"),
+                None => "Geometry Nodes".to_string(),
+            },
+            ui.available_width(),
+            true,
+            geometry_nodes.is_some(),
+        )
+        .clicked()
+        {
+            editor.open_geometry_editor();
+            return;
+        }
+        ui.label(
+            egui::RichText::new(
+                "Order: base → shape keys → skinning → geometry nodes → modifiers.",
+            )
+            .size(12.0)
+            .color(MUTED),
+        );
         ui.add_space(10.0);
 
         // Deferred actions: buttons inside the scroll area
@@ -9759,7 +9952,7 @@ fn parent_picker(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
     let excluded = editor.scene.subtree_ids(id);
     let mut options: Vec<(Option<ObjectId>, String)> = vec![(None, "None".to_string())];
     for candidate in editor.scene.objects() {
-        if (candidate.has_geometry() || candidate.is_armature())
+        if (candidate.has_geometry() || candidate.is_armature() || candidate.is_empty())
             && !excluded.contains(&candidate.id)
         {
             options.push((Some(candidate.id), candidate.name.clone()));
@@ -10312,20 +10505,45 @@ fn gallery_detail(ui: &mut egui::Ui, editor: &mut Editor) {
         .session
         .as_ref()
         .is_some_and(|session| session.user.id == item.creator.id);
-    let download_label = if item.format == "glb" {
-        "Download GLB"
-    } else {
-        "Download / Open copy"
-    };
-    if button(ui, download_label, ui.available_width(), !busy, false).clicked() && !busy {
-        editor.download_gallery_item(&item);
-    }
     if item.format == "glb" {
+        if button(ui, "Import into Scene", ui.available_width(), !busy, true).clicked() && !busy {
+            editor.download_gallery_item(&item, GalleryDownloadIntent::OpenOrImport);
+        }
+        ui.add_space(6.0);
+        if button(
+            ui,
+            "Save GLB to Downloads",
+            ui.available_width(),
+            !busy,
+            false,
+        )
+        .clicked()
+            && !busy
+        {
+            editor.download_gallery_item(&item, GalleryDownloadIntent::SaveOnly);
+        }
         ui.label(
-            egui::RichText::new("GLB saves to Downloads; the editor cannot import GLB yet.")
+            egui::RichText::new("Import appends nodes, materials, skins, morphs, and sampled animation into this scene.")
                 .size(12.0)
                 .color(MUTED),
         );
+    } else {
+        if button(
+            ui,
+            "Download / Open copy",
+            ui.available_width(),
+            !busy,
+            true,
+        )
+        .clicked()
+            && !busy
+        {
+            editor.download_gallery_item(&item, GalleryDownloadIntent::OpenOrImport);
+        }
+        ui.add_space(6.0);
+        if button(ui, "Append into Scene", ui.available_width(), !busy, false).clicked() && !busy {
+            editor.download_gallery_item(&item, GalleryDownloadIntent::Append);
+        }
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -10616,6 +10834,7 @@ fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
             draw_curve_overlay(ui, editor);
             draw_gizmo(ui, editor);
             draw_sculpt_cursor(ui, editor);
+            draw_paint_cursor(ui, editor);
             draw_viewcube(ui, editor);
             reopen_tabs(ui, editor);
         });
@@ -12974,5 +13193,84 @@ mod tests {
             editor.scene.animation.group_frames(cube, location),
             vec![20]
         );
+    }
+    #[test]
+    fn phase7_paint_import_geometry_and_asset_actions_are_undoable() {
+        let mut editor = Editor::new(None);
+        editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
+        let cube = editor.selected_mesh().expect("cube");
+        editor.enter_paint();
+        assert_eq!(editor.mode, Mode::Paint);
+        assert!(editor.paint_press(pos2(600.0, 297.0)));
+        editor.paint_release();
+        assert!(editor
+            .scene
+            .get(cube)
+            .and_then(|object| object.vertex_colors.as_ref())
+            .is_some_and(|colors| colors.colors.iter().any(|color| color[0] > color[1])));
+        assert!(editor.history.can_undo());
+        editor.undo();
+        assert!(editor
+            .scene
+            .get(cube)
+            .is_some_and(|object| object.vertex_colors.is_none()));
+
+        editor.set_mode(Mode::Object);
+        let before = editor.scene.objects().len();
+        let glb = forge_core::export::export_glb(&Scene::starter());
+        editor.import_bytes_undoable(&glb, "Starter", false, None);
+        assert!(editor.scene.objects().len() > before, "{}", editor.status);
+        editor.undo();
+        assert_eq!(editor.scene.objects().len(), before);
+
+        editor.scene.selected = Some(cube);
+        editor.open_geometry_editor();
+        editor.apply_geometry_preset("array");
+        editor.close_geometry_editor();
+        assert!(editor
+            .scene
+            .get(cube)
+            .and_then(|object| object.evaluated_mesh())
+            .and_then(Result::ok)
+            .is_some_and(|mesh| mesh.vertices.len() == 40));
+        editor.undo();
+        assert!(editor
+            .scene
+            .get(cube)
+            .is_some_and(|object| object.geometry_nodes.is_none()));
+    }
+
+    #[test]
+    fn phase7_asset_library_persists_and_inserts() {
+        let dir =
+            std::env::temp_dir().join(format!("ainforge-phase7-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut editor = Editor::new(Some(dir.clone()));
+        editor.phase7.asset_name = "Hero Cube".to_string();
+        editor.phase7.asset_tags = "hero, prop".to_string();
+        editor.save_selected_asset(forge_core::assets::AssetKind::Prop);
+        assert_eq!(
+            editor.phase7.asset_library.len(),
+            1,
+            "{}",
+            editor.phase7.asset_status
+        );
+        let id = editor.phase7.asset_library.entries[0].id;
+
+        let mut reopened = Editor::new(Some(dir.clone()));
+        assert_eq!(reopened.phase7.asset_library.len(), 1);
+        assert_eq!(reopened.phase7.asset_library.search("hero", None).len(), 1);
+        let before = reopened.scene.objects().len();
+        reopened.insert_asset(id);
+        assert_eq!(
+            reopened.scene.objects().len(),
+            before + 1,
+            "{}",
+            reopened.status
+        );
+        reopened.undo();
+        assert_eq!(reopened.scene.objects().len(), before);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

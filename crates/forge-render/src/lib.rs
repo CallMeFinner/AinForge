@@ -1830,7 +1830,9 @@ impl Renderer {
                 assignment.object = push_slot(
                     &mut staging,
                     object.model,
-                    [1.0; 4],
+                    // Wireframe flat face color (vertex colors
+                    // multiply it, so paint still reads).
+                    [FACE_COLOR[0], FACE_COLOR[1], FACE_COLOR[2], 1.0],
                     [0.0, 1.0, 0.0, object_mode],
                     0.0,
                     None,
@@ -2818,8 +2820,13 @@ fn kind_index(kind: PrimitiveKind) -> usize {
     }
 }
 
-/// Solid-mesh vertices in one flat color. Normals ride along
-/// for the sun shading; overlay tints ignore them (unlit).
+/// Solid-mesh vertices. The color attribute is the vertex
+/// color multiplier (Phase 7): painted colors from the mesh,
+/// white when unpainted, so the shader can multiply the
+/// material base by it. `color` is the flat color for
+/// overlay geometry that passes an explicit tint base
+/// (white there); mesh buffers pass white and let painted
+/// colors show. Normals ride along for the sun shading.
 fn mesh_vertices(mesh: &MeshData, color: [f32; 3]) -> Vec<Vertex> {
     mesh.positions
         .iter()
@@ -2828,7 +2835,16 @@ fn mesh_vertices(mesh: &MeshData, color: [f32; 3]) -> Vec<Vertex> {
         .map(|(index, (position, normal))| Vertex {
             position: position.to_array(),
             normal: normal.to_array(),
-            color,
+            color: if mesh.colors.len() == mesh.positions.len() && !mesh.colors.is_empty() {
+                let painted = mesh.color(index);
+                [
+                    color[0] * painted[0],
+                    color[1] * painted[1],
+                    color[2] * painted[2],
+                ]
+            } else {
+                color
+            },
             data: [0.0, 0.0],
             uv: mesh.uv(index),
         })
@@ -2896,7 +2912,9 @@ fn mesh_buffers(
     edges: &[(Vec3, Vec3)],
     colors: Option<&Vec<[f32; 3]>>,
 ) -> PrimitiveBuffers {
-    let mut verts = mesh_vertices(mesh, FACE_COLOR);
+    // White base: vertex colors (or white) are the multiplier;
+    // wireframe shading tints back to FACE_COLOR.
+    let mut verts = mesh_vertices(mesh, [1.0, 1.0, 1.0]);
     if let Some(colors) = colors.filter(|colors| colors.len() == verts.len()) {
         for (vertex, color) in verts.iter_mut().zip(colors) {
             vertex.color = *color;
@@ -3210,9 +3228,15 @@ mod tests {
         // triangles plus the 12 true edges, no diagonals.
         let mesh = forge_core::EditMesh::from_primitive(PrimitiveKind::Cube);
         let data = mesh.to_mesh_data();
-        let verts = mesh_vertices(&data, FACE_COLOR);
+        let verts = mesh_vertices(&data, [1.0, 1.0, 1.0]);
         assert_eq!(verts.len(), data.positions.len());
-        assert!(verts.iter().all(|v| v.color == FACE_COLOR));
+        // Unpainted: white multiplier.
+        assert!(verts.iter().all(|v| v.color == [1.0, 1.0, 1.0]));
+        // Painted: colors ride the attribute.
+        let mut painted = data.clone();
+        painted.colors = vec![[1.0, 0.0, 0.0, 1.0]; painted.positions.len()];
+        let verts = mesh_vertices(&painted, [1.0, 1.0, 1.0]);
+        assert!(verts.iter().all(|v| v.color == [1.0, 0.0, 0.0]));
         let edges = edge_vertices(
             &mesh
                 .edges()

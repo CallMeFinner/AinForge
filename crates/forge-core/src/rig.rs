@@ -54,6 +54,38 @@ pub const MAX_DEFORM_VERTICES: usize = 50_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BoneId(pub u32);
 
+/// Two-bone IK settings on the end bone of a chain (Phase 7):
+/// this bone and its parent are the two segments, `target` is
+/// the object the chain reaches for. Evaluation lives in
+/// `scene` (it needs world transforms); this is authored data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BoneIk {
+    pub target: Option<ObjectId>,
+    /// 0..=1 blend from the authored pose to the IK pose.
+    pub influence: f32,
+    /// Stretch segments when the target is out of reach.
+    pub stretch: bool,
+}
+
+impl Default for BoneIk {
+    fn default() -> Self {
+        Self {
+            target: None,
+            influence: 1.0,
+            stretch: false,
+        }
+    }
+}
+
+impl BoneIk {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.influence.is_finite() || !(0.0..=1.0).contains(&self.influence) {
+            return Err("IK influence must be 0..=1".to_string());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bone {
     pub id: BoneId,
@@ -65,6 +97,8 @@ pub struct Bone {
     /// Authored pose rotation, Euler XYZ degrees in the rest
     /// frame. Keyframes override it at their frame.
     pub pose_rotation_deg: Vec3,
+    /// IK settings when this bone ends a two-bone chain.
+    pub ik: Option<BoneIk>,
 }
 
 impl Bone {
@@ -170,6 +204,7 @@ impl Armature {
             tail,
             parent,
             pose_rotation_deg: Vec3::ZERO,
+            ik: None,
         });
         Some(id)
     }
@@ -347,6 +382,10 @@ impl Armature {
             }
             if bone.length() < 1e-6 {
                 return Err(format!("bone {:?} has zero length", bone.name));
+            }
+            if let Some(ik) = &bone.ik {
+                ik.validate()
+                    .map_err(|error| format!("bone {:?}: {error}", bone.name))?;
             }
             if let Some(parent) = bone.parent {
                 if parent == bone.id || self.bone(parent).is_none() {

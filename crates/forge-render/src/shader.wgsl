@@ -309,7 +309,9 @@ fn shade_pbr(in: VertexOut, front: bool) -> vec4<f32> {
     let v = normalize(u.camera.xyz - in.world);
     let node = ainforge_node_material(
         in.uv, clamp(dot(n, v), 0.0, 1.0), tex);
-    let base = vec4<f32>(node.base_color.rgb, node.alpha);
+    // Vertex colors (Phase 7) multiply the material base,
+    // like glTF COLOR_0. Unpainted vertices carry white.
+    let base = vec4<f32>(node.base_color.rgb * in.color.rgb, node.alpha);
     // Bump: perturb the normal from the screen-space gradient
     // of the graph's bump height (the classic derivative
     // perturb; no tangent frame needed). Height units are the

@@ -56,6 +56,8 @@ impl Editor {
     /// edits keeps that graph (one undo entry, "Add node
     /// graph") because the user explicitly opened Nodes.
     pub(crate) fn open_node_editor(&mut self, material_id: MaterialId) {
+        self.close_geometry_editor();
+        self.phase7.import_open = false;
         self.commit_pending_edits();
         let Some(material) = self.scene.material(material_id).cloned() else {
             return;

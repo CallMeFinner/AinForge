@@ -47,7 +47,7 @@ Phase 3A (materials, lights, render) and Phase 3B (gallery) code are built local
 - [x] Sun, point, and spot lights (first 8 visible shade; first 2 sun/spot cast shadow maps, point lights never cast)
 - [x] Render a still image to PNG (720p/1080p/1440p, viewport camera), quality tiers scale resolution and shadow map size (512/1024/2048)
 - [x] Publish models to the public gallery (app panel + server endpoints built local, not deployed; 512px thumbnail, .aforge payload, 20 items/account, 5 publishes/day, 512 KiB payload / 256 KiB thumbnail caps)
-- [x] Browse and download community models, likes, follow creators (built local, not deployed; browse/download work signed out, .aforge opens as a copy, GLB downloads to file — editor GLB import not built)
+- [x] Browse and download community models, likes, follow creators (built local, not deployed; browse/download work signed out, .aforge opens as a copy; Phase 7 adds GLB import/append and `.aforge` append)
 - [x] Report, block, and moderation queue (built local, not deployed; admin section shows only when the server confirms the account is admin; no direct messages)
 - [ ] Phone test: render a lit, textured model and publish it to the gallery
 
@@ -91,7 +91,19 @@ Curve, text, and material-node code is built local and awaiting its phone test.
 - [x] Export: OBJ/GLB carry the evaluated curve/text shape; node graphs are AinForge-native, so OBJ/GLB/RBXMX bake one CPU sample at UV center (base color/metallic/roughness/emissive/alpha) and keep the texture only when an Image Texture node reads it; RBXMX curve/text is a Block placeholder sized to the evaluated bounds
 - [ ] Phone test: add a curve, drag points and handles, add text and type in the dialog, build a node material on the canvas (pan/pinch/connect), check FPS with node materials, save/reopen, export GLB and open it in another tool
 
-## Later, in an order picked after Phase 6
+## Phase 7: Import, assets, geometry nodes, UV, paint, constraints, IK, TTF text
+
+- [x] GLB/OBJ import and append into the current scene as one undo entry: hierarchy/Empty groups, materials/base-color textures, skins to armature+binding+weights, morphs to shape keys, first animation sampled at scene FPS, warnings for dropped data; gallery GLB can import directly or save to Downloads, gallery `.aforge` can open or append
+- [x] Local Asset Library panel: save/search/insert character, prop, and material assets, persisted in app storage; material assets are flat fields only
+- [x] Geometry Nodes editor reusing the node-canvas interaction pattern: add/connect/delete/parameters, Scatter Trees and Array presets, caps and invalid-graph status
+- [x] UV panel: smart unwrap, seam mark/unmark from Edit edge selection, unwrap with seams, UV view overlay
+- [x] Paint mode: raycast vertex, texture, and weight brushes with size/strength/falloff/symmetry; vertex colors in viewport, GLB `COLOR_0`, and OBJ vertex lines
+- [x] Object constraints in Properties and two-bone IK controls in Rig, evaluated in scene world/bone pose and carried into export sampling
+- [x] Text font toggle: own stroke font or bundled DejaVu Sans TrueType extrude (license in `crates/forge-core/assets/LICENSE-DejaVu.txt`)
+- [x] `.aforge` v7 for all Phase 7 fields with v1-v6 migration and validation caps
+- [ ] Phone test: import/append GLB+OBJ+`.aforge`, gallery GLB import, asset save/search/insert, geometry presets, UV unwrap/seams, vertex/texture/weight paint strokes, constraints/IK, DejaVu text, save/reopen, export GLB/OBJ, check 48dp targets and FPS on the OPPO A3x
+
+## Later, in an order picked after Phase 7
 
 - Project share links with comments
 - Realtime collaboration
@@ -99,7 +111,7 @@ Curve, text, and material-node code is built local and awaiting its phone test.
 - Open/share `.aforge` projects (native format only, no `.blend`)
 - Path tracing as an offline render tier on the phone GPU (compute shader), with sample caps and progressive accumulation; never the live viewport
 - Fluid and smoke simulation on small capped grids, sized for a phone GPU/CPU budget
-- Full Geometry Nodes, built incrementally after material nodes
+- Larger Geometry Nodes library, built incrementally after the Phase 7 node set
 - `.aforge` as the native project format (no `.blend` writing; own format only)
 - Direct messages between users, only with report, block, and moderation plus young-user safety in place first
 

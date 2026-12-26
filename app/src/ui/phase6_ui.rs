@@ -10,7 +10,7 @@
 //! drags the selected point or handle (see `gizmo_geom`).
 
 use super::*;
-use forge_core::{CurvePreset, TextAlign};
+use forge_core::{CurvePreset, TextAlign, TextFont};
 
 impl Editor {
     pub(crate) fn selected_geometry(&self) -> Option<ObjectId> {
@@ -598,20 +598,46 @@ pub(crate) fn text_props(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
         return;
     };
     ui.label(
-        egui::RichText::new("Text · stroke font")
-            .size(12.5)
-            .color(MUTED),
+        egui::RichText::new(match text.font {
+            TextFont::Stroke => "Text · Stroke font",
+            TextFont::DejaVu => "Text · DejaVu Sans (TTF)",
+        })
+        .size(12.5)
+        .color(MUTED),
     );
     ui.label(
-        egui::RichText::new(
-            "AinForge's own stroke font: lowercase shows as \
-             uppercase, unsupported characters are spaces. \
-             Roblox export keeps a Block placeholder; OBJ/GLB \
-             carry the real shape.",
-        )
+        egui::RichText::new(match text.font {
+            TextFont::Stroke => {
+                "AinForge's own stroke font: lowercase shows as uppercase, unsupported characters are spaces. Roblox export keeps a Block placeholder; OBJ/GLB carry the real shape."
+            }
+            TextFont::DejaVu => {
+                "Bundled DejaVu Sans outlines extruded to real geometry; lowercase works. Bevel is ignored for TTF text. Roblox export keeps a Block placeholder; OBJ/GLB carry the real shape."
+            }
+        })
         .size(12.0)
         .color(MUTED),
     );
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        let half = (ui.available_width() - 8.0) / 2.0;
+        for (font, label) in [
+            (TextFont::Stroke, "Stroke"),
+            (TextFont::DejaVu, "DejaVu Sans"),
+        ] {
+            if button(ui, label, half, true, text.font == font).clicked() && text.font != font {
+                editor.commit_pending_edits();
+                editor.mutate("Text font", |scene| {
+                    if let Some(text) = scene.get_mut(id).and_then(|o| o.text.as_mut()) {
+                        text.font = font;
+                    }
+                });
+                editor.status = match font {
+                    TextFont::Stroke => "Stroke font — lowercase shows as uppercase".to_string(),
+                    TextFont::DejaVu => "DejaVu Sans — TTF outlines, bevel ignored".to_string(),
+                };
+            }
+        }
+    });
     ui.add_space(6.0);
     name_editor(ui, editor, id);
     ui.add_space(10.0);
@@ -648,7 +674,16 @@ pub(crate) fn text_props(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
     let mut changed = false;
     changed |= labeled_slider(ui, "Size", &mut size, 0.1..=10.0);
     changed |= labeled_slider(ui, "Extrude (depth)", &mut extrude, 0.0..=5.0);
-    changed |= labeled_slider(ui, "Bevel", &mut bevel, 0.0..=1.0);
+    changed |= labeled_slider(
+        ui,
+        if text.font == TextFont::DejaVu {
+            "Bevel (Stroke only)"
+        } else {
+            "Bevel"
+        },
+        &mut bevel,
+        0.0..=1.0,
+    );
     changed |= labeled_slider(ui, "Line spacing", &mut line_spacing, 0.5..=3.0);
     if changed {
         if let Some(text) = editor.scene.get_mut(id).and_then(|o| o.text.as_mut()) {
@@ -702,11 +737,17 @@ pub(crate) fn text_dialog(ctx: &egui::Context, editor: &mut Editor) {
             floating_frame().show(ui, |ui| {
                 ui.set_width(420.0);
                 panel_title(ui, "Edit Text");
+                let dejavu = editor
+                    .text_edit_for
+                    .and_then(|id| editor.scene.get(id))
+                    .and_then(|object| object.text.as_ref())
+                    .is_some_and(|text| text.font == TextFont::DejaVu);
                 ui.label(
-                    egui::RichText::new(
-                        "Lowercase shows as uppercase (stroke font). \
-                         Max 128 characters.",
-                    )
+                    egui::RichText::new(if dejavu {
+                        "DejaVu Sans: lowercase works. Max 128 characters."
+                    } else {
+                        "Lowercase shows as uppercase (stroke font). Max 128 characters."
+                    })
                     .size(12.5)
                     .color(MUTED),
                 );

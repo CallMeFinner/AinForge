@@ -275,6 +275,27 @@ fn mirror(mesh: &EditMesh, axis: Axis, merge: bool, clip: bool) -> EditMesh {
             .copied()
             .collect();
     }
+    if !mesh.vertex_colors.is_empty() {
+        result.vertex_colors = mesh
+            .vertex_colors
+            .iter()
+            .chain(mesh.vertex_colors.iter())
+            .copied()
+            .collect();
+    }
+    if !mesh.uv_corners.is_empty() {
+        // Reflected faces reverse corner order; UVs follow.
+        result.uv_corners = mesh
+            .uv_corners
+            .iter()
+            .cloned()
+            .chain(
+                mesh.uv_corners
+                    .iter()
+                    .map(|corners| corners.iter().rev().copied().collect::<Vec<_>>()),
+            )
+            .collect();
+    }
     if merge {
         weld_coincident(&mut result);
         // Drop faces flat in the mirror plane (both copies): they
@@ -287,20 +308,27 @@ fn mirror(mesh: &EditMesh, axis: Axis, merge: bool, clip: bool) -> EditMesh {
                 .all(|&v| axis.component(vertices[v as usize]).abs() < 1e-6)
         };
         if result.faces.iter().any(|face| !in_plane(face)) {
-            if result.face_materials.is_empty() {
-                result.faces.retain(|face| !in_plane(face));
-            } else {
-                let mut kept_faces = Vec::new();
-                let mut kept_materials = Vec::new();
-                for (face, slot) in result.faces.drain(..).zip(result.face_materials.drain(..)) {
-                    if !in_plane(&face) {
-                        kept_faces.push(face);
-                        kept_materials.push(slot);
+            let mut kept_faces = Vec::new();
+            let mut kept_materials = Vec::new();
+            let mut kept_uvs = Vec::new();
+            let materials: Vec<u16> = (0..result.faces.len())
+                .map(|face| result.face_material(face))
+                .collect();
+            let uvs = std::mem::take(&mut result.uv_corners);
+            for (index, face) in result.faces.drain(..).enumerate() {
+                if !in_plane(&face) {
+                    kept_materials.push(materials[index]);
+                    if let Some(corners) = uvs.get(index) {
+                        kept_uvs.push(corners.clone());
                     }
+                    kept_faces.push(face);
                 }
-                result.faces = kept_faces;
+            }
+            result.faces = kept_faces;
+            if !result.face_materials.is_empty() {
                 result.face_materials = kept_materials;
             }
+            result.uv_corners = kept_uvs;
         }
     }
     result
@@ -316,8 +344,19 @@ fn weld_coincident(mesh: &mut EditMesh) {
         .map(|&vertex| welder.push(vertex))
         .collect();
     let vertices = welder.vertices;
+    let mut colors = vec![[1.0; 4]; vertices.len()];
+    if !mesh.vertex_colors.is_empty() {
+        let mut seen = vec![false; vertices.len()];
+        for (old, &new) in remap.iter().enumerate() {
+            if !seen[new as usize] {
+                seen[new as usize] = true;
+                colors[new as usize] = mesh.vertex_color(old);
+            }
+        }
+    }
     let mut faces = Vec::new();
     let mut materials = Vec::new();
+    let mut uvs = Vec::new();
     for (index, face) in mesh.faces.iter().enumerate() {
         let mut mapped: Vec<u32> = face.iter().map(|&v| remap[v as usize]).collect();
         mapped.dedup();
@@ -325,12 +364,26 @@ fn weld_coincident(mesh: &mut EditMesh) {
             mapped.pop();
         }
         if mapped.len() >= 3 && mapped.iter().collect::<HashSet<_>>().len() == mapped.len() {
+            // UV corners survive only when no corner welded away.
+            if mapped.len() == face.len() {
+                if let Some(corners) = mesh.uv_corners.get(index) {
+                    uvs.push(corners.clone());
+                }
+            }
             faces.push(mapped);
             materials.push(mesh.face_material(index));
         }
     }
     mesh.vertices = vertices;
     mesh.faces = faces;
+    if !mesh.vertex_colors.is_empty() {
+        mesh.vertex_colors = colors;
+    }
+    if uvs.len() == mesh.faces.len() {
+        mesh.uv_corners = uvs;
+    } else {
+        mesh.uv_corners.clear();
+    }
     if !mesh.face_materials.is_empty() {
         mesh.face_materials = materials;
     }
@@ -357,6 +410,24 @@ fn array(mesh: &EditMesh, count: u32, offset: Vec3) -> EditMesh {
             .cycle()
             .take(mesh.face_materials.len() * count as usize)
             .copied()
+            .collect();
+    }
+    if !mesh.vertex_colors.is_empty() {
+        result.vertex_colors = mesh
+            .vertex_colors
+            .iter()
+            .cycle()
+            .take(mesh.vertex_colors.len() * count as usize)
+            .copied()
+            .collect();
+    }
+    if !mesh.uv_corners.is_empty() {
+        result.uv_corners = mesh
+            .uv_corners
+            .iter()
+            .cycle()
+            .take(mesh.uv_corners.len() * count as usize)
+            .cloned()
             .collect();
     }
     result
@@ -484,6 +555,7 @@ fn subdivide_with(mesh: &EditMesh, smooth: bool) -> EditMesh {
     // point, face point, previous edge point.
     let mut faces = Vec::new();
     let mut materials = Vec::new();
+    let mut uv_corners: Vec<Vec<[f32; 2]>> = Vec::new();
     for (index, face) in mesh.faces.iter().enumerate() {
         for i in 0..face.len() {
             let vertex = face[i];
@@ -498,11 +570,58 @@ fn subdivide_with(mesh: &EditMesh, smooth: bool) -> EditMesh {
             ]);
             // Child quads inherit the parent face's slot.
             materials.push(mesh.face_material(index));
+            if !mesh.uv_corners.is_empty() {
+                // Corner UV, edge midpoints, face centroid:
+                // the same averaging the points get.
+                let corners = &mesh.uv_corners[index];
+                let at = |i: usize| corners[i % face.len()];
+                let mid = |a: [f32; 2], b: [f32; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                let center = [
+                    corners.iter().map(|c| c[0]).sum::<f32>() / corners.len() as f32,
+                    corners.iter().map(|c| c[1]).sum::<f32>() / corners.len() as f32,
+                ];
+                uv_corners.push(vec![
+                    at(i),
+                    mid(at(i), at(i + 1)),
+                    center,
+                    mid(at(i + face.len() - 1), at(i)),
+                ]);
+            }
         }
     }
+    let vertex_count = vertices.len();
     let mut result = EditMesh::new(vertices, faces);
     if !mesh.face_materials.is_empty() {
         result.face_materials = materials;
+    }
+    result.uv_corners = uv_corners;
+    if !mesh.vertex_colors.is_empty() {
+        // Originals keep theirs; edge/face points average.
+        let mut colors = vec![[1.0; 4]; vertex_count];
+        for (index, color) in mesh.vertex_colors.iter().enumerate() {
+            colors[index] = *color;
+        }
+        let avg = |list: &[[f32; 4]]| {
+            let mut out = [0.0; 4];
+            for color in list {
+                for c in 0..4 {
+                    out[c] += color[c] / list.len() as f32;
+                }
+            }
+            out
+        };
+        for &(a, b) in edge_faces.keys() {
+            colors[edge_point[&(a, b)] as usize] =
+                avg(&[mesh.vertex_color(a as usize), mesh.vertex_color(b as usize)]);
+        }
+        for (index, face) in mesh.faces.iter().enumerate() {
+            let list: Vec<[f32; 4]> = face
+                .iter()
+                .map(|&v| mesh.vertex_color(v as usize))
+                .collect();
+            colors[face_point_base as usize + index] = avg(&list);
+        }
+        result.vertex_colors = colors;
     }
     result
 }
@@ -553,6 +672,39 @@ fn solidify(mesh: &EditMesh, thickness: f32) -> EditMesh {
     let mut result = EditMesh::new(vertices, faces);
     if !mesh.face_materials.is_empty() {
         result.face_materials = materials;
+    }
+    if !mesh.vertex_colors.is_empty() {
+        result.vertex_colors = mesh
+            .vertex_colors
+            .iter()
+            .chain(mesh.vertex_colors.iter())
+            .copied()
+            .collect();
+    }
+    if !mesh.uv_corners.is_empty() {
+        // Offset shell keeps corners; reversed shell flips
+        // them; rim walls get a thin strip at the edge UVs.
+        let mut uvs: Vec<Vec<[f32; 2]>> = mesh.uv_corners.clone();
+        uvs.extend(
+            mesh.uv_corners
+                .iter()
+                .map(|corners| corners.iter().rev().copied().collect::<Vec<_>>()),
+        );
+        for (a, b) in mesh.boundary_edges() {
+            let find_uv = |vertex: u32| {
+                mesh.faces
+                    .iter()
+                    .enumerate()
+                    .find_map(|(face_index, face)| {
+                        face.iter()
+                            .position(|&v| v == vertex)
+                            .map(|corner| mesh.uv_corners[face_index][corner])
+                    })
+                    .unwrap_or([0.0, 0.0])
+            };
+            uvs.push(vec![find_uv(a), find_uv(b), find_uv(b), find_uv(a)]);
+        }
+        result.uv_corners = uvs;
     }
     result
 }

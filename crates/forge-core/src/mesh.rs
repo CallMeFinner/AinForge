@@ -24,6 +24,10 @@ pub struct MeshData {
     /// Material slot per triangle (`indices.len() / 3` entries),
     /// or empty when every triangle is slot 0.
     pub triangle_materials: Vec<u16>,
+    /// Linear RGBA vertex colors, parallel to `positions`, or
+    /// empty when unpainted (readers treat missing as white,
+    /// the neutral material multiplier).
+    pub colors: Vec<[f32; 4]>,
 }
 
 impl MeshData {
@@ -45,6 +49,11 @@ impl MeshData {
     }
 
     /// Material slot of one triangle, 0 when not recorded.
+    /// Vertex color of one vertex, white when unpainted.
+    pub fn color(&self, index: usize) -> [f32; 4] {
+        self.colors.get(index).copied().unwrap_or([1.0; 4])
+    }
+
     pub fn triangle_material(&self, triangle: usize) -> u16 {
         self.triangle_materials.get(triangle).copied().unwrap_or(0)
     }

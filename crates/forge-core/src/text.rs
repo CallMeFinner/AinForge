@@ -85,6 +85,33 @@ impl TextAlign {
     }
 }
 
+/// Which font builds the mesh (Phase 7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextFont {
+    /// The own stroke font: blocky prism letters, no font file.
+    #[default]
+    Stroke,
+    /// Bundled DejaVu Sans (TrueType outlines, filled and
+    /// extruded). Real letterforms, lowercase and accents;
+    /// bevel does not apply (the extrude is the solid).
+    DejaVu,
+}
+
+impl TextFont {
+    pub const ALL: [Self; 2] = [Self::Stroke, Self::DejaVu];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Stroke => "Stroke",
+            Self::DejaVu => "DejaVu Sans",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|font| font.label() == label)
+    }
+}
+
 /// A whole text object: body plus layout and extrusion settings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextData {
@@ -104,6 +131,8 @@ pub struct TextData {
     /// Baseline-to-baseline step as a multiple of `size`,
     /// `0.5..=3.0`.
     pub line_spacing: f32,
+    /// Font choice; `Stroke` for pre-Phase-7 files.
+    pub font: TextFont,
 }
 
 impl Default for TextData {
@@ -121,6 +150,7 @@ impl TextData {
             bevel: 0.0,
             align: TextAlign::Left,
             line_spacing: 1.25,
+            font: TextFont::Stroke,
         }
     }
 
@@ -180,6 +210,13 @@ impl TextData {
     /// per prism, with internal overlaps where strokes cross.
     /// Empty or whitespace-only text yields an empty mesh.
     pub fn evaluate_mesh(&self) -> EditMesh {
+        if self.font == TextFont::DejaVu {
+            if let Some(mesh) = self.evaluate_mesh_ttf() {
+                return mesh;
+            }
+            // Bundled font failed to parse/extrude: fall back
+            // to stroke letters rather than an empty object.
+        }
         let size = self.effective_size();
         let extrude = finite_or(self.extrude, 0.0).clamp(0.0, MAX_TEXT_EXTRUDE);
         let depth = if extrude > 0.0 {
@@ -235,6 +272,59 @@ impl TextData {
             }
         }
         EditMesh::new(vertices, faces)
+    }
+
+    /// DejaVu path: each line extruded by the TTF engine and
+    /// offset for alignment/line spacing, then merged. `size`
+    /// is cap height like the stroke font; DejaVu's cap height
+    /// is about 0.729 em, so the em size scales up by
+    /// `size / 0.729` to keep the same visual height when
+    /// switching fonts. `None` on any font error.
+    fn evaluate_mesh_ttf(&self) -> Option<EditMesh> {
+        use std::sync::OnceLock;
+        static FONT: OnceLock<Option<crate::font_ttf::TtfFont>> = OnceLock::new();
+        let font = FONT
+            .get_or_init(|| crate::font_ttf::TtfFont::bundled().ok())
+            .as_ref()?;
+        let size = self.effective_size();
+        let em = size / 0.729;
+        let extrude = finite_or(self.extrude, 0.0).clamp(0.0, MAX_TEXT_EXTRUDE);
+        let depth = if extrude > 0.0 {
+            extrude
+        } else {
+            MIN_TEXT_DEPTH
+        };
+        let line_spacing = finite_or(self.line_spacing, 1.25).clamp(0.5, 3.0);
+        let body: String = self.body.chars().take(MAX_TEXT_CHARS).collect();
+        let mut out = EditMesh::default();
+        for (line_index, line) in body.split('\n').enumerate() {
+            let line = line.trim_end_matches('\r');
+            if line.is_empty() {
+                continue;
+            }
+            let mesh = font
+                .extrude_text(line, em, depth, crate::font_ttf::DEFAULT_CURVE_SEGMENTS)
+                .ok()?;
+            let width = font.measure_em(line) * em;
+            let x_offset = match self.align {
+                TextAlign::Left => 0.0,
+                TextAlign::Center => -width * 0.5,
+                TextAlign::Right => -width,
+            };
+            let y_offset = -(line_index as f32) * line_spacing * size;
+            let base = out.vertices.len() as u32;
+            out.vertices.extend(
+                mesh.vertices
+                    .iter()
+                    .map(|v| *v + Vec3::new(x_offset, y_offset, 0.0)),
+            );
+            out.faces.extend(
+                mesh.faces
+                    .iter()
+                    .map(|face| face.iter().map(|v| v + base).collect::<Vec<_>>()),
+            );
+        }
+        Some(out)
     }
 
     fn effective_size(&self) -> f32 {

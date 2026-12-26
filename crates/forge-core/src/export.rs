@@ -134,6 +134,8 @@ fn exported_objects(scene: &Scene, frame: Option<f32>) -> Vec<ExportObject> {
                 || object.is_text()
                 || object.has_active_modifiers()
                 || object.has_deformation()
+                || object.has_geometry_nodes()
+                || object.has_paint_data()
             {
                 // Deformed (shape + skin + modifiers) at the
                 // export frame; OBJ/RBXMX and static GLB bake
@@ -189,7 +191,14 @@ fn sanitize(v: Vec3) -> Vec3 {
 
 /// Baked export geometry: positions, normals, UVs, indices,
 /// per-triangle material slots (all Y-up, world space).
-type BakedGeometry = (Vec<Vec3>, Vec<Vec3>, Vec<[f32; 2]>, Vec<u32>, Vec<u16>);
+type BakedGeometry = (
+    Vec<Vec3>,
+    Vec<Vec3>,
+    Vec<[f32; 2]>,
+    Vec<u32>,
+    Vec<u16>,
+    Vec<[f32; 4]>,
+);
 
 /// World-space, Y-up positions, normals, UVs, indices, and the
 /// material slot of each triangle for one object.
@@ -238,7 +247,17 @@ fn baked_geometry(object: &ExportObject) -> BakedGeometry {
             triangle.swap(1, 2);
         }
     }
-    (positions, normals, uvs, indices, triangle_slots)
+    // Vertex colors (Phase 7), sanitized to 0..=1; empty when
+    // the mesh is unpainted so exporters can omit COLOR_0.
+    let colors = if mesh.colors.len() == mesh.positions.len() && !mesh.colors.is_empty() {
+        mesh.colors
+            .iter()
+            .map(|color| color.map(|v| finite_or_zero(v).clamp(0.0, 1.0)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (positions, normals, uvs, indices, triangle_slots, colors)
 }
 
 /// Slot indices actually used by a triangle list, in order of
@@ -387,17 +406,32 @@ pub fn export_obj_at(scene: &Scene, frame: Option<f32>) -> String {
     }
     let mut offset: u32 = 1; // OBJ indices are 1-based and global
     for object in exported_objects(scene, frame) {
-        let (positions, normals, uvs, indices, triangle_slots) = baked_geometry(&object);
+        let (positions, normals, uvs, indices, triangle_slots, colors) = baked_geometry(&object);
         // Control characters would break the line-based format
         // (a newline in a name injects whole OBJ statements).
         out.push_str(&format!("o {}\n", clean_name(&object.name)));
-        for p in &positions {
-            out.push_str(&format!(
-                "v {} {} {}\n",
-                fmt_fixed(p.x),
-                fmt_fixed(p.y),
-                fmt_fixed(p.z)
-            ));
+        for (index, p) in positions.iter().enumerate() {
+            // Vertex colors ride as the common OBJ extension
+            // `v x y z r g b` when painted (alpha has no OBJ
+            // home and is dropped).
+            if let Some(color) = colors.get(index) {
+                out.push_str(&format!(
+                    "v {} {} {} {} {} {}\n",
+                    fmt_fixed(p.x),
+                    fmt_fixed(p.y),
+                    fmt_fixed(p.z),
+                    fmt_fixed(color[0]),
+                    fmt_fixed(color[1]),
+                    fmt_fixed(color[2])
+                ));
+            } else {
+                out.push_str(&format!(
+                    "v {} {} {}\n",
+                    fmt_fixed(p.x),
+                    fmt_fixed(p.y),
+                    fmt_fixed(p.z)
+                ));
+            }
         }
         for uv in &uvs {
             // OBJ vt origin is bottom-left; our UVs are glTF
@@ -593,7 +627,7 @@ impl GlbBuilder {
     /// `None` when the object has no faces: a zero-count
     /// accessor is invalid glTF.
     fn mesh_for(&mut self, scene: &Scene, object: &ExportObject) -> Option<usize> {
-        let (positions, normals, uvs, indices, triangle_slots) = baked_geometry(object);
+        let (positions, normals, uvs, indices, triangle_slots, colors) = baked_geometry(object);
         if indices.is_empty() {
             return None;
         }
@@ -627,6 +661,14 @@ impl GlbBuilder {
             Some((min, max)),
         );
         let normal_accessor = self.push_attribute(&normal_bytes, 5126, normals.len(), "VEC3", None);
+        // COLOR_0 only when painted (Phase 7): glTF multiplies
+        // it into base color, matching the viewport.
+        let color_accessor = if colors.len() == positions.len() && !colors.is_empty() {
+            let color_bytes = bytes_of(&colors.iter().flat_map(|color| *color).collect::<Vec<_>>());
+            Some(self.push_attribute(&color_bytes, 5126, colors.len(), "VEC4", None))
+        } else {
+            None
+        };
         // UVs only ship when a used slot material has a
         // texture; an unused TEXCOORD_0 is validator noise and
         // dead bytes in every untextured export.
@@ -721,6 +763,9 @@ impl GlbBuilder {
                 if let Some(uv_accessor) = uv_accessor {
                     attributes["TEXCOORD_0"] = serde_json::json!(uv_accessor);
                 }
+            }
+            if let Some(color_accessor) = color_accessor {
+                attributes["COLOR_0"] = serde_json::json!(color_accessor);
             }
             if let Some(joints) = joints_accessor {
                 attributes["JOINTS_0"] = serde_json::json!(joints);
@@ -961,6 +1006,31 @@ struct ExportSkin {
 /// A bound/shape mesh with active modifiers bakes its
 /// deformed shape at the first frame instead: modifier
 /// topology has no base-vertex correspondence to skin.
+/// Local transform that reproduces the constrained world
+/// matrix under the parent's constrained world (Phase 7:
+/// constraints bake into node TRS / sampled channels, since
+/// glTF has no constraint system). Shear drops, as node TRS
+/// always did here.
+fn constrained_local(
+    scene: &Scene,
+    object: &crate::scene::SceneObject,
+    frame: Option<f32>,
+) -> Transform {
+    let world = scene.world_matrix_at(object.id, frame);
+    let local = match object.parent {
+        Some(parent) if scene.get(parent).is_some() => {
+            let parent_world = scene.world_matrix_at(parent, frame);
+            if parent_world.determinant().abs() > 1e-12 {
+                parent_world.inverse() * world
+            } else {
+                world
+            }
+        }
+        _ => world,
+    };
+    Transform::from_matrix(local)
+}
+
 fn export_glb_hierarchy(scene: &Scene) -> Vec<u8> {
     let animation = &scene.animation;
     let animated = animation.has_keys();
@@ -977,7 +1047,11 @@ fn export_glb_hierarchy(scene: &Scene) -> Vec<u8> {
     let bound_armatures: HashSet<ObjectId> = scene
         .objects()
         .iter()
-        .filter(|object| scene.effectively_visible(object.id) && !object.has_active_modifiers())
+        .filter(|object| {
+            scene.effectively_visible(object.id)
+                && !object.has_active_modifiers()
+                && !object.has_geometry_nodes()
+        })
         .filter_map(|object| object.armature_binding.map(|binding| binding.armature))
         .collect();
     let visible: Vec<&crate::scene::SceneObject> = scene
@@ -995,9 +1069,13 @@ fn export_glb_hierarchy(scene: &Scene) -> Vec<u8> {
     let mut skinned_meshes: HashSet<ObjectId> = HashSet::new();
 
     for object in &visible {
-        let pose = match pose_frame {
-            Some(frame) => animation.evaluate(object.id, frame, object.transform),
-            None => object.transform,
+        let pose = if object.constraints.is_empty() {
+            match pose_frame {
+                Some(frame) => animation.evaluate(object.id, frame, object.transform),
+                None => object.transform,
+            }
+        } else {
+            constrained_local(scene, object, pose_frame)
         };
         let (translation, rotation, scale) = node_trs(&pose);
         let mut node = serde_json::json!({
@@ -1215,15 +1293,53 @@ fn export_glb_hierarchy(scene: &Scene) -> Vec<u8> {
                 "target": { "node": node, "path": path },
             }));
         };
+        // Constrained objects sample full TRS every frame
+        // (their motion may come from a target's keys).
+        for object in &visible {
+            if object.constraints.is_empty() || skinned_meshes.contains(&object.id) {
+                continue;
+            }
+            let Some(&node) = node_index.get(&object.id) else {
+                continue;
+            };
+            for (path, accessor_type, pick) in [
+                ("translation", "VEC3", 0usize),
+                ("rotation", "VEC4", 1usize),
+                ("scale", "VEC3", 2usize),
+            ] {
+                let mut values: Vec<f32> = Vec::with_capacity(frame_count * 4);
+                for i in 0..frame_count {
+                    let frame = animation.frame_start as f32 + i as f32;
+                    let pose = constrained_local(scene, object, Some(frame));
+                    let (translation, rotation, scale) = node_trs(&pose);
+                    match pick {
+                        0 => values.extend_from_slice(&translation),
+                        1 => values.extend_from_slice(&rotation),
+                        _ => values.extend_from_slice(&scale),
+                    }
+                }
+                add_channel(
+                    &mut builder,
+                    &mut samplers,
+                    &mut channels,
+                    node,
+                    path,
+                    accessor_type,
+                    values,
+                    frame_count,
+                );
+            }
+        }
         // Object TRS channels (skinned mesh nodes excluded:
-        // their motion rides the joint root).
+        // their motion rides the joint root; constrained
+        // objects already sampled above).
         for track in &animation.tracks {
             let (Some(&node), Some(object)) =
                 (node_index.get(&track.object), scene.get(track.object))
             else {
                 continue;
             };
-            if skinned_meshes.contains(&track.object) {
+            if skinned_meshes.contains(&track.object) || !object.constraints.is_empty() {
                 continue;
             }
             for channel in Channel::ALL {
@@ -1320,7 +1436,16 @@ fn export_glb_hierarchy(scene: &Scene) -> Vec<u8> {
             }
         }
         for (armature_id, bone_id, node) in bone_channel_targets {
-            if animation.bone_track(armature_id, bone_id).is_none() {
+            let ik_driven = scene
+                .get(armature_id)
+                .and_then(|o| o.armature.as_ref())
+                .is_some_and(|armature| {
+                    armature.bones.iter().any(|bone| {
+                        bone.ik.is_some_and(|ik| ik.target.is_some())
+                            && (bone.id == bone_id || bone.parent == Some(bone_id))
+                    })
+                });
+            if animation.bone_track(armature_id, bone_id).is_none() && !ik_driven {
                 continue;
             }
             let Some(armature) = scene
@@ -1355,7 +1480,10 @@ fn export_glb_hierarchy(scene: &Scene) -> Vec<u8> {
         }
         // Morph weight channels.
         for object in &visible {
-            if object.shape_keys.is_empty() || object.has_active_modifiers() {
+            if object.shape_keys.is_empty()
+                || object.has_active_modifiers()
+                || object.has_geometry_nodes()
+            {
                 continue;
             }
             let keyed = object
@@ -1458,7 +1586,7 @@ fn build_export_deformation(
     object: &crate::scene::SceneObject,
     pose_frame: Option<f32>,
 ) -> Option<(ExportDeformation, Mat4, Option<EditMesh>)> {
-    if !object.has_deformation() || object.has_active_modifiers() {
+    if !object.has_deformation() || object.has_active_modifiers() || object.has_geometry_nodes() {
         return None;
     }
     let base = object.base_mesh()?;

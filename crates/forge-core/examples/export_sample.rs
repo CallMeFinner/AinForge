@@ -11,9 +11,10 @@
 //! node too. `phase6.glb` carries a curve, a text object,
 //! and a checker node material (baked on export).
 
+use forge_core::paint::VertexColors;
 use forge_core::{
-    export_glb, export_obj, export_rbxmx, Axis, Channel, CurvePreset, Interpolation, MaterialId,
-    Modifier, NodeGraph, PrimitiveKind, Scene,
+    export_glb, export_obj, export_rbxmx, import_glb, Axis, Channel, CurvePreset, Interpolation,
+    MaterialId, Modifier, NodeGraph, PrimitiveKind, Scene,
 };
 use glam::Vec3;
 
@@ -113,6 +114,8 @@ fn main() {
         .len();
     let all: Vec<u32> = (0..count as u32).collect();
     rigged.assign_vertex_weights(cube, root_bone, "Bone", &all, 1.0);
+    rigged.get_mut(cube).unwrap().vertex_colors =
+        Some(VertexColors::new(count, [0.0, 1.0, 0.0, 1.0]));
     let key = rigged.add_shape_key(cube, "Stretch").unwrap();
     rigged.get_mut(cube).unwrap().shape_keys[key].deltas = vec![Vec3::new(0.0, 0.0, 0.5); count];
     rigged
@@ -137,7 +140,23 @@ fn main() {
     rigged
         .animation
         .insert_shape_key(cube, "Stretch", 25, 0.0, Interpolation::Linear);
-    std::fs::write(format!("{out}/rigged.glb"), export_glb(&rigged)).unwrap();
+    let rigged_glb = export_glb(&rigged);
+    std::fs::write(format!("{out}/rigged.glb"), &rigged_glb).unwrap();
+    // Phase 7 round-trip sample: import the painted rigged GLB,
+    // append it into a fresh scene, and export again so the
+    // validator checks COLOR_0, skin, morph, and sampled
+    // animation after import/append.
+    let imported = import_glb(&rigged_glb).expect("import rigged sample");
+    let mut roundtrip = Scene::starter();
+    let report = roundtrip
+        .append_imported(imported)
+        .expect("append rigged sample");
+    println!("phase7 append: {}", report.summary("rigged.glb"));
+    std::fs::write(
+        format!("{out}/phase7_roundtrip.glb"),
+        export_glb(&roundtrip),
+    )
+    .unwrap();
     println!("wrote sample.obj/.glb/.rbxmx, animated.glb and rigged.glb to {out}");
     // Phase 6 sample: curve + text evaluated geometry and a
     // node material baked to flat PBR values.
