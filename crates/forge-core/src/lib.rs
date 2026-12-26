@@ -49,7 +49,9 @@ pub use material_nodes::{
     NodeKind, SocketDefault, SocketSpec, SocketType, MAX_CONNECTIONS, MAX_NODES,
 };
 pub use mesh::{box_uv, primitive_mesh, wireframe_edges, MeshData};
-pub use modifiers::{evaluate as evaluate_modifiers, Axis, Modifier, ModifierKind};
+pub use modifiers::{
+    evaluate as evaluate_modifiers, simple_subdivide, Axis, Modifier, ModifierKind,
+};
 pub use project::{load_json, save_json};
 pub use rig::{
     normalize_all_weights, weight_color, Armature, ArmatureBinding, Bone, BoneId, ShapeKey,

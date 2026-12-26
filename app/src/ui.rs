@@ -544,6 +544,10 @@ pub struct Editor {
     /// Brush strength 0..=1 (slider).
     sculpt_strength: f32,
     sculpt_symmetry: SculptSymmetry,
+    /// Sculpt wireframe overlay toggle (strip). Default off:
+    /// sculpt reads as clay with smooth shading, not a dense
+    /// orange edge net over the surface.
+    sculpt_wire: bool,
     sculpt_drag: Option<SculptDrag>,
     sculpt_cursor: Option<SculptCursor>,
     // -- rigging + shape keys (Phase 5) ----------------------------
@@ -800,8 +804,9 @@ impl Editor {
             op_redo: None,
             sculpt_brush: SculptBrush::Draw,
             sculpt_radius: 0.55,
-            sculpt_strength: 0.5,
+            sculpt_strength: 0.35,
             sculpt_symmetry: SculptSymmetry::default(),
+            sculpt_wire: false,
             sculpt_drag: None,
             sculpt_cursor: None,
             rig_submode: RigSubMode::Bones,
@@ -2989,8 +2994,12 @@ impl Editor {
         };
     }
 
-    /// One tap from coarse cage to sculptable mesh: bake a
-    /// level-2 subdivision into the base mesh (undoable).
+    /// One tap from coarse cage to sculptable mesh: bake
+    /// shape-preserving simple subdivision into the base mesh
+    /// (undoable) until it holds at least 500 verts. Simple
+    /// subdivision keeps every point on the original surface,
+    /// so a cube stays a cube instead of Catmull-Clark
+    /// shrinking it toward a sphere.
     /// Refuses when shape keys/weights would be orphaned by
     /// the topology change, saying why instead of dropping them.
     fn make_sculptable(&mut self) {
@@ -3017,7 +3026,15 @@ impl Editor {
             .scene
             .get(id)
             .and_then(|o| o.edited_mesh.clone())
-            .map(|base| forge_core::evaluate_modifiers(&base, &[Modifier::subdivide(2)]));
+            .map(|base| {
+                let mut mesh = base;
+                let mut levels = 0;
+                while mesh.vertices.len() < 500 && levels < 4 {
+                    mesh = forge_core::simple_subdivide(&mesh, 1)?;
+                    levels += 1;
+                }
+                Ok::<_, forge_core::EditError>(mesh)
+            });
         match result {
             Some(Ok(mesh)) => {
                 let after = mesh.vertices.len();
@@ -3026,8 +3043,9 @@ impl Editor {
                 }
                 self.record("Make sculptable", before);
                 self.revision += 1;
-                self.status =
-                    format!("Sculptable — {before_count} → {after} verts. Drag to sculpt");
+                self.status = format!(
+                    "Sculptable — {before_count} → {after} verts, shape kept. Drag to sculpt"
+                );
             }
             Some(Err(error)) => {
                 self.scene = before;
@@ -3199,7 +3217,7 @@ impl Editor {
     /// Finger move during a stroke. The dab center chases the
     /// ray hit with damping (the brush lags the finger a
     /// little, which smooths hand jitter), and dabs are laid
-    /// every quarter-radius along the chased path, so stroke
+    /// every 0.15-radius along the chased path, so stroke
     /// strength depends on distance travelled, not on how
     /// many touch events the phone sent.
     pub fn sculpt_drag_to(&mut self, pos: Pos2) {
@@ -3215,7 +3233,7 @@ impl Editor {
             }
             return;
         };
-        let spacing = (self.sculpt_radius * 0.25).max(0.01);
+        let spacing = (self.sculpt_radius * 0.15).max(0.01);
         let (centers, normal) = {
             let Some(drag) = &mut self.sculpt_drag else {
                 return;
@@ -3227,8 +3245,8 @@ impl Editor {
                 drag.started = true;
                 (vec![hit.point], hit.normal)
             } else {
-                drag.damped += (hit.point - drag.damped) * 0.45;
-                let blended = drag.damped_normal + (hit.normal - drag.damped_normal) * 0.45;
+                drag.damped += (hit.point - drag.damped) * 0.35;
+                let blended = drag.damped_normal + (hit.normal - drag.damped_normal) * 0.35;
                 if blended.length() > 1e-4 {
                     drag.damped_normal = blended.normalize();
                 }
@@ -4013,6 +4031,7 @@ impl Editor {
                     kind,
                     model,
                     selected: self.scene.selected == Some(id),
+                    outline: self.scene.selected == Some(id),
                     mesh: None,
                     local_center: Vec3::ZERO,
                     half_extents: kind
@@ -4066,6 +4085,11 @@ impl Editor {
                 kind,
                 model,
                 selected: self.scene.selected == Some(id),
+                // Sculpt cage: clay surface, no edge net unless
+                // the strip Wire toggle is on. Edit keeps its
+                // overlay; Object keeps the feature outline.
+                outline: self.scene.selected == Some(id)
+                    && !(cage && self.mode == Mode::Sculpt && !self.sculpt_wire),
                 mesh,
                 local_center,
                 half_extents,
@@ -4262,7 +4286,7 @@ impl Editor {
             revision: self.revision,
             edit_cage: cage,
             key: buffer_key,
-            data: Arc::new(mesh.to_mesh_data()),
+            data: Arc::new(mesh.to_mesh_data_smooth_by_angle(50.0)),
             edges: Arc::new(edges),
             edge_indices,
             topology_hash,
@@ -6986,7 +7010,7 @@ fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
     let animation = editor.scene.animation.clone();
     let (start, end) = (animation.frame_start, animation.frame_end);
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
         // Row 1: transport + scrub + range + fps.
         ui.horizontal(|ui| {
             ui.add_space(4.0);
@@ -7145,8 +7169,8 @@ fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                             for key_frame in key_frames {
                                 if button(
                                     ui,
-                                    &format!("◆ {key_frame}"),
-                                    72.0,
+                                    &format!("F {key_frame}"),
+                                    84.0,
                                     true,
                                     key_frame == frame,
                                 )
@@ -7308,6 +7332,17 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                             };
                         }
                         ui.add_space(2.0);
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    if button(ui, "Wire", 72.0, true, editor.sculpt_wire).clicked() {
+                        editor.sculpt_wire = !editor.sculpt_wire;
+                        editor.status = if editor.sculpt_wire {
+                            "Sculpt wireframe on".to_string()
+                        } else {
+                            "Sculpt clay shading — wireframe off".to_string()
+                        };
                     }
                     ui.add_space(8.0);
                     ui.separator();
@@ -10441,13 +10476,19 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
         let color = if active {
             ORANGE
         } else if editor.active_tool() == Tool::Rotate && active_axis.is_some() {
-            AXIS_COLORS[axis].gamma_multiply(0.35)
+            AXIS_COLORS[axis].gamma_multiply(0.22)
         } else if editor.active_tool() == Tool::Rotate {
-            AXIS_COLORS[axis].gamma_multiply(0.8)
+            AXIS_COLORS[axis].gamma_multiply(0.55)
         } else {
             AXIS_COLORS[axis]
         };
-        let width = if active { 5.5 } else { 3.5 };
+        let width = if active {
+            5.5
+        } else if editor.active_tool() == Tool::Rotate {
+            2.5
+        } else {
+            3.5
+        };
         match editor.active_tool() {
             Tool::Rotate => {
                 if geom.rings[axis].len() > 1 {
@@ -11106,7 +11147,7 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
-                ui.set_width(292.0);
+                ui.set_width(340.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("{verb} {}", AXIS_NAMES[axis]))
@@ -11131,7 +11172,7 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
                             .range(range.clone()),
                     );
                     let slider_response = ui.add_sized(
-                        [188.0, 48.0],
+                        [236.0, 48.0],
                         egui::Slider::new(&mut shown, range).show_value(false),
                     );
                     changed = value_response.changed() || slider_response.changed();
@@ -11185,7 +11226,7 @@ fn op_redo_panel(ctx: &egui::Context, editor: &mut Editor) {
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
-                ui.set_width(292.0);
+                ui.set_width(340.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(format!("{} · {param}", kind.label()))
@@ -11210,7 +11251,7 @@ fn op_redo_panel(ctx: &egui::Context, editor: &mut Editor) {
                             .range(range.clone()),
                     );
                     let slider_response = ui.add_sized(
-                        [188.0, 48.0],
+                        [236.0, 48.0],
                         egui::Slider::new(&mut shown, range).show_value(false),
                     );
                     changed = value_response.changed() || slider_response.changed();
@@ -12266,6 +12307,11 @@ mod tests {
         let cube = &frame.objects[0];
         assert!(cube.mesh.is_some(), "base cage draws dynamic");
         assert!(cube.overlay.is_none(), "no selection overlay in sculpt");
+        assert!(!cube.outline, "clay shading: no dense edge net in sculpt");
+        editor.sculpt_wire = true;
+        let frame = editor.frame_scene();
+        assert!(frame.objects[0].outline, "Wire toggle brings edges back");
+        editor.sculpt_wire = false;
         let ghost = cube.ghost.as_ref().expect("modifier ghost behind cage");
         assert!(!ghost.edges.is_empty(), "ghost has evaluated edges");
         // Edit <-> Sculpt keeps the converted cage.

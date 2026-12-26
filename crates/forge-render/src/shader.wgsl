@@ -393,6 +393,9 @@ fn shade_ground(in: VertexOut, front: bool) -> vec4<f32> {
             * lv.w * shadow * base * n_dot_l;
     }
     let radius = length(in.world.xy);
+    // Subtle studio gradient: a soft lift under the model
+    // falling to the background, never a flat black void.
+    color += base * 0.55 * (1.0 - smoothstep(0.0, 9.0, radius));
     let horizon = smoothstep(8.0, 17.0, radius);
     return vec4<f32>(mix(tonemap(color), BACKGROUND_LINEAR, horizon), 1.0);
 }
@@ -453,10 +456,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // or once a pixel spans 0.38 world units (lines
             // under ~2.6 px apart), so the mid-ground reads as
             // clean floor instead of a dense mesh.
-            fade = 0.5 * (1.0 - smoothstep(3.5, 9.0, dist))
-                * clamp((0.38 - density) / 0.28, 0.0, 1.0);
+            fade = 0.38 * (1.0 - smoothstep(2.5, 7.0, dist))
+                * clamp((0.30 - density) / 0.22, 0.0, 1.0);
         } else if (in.grid_kind < 2.5) {
-            fade = 0.8 * (1.0 - smoothstep(8.0, 16.0, dist))
+            fade = 0.65 * (1.0 - smoothstep(6.0, 13.0, dist))
                 * clamp((1.1 - density) / 0.8, 0.0, 1.0);
         } else {
             fade = 1.0 - smoothstep(11.0, 18.0, dist);

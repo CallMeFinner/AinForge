@@ -573,6 +573,54 @@ impl EditMesh {
         mesh
     }
 
+    /// Render geometry with smooth-by-angle normals: each
+    /// face corner averages the normals of incident faces
+    /// within `angle_degrees` of its own face. Coplanar and
+    /// gently curved regions shade smooth (no triangulation
+    /// diagonal seam across a quad, clay-like sculpt surface),
+    /// while sharp edges (cube corners at 90°) stay crisp.
+    /// Corner order matches [`Self::to_mesh_data`], so
+    /// per-corner data (weight colors) lines up either way.
+    /// Export keeps the flat version; this is viewport/render.
+    pub fn to_mesh_data_smooth_by_angle(&self, angle_degrees: f32) -> MeshData {
+        let face_normals: Vec<Vec3> = (0..self.faces.len()).map(|f| self.face_normal(f)).collect();
+        let mut incident: Vec<Vec<usize>> = vec![Vec::new(); self.vertices.len()];
+        for (index, face) in self.faces.iter().enumerate() {
+            for &vertex in face {
+                incident[vertex as usize].push(index);
+            }
+        }
+        let cos_limit = angle_degrees.to_radians().cos();
+        let mut mesh = MeshData::default();
+        for (index, face) in self.faces.iter().enumerate() {
+            let face_normal = face_normals[index];
+            let base = mesh.positions.len() as u32;
+            for &vertex in face {
+                let position = self.vertices[vertex as usize];
+                let mut normal = Vec3::ZERO;
+                for &other in &incident[vertex as usize] {
+                    if face_normals[other].dot(face_normal) >= cos_limit {
+                        normal += face_normals[other];
+                    }
+                }
+                let normal = if normal.length_squared() > 1e-12 {
+                    normal.normalize()
+                } else {
+                    face_normal
+                };
+                mesh.positions.push(position);
+                mesh.normals.push(normal);
+                mesh.uvs.push(box_uv(position, face_normal));
+            }
+            for i in 1..face.len() as u32 - 1 {
+                mesh.indices
+                    .extend_from_slice(&[base, base + i, base + i + 1]);
+                mesh.triangle_materials.push(self.face_material(index));
+            }
+        }
+        mesh
+    }
+
     fn check_vertices(&self, selection: &[u32]) -> Result<BTreeSet<u32>, EditError> {
         if selection.is_empty() {
             return Err(EditError::EmptySelection);
@@ -2283,6 +2331,37 @@ mod tests {
             let geometric = (b - a).cross(c - a);
             assert!(geometric.dot(data.normals[triangle[0] as usize]) > 0.0);
         }
+    }
+
+    #[test]
+    fn smooth_by_angle_keeps_cube_corners_crisp() {
+        let data = cube().to_mesh_data_smooth_by_angle(50.0);
+        assert_eq!(data.positions.len(), 24);
+        // Every corner normal is exactly its face axis: the
+        // 90-degree edges never blend, so no diagonal seam and
+        // no rounded-cube shading.
+        for normal in &data.normals {
+            assert!(
+                (normal.abs().element_sum() - 1.0).abs() < 1e-6,
+                "corner normal {normal} blended across a sharp edge"
+            );
+        }
+        // Two coplanar quads sharing an edge: the shared
+        // corners get the identical smooth normal, so the
+        // quad diagonal cannot shade as a seam.
+        let plane = EditMesh::new(
+            vec![
+                Vec3::new(-1.0, -1.0, 0.0),
+                Vec3::new(0.0, -1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(-1.0, 1.0, 0.0),
+                Vec3::new(1.0, -1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            ],
+            vec![vec![0, 1, 2, 3], vec![1, 4, 5, 2]],
+        );
+        let data = plane.to_mesh_data_smooth_by_angle(50.0);
+        assert!(data.normals.iter().all(|n| *n == Vec3::Z));
     }
 
     #[test]

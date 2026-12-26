@@ -339,7 +339,36 @@ fn array(mesh: &EditMesh, count: u32, offset: Vec3) -> EditMesh {
 /// n-gons subdivide too (a triangle becomes 3 quads). Like
 /// the reference editor's, this smooths and slightly shrinks the shape; it is
 /// not a shape-preserving split.
+/// Shape-preserving simple subdivision: same quad-per-corner
+/// topology as Catmull-Clark, but every new point lies exactly
+/// on the original surface (original vertices stay, edge points
+/// are midpoints, face points are centroids). A cube stays a
+/// cube — bounds, volume, and face planarity are preserved and
+/// sharp edges stay sharp — it only gains density. This is
+/// what Make Sculptable bakes; the Subdivide modifier keeps
+/// the smoothing Catmull-Clark scheme.
+pub fn simple_subdivide(mesh: &EditMesh, levels: u8) -> Result<EditMesh, EditError> {
+    mesh.validate()?;
+    let mut result = mesh.clone();
+    for _ in 0..levels {
+        result = subdivide_with(&result, false);
+        if result.vertices.len() > MAX_EVALUATED_VERTICES {
+            return Err(EditError::Unsupported(format!(
+                "simple subdivision past {MAX_EVALUATED_VERTICES} vertices"
+            )));
+        }
+        result.validate()?;
+    }
+    Ok(result)
+}
+
 fn subdivide(mesh: &EditMesh) -> EditMesh {
+    subdivide_with(mesh, true)
+}
+
+/// `smooth` selects Catmull-Clark point placement; without it
+/// points stay on the original surface (simple subdivision).
+fn subdivide_with(mesh: &EditMesh, smooth: bool) -> EditMesh {
     let face_points: Vec<Vec3> = (0..mesh.faces.len())
         .map(|face| mesh.face_centroid(face))
         .collect();
@@ -376,7 +405,9 @@ fn subdivide(mesh: &EditMesh) -> EditMesh {
     }
     for (index, &vertex) in mesh.vertices.iter().enumerate() {
         let boundary = &boundary_neighbours[index];
-        let point = if boundary.len() == 2 {
+        let point = if !smooth {
+            vertex
+        } else if boundary.len() == 2 {
             (vertex * 6.0
                 + mesh.vertices[boundary[0] as usize]
                 + mesh.vertices[boundary[1] as usize])
@@ -396,7 +427,7 @@ fn subdivide(mesh: &EditMesh) -> EditMesh {
     // Edge points, then face points.
     let mut edge_point: HashMap<(u32, u32), u32> = HashMap::new();
     for (&(a, b), faces) in &edge_faces {
-        let point = if faces.len() == 1 {
+        let point = if !smooth || faces.len() == 1 {
             (mesh.vertices[a as usize] + mesh.vertices[b as usize]) * 0.5
         } else {
             let mut sum = mesh.vertices[a as usize] + mesh.vertices[b as usize];
@@ -587,6 +618,55 @@ mod tests {
         assert_eq!(level2.vertices.len(), 98);
         assert_eq!(level2.faces.len(), 96);
         assert!(level2.is_closed_manifold());
+    }
+
+    #[test]
+    fn simple_subdivide_cube_keeps_shape() {
+        // Make Sculptable density: 4 levels, cube stays a cube.
+        let result = simple_subdivide(&cube(), 4).expect("simple subdivide");
+        assert_eq!(result.vertices.len(), 1538);
+        assert_eq!(result.faces.len(), 1536);
+        assert!(result.is_closed_manifold());
+        let (min, max) = result.bounds().unwrap();
+        assert_eq!(min, Vec3::splat(-1.0), "bounds preserved");
+        assert_eq!(max, Vec3::splat(1.0), "bounds preserved");
+        // f64 accumulation: 1536 f32 face terms drift past 1e-4.
+        let exact_volume: f64 = result
+            .triangulate()
+            .iter()
+            .map(|&[a, b, c]| {
+                let (a, b, c) = (
+                    result.vertices[a as usize].as_dvec3(),
+                    result.vertices[b as usize].as_dvec3(),
+                    result.vertices[c as usize].as_dvec3(),
+                );
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum();
+        assert!((exact_volume - 8.0).abs() < 1e-6, "volume {exact_volume}");
+        // Every vertex on the original cube surface and every
+        // face planar (all four corners share one axis plane).
+        for vertex in &result.vertices {
+            assert!(
+                (vertex.abs().max_element() - 1.0).abs() < 1e-6,
+                "vertex {vertex} off the cube surface"
+            );
+        }
+        for face in &result.faces {
+            let corners: Vec<Vec3> = face.iter().map(|&i| result.vertices[i as usize]).collect();
+            let planar = (0..3).any(|axis| {
+                corners
+                    .iter()
+                    .all(|c| (c[axis] - corners[0][axis]).abs() < 1e-6)
+            });
+            assert!(planar, "face {face:?} not planar");
+        }
+        // Material slots carry over like Catmull-Clark.
+        let mut slotted = cube();
+        slotted.face_materials = vec![0, 1, 0, 1, 0, 1];
+        let result = simple_subdivide(&slotted, 1).expect("slotted");
+        assert_eq!(result.face_materials.len(), result.faces.len());
+        assert!(result.face_materials.contains(&1));
     }
 
     #[test]

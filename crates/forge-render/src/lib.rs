@@ -107,6 +107,11 @@ pub struct DrawObject {
     pub kind: Option<PrimitiveKind>,
     pub model: Mat4,
     pub selected: bool,
+    /// Draw the orange edge outline. Separate from `selected`:
+    /// sculpt mode selects the mesh but must not paint its
+    /// thousands of true edges over the clay surface — the
+    /// app turns this off there unless its Wire toggle is on.
+    pub outline: bool,
     pub mesh: Option<DynamicMesh>,
     pub local_center: Vec3,
     pub half_extents: Vec3,
@@ -1622,7 +1627,7 @@ impl Renderer {
         // graphite, not gray.
         let ground_material = RenderMaterial {
             id: MaterialId(u32::MAX),
-            base_color: [0.018, 0.020, 0.024, 1.0],
+            base_color: [0.030, 0.033, 0.040, 1.0],
             metallic: 0.0,
             roughness: 0.95,
             emissive: [0.0; 3],
@@ -1767,7 +1772,7 @@ impl Renderer {
             // so visible edges stay solid (see shader.wgsl).
             // Forge orange. In edit mode the overlay replaces
             // the outline: the whole cage is already outlined.
-            if object.selected && object.overlay.is_none() {
+            if object.outline && object.overlay.is_none() {
                 assignment.outline = push_slot(
                     &mut staging,
                     object.model,
@@ -1778,10 +1783,12 @@ impl Renderer {
                 );
             }
 
-            // Blob contact shadow only when no shadow-casting
-            // light renders; with real shadow maps the stain
-            // would double-darken the floor.
-            if solid && shadow_count == 0 {
+            // Blob contact shadow grounds the object even
+            // when the real shadow falls elsewhere (sun angle,
+            // floating pose): full strength with no shadow
+            // maps, a subtle contact stain under them so the
+            // floor under the model never reads as black void.
+            if solid {
                 let bounds_model = object.model * Mat4::from_translation(object.local_center);
                 if let Some(blob) = blob_shadow(bounds_model, object.half_extents) {
                     let shadow_model = Mat4::from_scale_rotation_translation(
@@ -1792,7 +1799,16 @@ impl Renderer {
                     assignment.shadow = push_slot(
                         &mut staging,
                         shadow_model,
-                        [0.0, 0.0, 0.0, blob.alpha],
+                        [
+                            0.0,
+                            0.0,
+                            0.0,
+                            if shadow_count == 0 {
+                                blob.alpha
+                            } else {
+                                blob.alpha * 0.45
+                            },
+                        ],
                         [0.0, 1.0, 0.0, 1.0],
                         0.0,
                         None,
@@ -2034,7 +2050,7 @@ impl Renderer {
             pass.draw(0..self.grid_vertex_count, 0..1);
         }
 
-        // Blob shadows (only assigned when no shadow light).
+        // Blob contact shadows over ground + grid.
         let plane = &self.primitives[kind_index(PrimitiveKind::Plane)];
         for assignment in &assignments {
             if assignment.shadow != u32::MAX {
@@ -2863,8 +2879,8 @@ fn grid_lines() -> Vec<Vertex> {
     // not a pattern competing with it. The shader fades minor
     // lines further with distance/screen density and caps
     // their alpha at half (see shader.wgsl grid fade).
-    let minor = [0.055, 0.06, 0.075];
-    let major = [0.14, 0.155, 0.185];
+    let minor = [0.038, 0.042, 0.052];
+    let major = [0.10, 0.11, 0.135];
     let mut verts = Vec::new();
     let mut push = |a: Vec3, b: Vec3, color: [f32; 3], kind: f32| {
         for p in [a, b] {
@@ -3126,6 +3142,7 @@ mod tests {
             kind: Some(PrimitiveKind::Cube),
             model,
             selected: false,
+            outline: false,
             mesh: None,
             local_center: Vec3::ZERO,
             half_extents: Vec3::ONE,
