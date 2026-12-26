@@ -1,20 +1,27 @@
-//! Scene objects: primitives, lights, and the camera fixture,
-//! plus the scene-level material library.
+//! Scene objects: primitives, lights, and camera objects,
+//! plus the scene-level material library and the keyframe
+//! animation (see [`crate::animation`]).
 //!
 //! Z is up everywhere in forge-core. An object's `transform` is
 //! local to its parent; world transforms compose up the parent
-//! chain. Meshes and lights can be parented under meshes (a
-//! lamp bolted to a moving object); only meshes can have
-//! children, and the camera fixture always sits at the root.
+//! chain. Meshes, lights, and cameras can be parented under
+//! meshes (a lamp or camera bolted to a moving object); only
+//! meshes can have children. A scene may hold several cameras
+//! (or none — render then falls back to the viewport camera).
 
 use std::collections::{HashMap, HashSet};
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
-use crate::camera::{ray_aabb, Ray};
+use crate::animation::Animation;
+use crate::camera::{ray_aabb, CameraSettings, Ray};
 use crate::edit_mesh::{EditError, EditMesh};
 use crate::material::{Light, LightKind, Material, MaterialId};
 use crate::modifiers::{evaluate, Modifier};
+use crate::rig::{
+    normalize_all_weights, normalize_influences, Armature, ArmatureBinding, BoneId, ShapeKey,
+    VertexGroup, MAX_DEFORM_VERTICES, MAX_SHAPE_KEYS, MAX_VERTEX_GROUPS,
+};
 
 /// Most material slots one object may hold. Face material
 /// indices are `u16`, so this is a UI sanity cap, not a format
@@ -80,6 +87,7 @@ pub enum ObjectKind {
     Mesh(PrimitiveKind),
     Camera,
     Light(LightKind),
+    Armature,
 }
 
 /// Local transform. Rotation is Euler XYZ in degrees because that
@@ -158,6 +166,20 @@ pub struct SceneObject {
     /// Light parameters, present exactly when `kind` is
     /// [`ObjectKind::Light`].
     pub light: Option<Light>,
+    /// Lens settings, present exactly when `kind` is
+    /// [`ObjectKind::Camera`].
+    pub camera: Option<CameraSettings>,
+    /// Bones, present exactly when `kind` is
+    /// [`ObjectKind::Armature`] (Phase 5).
+    pub armature: Option<Armature>,
+    /// Shape keys (meshes only, Phase 5). Basis is the base
+    /// mesh; each key stores deltas parallel to its vertices.
+    pub shape_keys: Vec<ShapeKey>,
+    /// Vertex groups (meshes only, Phase 5), weights parallel
+    /// to base vertices.
+    pub vertex_groups: Vec<VertexGroup>,
+    /// Armature binding (meshes only, Phase 5).
+    pub armature_binding: Option<ArmatureBinding>,
 }
 
 impl SceneObject {
@@ -165,8 +187,22 @@ impl SceneObject {
         matches!(self.kind, ObjectKind::Mesh(_))
     }
 
+    pub fn is_camera(&self) -> bool {
+        matches!(self.kind, ObjectKind::Camera)
+    }
+
     pub fn is_light(&self) -> bool {
         matches!(self.kind, ObjectKind::Light(_))
+    }
+
+    pub fn is_armature(&self) -> bool {
+        matches!(self.kind, ObjectKind::Armature)
+    }
+
+    /// True when shape keys or an armature binding can deform
+    /// this mesh (viewport must evaluate, not share buffers).
+    pub fn has_deformation(&self) -> bool {
+        self.is_mesh() && (!self.shape_keys.is_empty() || self.armature_binding.is_some())
     }
 
     pub fn light_kind(&self) -> Option<LightKind> {
@@ -288,6 +324,10 @@ pub struct Scene {
     /// refuses to remove the last material, and project load
     /// migrates pre-material files by creating the default.
     materials: Vec<Material>,
+    /// Keyframe animation: timeline range, fps, per-object
+    /// tracks. Part of the scene so undo snapshots and project
+    /// files carry it with everything else.
+    pub animation: Animation,
     pub selected: Option<ObjectId>,
     next_id: u32,
     next_material_id: u32,
@@ -301,6 +341,36 @@ pub struct Scene {
 pub(crate) fn sun_transform(location: Vec3) -> Transform {
     let z_axis = Vec3::new(0.45, -0.35, 0.82).normalize();
     let x_axis = Vec3::Y.cross(z_axis).normalize();
+    let y_axis = z_axis.cross(x_axis);
+    let matrix = Mat4::from_cols(
+        x_axis.extend(0.0),
+        y_axis.extend(0.0),
+        z_axis.extend(0.0),
+        location.extend(1.0),
+    );
+    Transform::from_matrix(matrix)
+}
+
+/// Transform for a camera at `location` aimed at `target`,
+/// local -Z forward and local +Y as close to world Z as the
+/// aim allows (the desktop-editor camera convention). Used for
+/// the starter camera, Add Camera, and migrating pre-Phase-4
+/// projects whose camera rotation meant nothing.
+pub fn camera_transform_at(location: Vec3, target: Vec3) -> Transform {
+    let forward = (target - location).normalize_or_zero();
+    let forward = if forward == Vec3::ZERO {
+        Vec3::Y
+    } else {
+        forward
+    };
+    // Local axes: +X right, +Y up, +Z back toward the viewer.
+    let z_axis = -forward;
+    let x_axis = Vec3::Z.cross(z_axis).normalize_or_zero();
+    let x_axis = if x_axis == Vec3::ZERO {
+        Vec3::X
+    } else {
+        x_axis
+    };
     let y_axis = z_axis.cross(x_axis);
     let matrix = Mat4::from_cols(
         x_axis.extend(0.0),
@@ -334,18 +404,28 @@ impl Scene {
                 modifiers: Vec::new(),
                 material_slots: vec![MaterialId(0)],
                 light: None,
+                camera: None,
+                armature: None,
+                shape_keys: Vec::new(),
+                vertex_groups: Vec::new(),
+                armature_binding: None,
             },
             SceneObject {
                 id: ObjectId(1),
                 name: "Camera".to_string(),
                 kind: ObjectKind::Camera,
-                transform: Transform::at(Vec3::new(7.0, -7.0, 5.0)),
+                transform: camera_transform_at(Vec3::new(7.0, -7.0, 5.0), Vec3::new(0.0, 0.0, 1.0)),
                 visible: true,
                 parent: None,
                 edited_mesh: None,
                 modifiers: Vec::new(),
                 material_slots: Vec::new(),
                 light: None,
+                camera: Some(CameraSettings::default()),
+                armature: None,
+                shape_keys: Vec::new(),
+                vertex_groups: Vec::new(),
+                armature_binding: None,
             },
             SceneObject {
                 id: ObjectId(2),
@@ -358,10 +438,16 @@ impl Scene {
                 modifiers: Vec::new(),
                 material_slots: Vec::new(),
                 light: Some(Light::default_for(LightKind::Sun)),
+                camera: None,
+                armature: None,
+                shape_keys: Vec::new(),
+                vertex_groups: Vec::new(),
+                armature_binding: None,
             },
         ];
         Self {
             selected: Some(ObjectId(0)),
+            animation: Animation::default(),
             objects,
             materials: vec![Material::default_gray(MaterialId(0))],
             next_id: 3,
@@ -375,6 +461,7 @@ impl Scene {
     pub fn from_parts(
         objects: Vec<SceneObject>,
         materials: Vec<Material>,
+        animation: Animation,
         selected: Option<ObjectId>,
         next_id: u32,
         next_material_id: u32,
@@ -392,6 +479,7 @@ impl Scene {
         Self {
             objects,
             materials,
+            animation,
             selected,
             next_id: next_id.max(floor),
             next_material_id: next_material_id.max(material_floor),
@@ -563,6 +651,10 @@ impl Scene {
         &self.objects
     }
 
+    pub fn objects_mut(&mut self) -> &mut [SceneObject] {
+        &mut self.objects
+    }
+
     pub fn get(&self, id: ObjectId) -> Option<&SceneObject> {
         self.objects.iter().find(|o| o.id == id)
     }
@@ -579,6 +671,28 @@ impl Scene {
     /// renderer's light cap are the caller's concern.
     pub fn lights(&self) -> impl Iterator<Item = &SceneObject> {
         self.objects.iter().filter(|o| o.is_light())
+    }
+
+    /// Every camera object, in scene order. The first visible
+    /// one is the render camera when none is selected.
+    pub fn cameras(&self) -> impl Iterator<Item = &SceneObject> {
+        self.objects.iter().filter(|o| o.is_camera())
+    }
+
+    /// The camera a render should use: the selected camera if
+    /// one is selected, else the first effectively-visible
+    /// camera, else `None` (the caller uses the viewport
+    /// camera). Selection wins even when hidden — the user
+    /// pointed at that camera on purpose.
+    pub fn render_camera(&self) -> Option<ObjectId> {
+        if let Some(object) = self.selected_object() {
+            if object.is_camera() {
+                return Some(object.id);
+            }
+        }
+        self.cameras()
+            .find(|object| self.effectively_visible(object.id))
+            .map(|object| object.id)
     }
 
     /// World rotation as a quaternion, composing the parent
@@ -611,12 +725,49 @@ impl Scene {
     /// direction is local -Z rotated into world space, like
     /// desktop editors. `None` for non-lights and missing objects.
     pub fn light_world(&self, id: ObjectId) -> Option<(Vec3, Vec3)> {
+        self.light_world_at(id, None)
+    }
+
+    /// [`Scene::light_world`] evaluated at an animation frame,
+    /// so a keyed light actually moves its light in playback.
+    pub fn light_world_at(&self, id: ObjectId, frame: Option<f32>) -> Option<(Vec3, Vec3)> {
         let object = self.get(id)?;
         if !object.is_light() {
             return None;
         }
-        let direction = (self.world_rotation(id) * Vec3::NEG_Z).normalize_or_zero();
-        Some((self.world_location(id), direction))
+        let rotation = match frame {
+            Some(frame) => {
+                // World rotation from the evaluated chain:
+                // compose each ancestor's evaluated rotation.
+                let mut chain = Vec::new();
+                let mut seen = HashSet::new();
+                let mut current = Some(id);
+                while let Some(current_id) = current {
+                    if !seen.insert(current_id) {
+                        break;
+                    }
+                    match self.get(current_id) {
+                        Some(object) => {
+                            chain.push(
+                                self.animation
+                                    .evaluate(current_id, frame, object.transform)
+                                    .rotation_quat(),
+                            );
+                            current = object.parent;
+                        }
+                        None => break,
+                    }
+                }
+                let mut rotation = Quat::IDENTITY;
+                for quat in chain.iter().rev() {
+                    rotation *= *quat;
+                }
+                rotation
+            }
+            None => self.world_rotation(id),
+        };
+        let direction = (rotation * Vec3::NEG_Z).normalize_or_zero();
+        Some((self.world_location_at(id, frame), direction))
     }
 
     fn fresh_id(&mut self) -> ObjectId {
@@ -661,6 +812,11 @@ impl Scene {
             modifiers: Vec::new(),
             material_slots: vec![material],
             light: None,
+            camera: None,
+            armature: None,
+            shape_keys: Vec::new(),
+            vertex_groups: Vec::new(),
+            armature_binding: None,
         });
         self.selected = Some(id);
         id
@@ -688,9 +844,74 @@ impl Scene {
             modifiers: Vec::new(),
             material_slots: Vec::new(),
             light: Some(Light::default_for(kind)),
+            camera: None,
+            armature: None,
+            shape_keys: Vec::new(),
+            vertex_groups: Vec::new(),
+            armature_binding: None,
         });
         self.selected = Some(id);
         id
+    }
+
+    /// Add a camera aimed at the grid center from the starter
+    /// viewpoint, selected. Extra cameras step sideways so they
+    /// do not stack invisibly inside the first one.
+    pub fn add_camera(&mut self) -> ObjectId {
+        let id = self.fresh_id();
+        let name = self.unique_name("Camera");
+        let step = self.cameras().count() as f32;
+        let location = Vec3::new(7.0 + step * 1.5, -7.0, 5.0);
+        self.objects.push(SceneObject {
+            id,
+            name,
+            kind: ObjectKind::Camera,
+            transform: camera_transform_at(location, Vec3::new(0.0, 0.0, 1.0)),
+            visible: true,
+            parent: None,
+            edited_mesh: None,
+            modifiers: Vec::new(),
+            material_slots: Vec::new(),
+            light: None,
+            camera: Some(CameraSettings::default()),
+            armature: None,
+            shape_keys: Vec::new(),
+            vertex_groups: Vec::new(),
+            armature_binding: None,
+        });
+        self.selected = Some(id);
+        id
+    }
+
+    /// Add an armature with one starter bone at the origin,
+    /// selected. Rig mode edits its bones; a mesh binds to it
+    /// from the Rig panel.
+    pub fn add_armature(&mut self) -> ObjectId {
+        let id = self.fresh_id();
+        let name = self.unique_name("Armature");
+        self.objects.push(SceneObject {
+            id,
+            name,
+            kind: ObjectKind::Armature,
+            transform: Transform::default(),
+            visible: true,
+            parent: None,
+            edited_mesh: None,
+            modifiers: Vec::new(),
+            material_slots: Vec::new(),
+            light: None,
+            camera: None,
+            armature: Some(Armature::starter()),
+            shape_keys: Vec::new(),
+            vertex_groups: Vec::new(),
+            armature_binding: None,
+        });
+        self.selected = Some(id);
+        id
+    }
+
+    pub fn armatures(&self) -> impl Iterator<Item = &SceneObject> {
+        self.objects.iter().filter(|o| o.is_armature())
     }
 
     /// Root first, then descendants in scene order (depth-first).
@@ -728,18 +949,18 @@ impl Scene {
         depth
     }
 
-    /// Copy a mesh or light and its whole subtree with fresh
-    /// IDs. The copy keeps the original's parent and transforms,
-    /// is named `"<name> copy"` (uniquified), and becomes the
+    /// Copy an object and its whole subtree with fresh IDs.
+    /// The copy keeps the original's parent and transforms, is
+    /// named `"<name> copy"` (uniquified), and becomes the
     /// selection. Material slots copy by reference (shared
-    /// library materials, like desktop editors). The camera fixture
-    /// cannot be duplicated.
+    /// library materials, like desktop editors), and animation
+    /// tracks copy onto the fresh IDs so a duplicated bounce
+    /// still bounces.
     pub fn duplicate(&mut self, id: ObjectId) -> Option<ObjectId> {
-        let root = self.get(id)?;
-        if !(root.is_mesh() || root.is_light()) {
-            return None;
-        }
-        let root_name = self.unique_name(&format!("{} copy", root.name));
+        let root_name = {
+            let root = self.get(id)?;
+            self.unique_name(&format!("{} copy", root.name))
+        };
         let subtree = self.subtree_ids(id);
         // Snapshot sources first: pushing copies must not feed the
         // iteration, and children need their parent's new ID.
@@ -766,28 +987,77 @@ impl Scene {
             id_map.push((old_id, copy.id));
             self.objects.push(copy);
         }
+        // A bound mesh duplicated with its armature (same
+        // subtree) binds to the copy; duplicated alone it
+        // keeps binding to the original armature.
+        for object in &mut self.objects {
+            if let Some(binding) = &mut object.armature_binding {
+                if let Some((_, new_armature)) =
+                    id_map.iter().find(|(old, _)| *old == binding.armature)
+                {
+                    // Only remap copies, never the originals:
+                    // originals are not in id_map's new side.
+                    if id_map.iter().any(|(_, new)| *new == object.id) {
+                        binding.armature = *new_armature;
+                    }
+                }
+            }
+        }
+        for (old_id, new_id) in id_map {
+            self.animation.copy_track(old_id, new_id);
+        }
         self.selected = new_root;
         new_root
     }
 
-    /// Delete a mesh or light and its subtree. The camera
-    /// fixture is refused so a scene always keeps it; lights
-    /// are ordinary objects now and can all be deleted (the
-    /// viewport falls back to ambient light plus blob shadows).
+    /// Delete an object and its subtree, with their animation
+    /// tracks. Cameras and lights are ordinary objects: deleting
+    /// the last camera is fine (render falls back to the
+    /// viewport camera), and deleting every light leaves the
+    /// ambient-plus-blob-shadow fallback.
     pub fn delete(&mut self, id: ObjectId) -> bool {
-        match self.get(id) {
-            Some(object) if object.is_mesh() || object.is_light() => {}
-            _ => return false,
+        if self.get(id).is_none() {
+            return false;
         }
         let doomed: HashSet<ObjectId> = self.subtree_ids(id).into_iter().collect();
         self.objects.retain(|o| !doomed.contains(&o.id));
+        // Bindings to a deleted armature clear; vertex groups
+        // keep their weights for a future rebind.
+        for object in &mut self.objects {
+            if object
+                .armature_binding
+                .is_some_and(|binding| doomed.contains(&binding.armature))
+            {
+                object.armature_binding = None;
+            }
+        }
+        let live: Vec<ObjectId> = self.objects.iter().map(|o| o.id).collect();
+        self.animation.retain_objects(&live);
         if self.selected.is_some_and(|sel| doomed.contains(&sel)) {
             self.selected = None;
         }
         true
     }
 
+    /// The object's local transform at an animation frame:
+    /// keyed channels from its track, the rest authored.
+    /// `None` frame is the authored (base) transform — what
+    /// Edit and Sculpt always work on.
+    pub fn transform_at(&self, id: ObjectId, frame: Option<f32>) -> Option<Transform> {
+        let object = self.get(id)?;
+        Some(match frame {
+            Some(frame) => self.animation.evaluate(id, frame, object.transform),
+            None => object.transform,
+        })
+    }
+
     pub fn world_matrix(&self, id: ObjectId) -> Mat4 {
+        self.world_matrix_at(id, None)
+    }
+
+    /// World matrix with every ancestor evaluated at `frame`
+    /// (a keyed parent carries its children, keyed or not).
+    pub fn world_matrix_at(&self, id: ObjectId, frame: Option<f32>) -> Mat4 {
         let mut matrix = Mat4::IDENTITY;
         let mut chain = Vec::new();
         let mut seen = HashSet::new();
@@ -798,7 +1068,11 @@ impl Scene {
             }
             match self.get(current_id) {
                 Some(object) => {
-                    chain.push(object.transform.matrix());
+                    let local = match frame {
+                        Some(frame) => self.animation.evaluate(current_id, frame, object.transform),
+                        None => object.transform,
+                    };
+                    chain.push(local.matrix());
                     current = object.parent;
                 }
                 None => break,
@@ -811,7 +1085,11 @@ impl Scene {
     }
 
     pub fn world_location(&self, id: ObjectId) -> Vec3 {
-        self.world_matrix(id).transform_point3(Vec3::ZERO)
+        self.world_location_at(id, None)
+    }
+
+    pub fn world_location_at(&self, id: ObjectId, frame: Option<f32>) -> Vec3 {
+        self.world_matrix_at(id, frame).transform_point3(Vec3::ZERO)
     }
 
     /// World axis-aligned bounds `(center, half_extents)` of a
@@ -846,7 +1124,14 @@ impl Scene {
         mesh.validate()?;
         match self.get_mut(id) {
             Some(object) if object.is_mesh() => {
+                let vertex_count = mesh.vertices.len();
                 object.edited_mesh = Some(mesh);
+                for key in &mut object.shape_keys {
+                    key.resize(vertex_count);
+                }
+                for group in &mut object.vertex_groups {
+                    group.resize(vertex_count);
+                }
                 Ok(())
             }
             _ => Err(EditError::Unsupported(
@@ -882,9 +1167,19 @@ impl Scene {
         let evaluated = object
             .evaluated_mesh()
             .expect("mesh object has a base mesh")?;
+        let vertex_count = evaluated.vertices.len();
         let object = self.get_mut(id).expect("object still exists");
         object.edited_mesh = Some(evaluated);
         object.modifiers.clear();
+        // Shape deltas and weights were parallel to the old
+        // base; resize to the baked base (new vertices start
+        // undeformed). The UI warns before applying.
+        for key in &mut object.shape_keys {
+            key.resize(vertex_count);
+        }
+        for group in &mut object.vertex_groups {
+            group.resize(vertex_count);
+        }
         Ok(true)
     }
 
@@ -911,6 +1206,15 @@ impl Scene {
     /// re-walked the parent chain (with fresh HashSet/Vec
     /// allocations) for every object every frame.
     pub fn visible_mesh_world_matrices(&self) -> Vec<(ObjectId, PrimitiveKind, Mat4)> {
+        self.visible_mesh_world_matrices_at(None)
+    }
+
+    /// [`Scene::visible_mesh_world_matrices`] evaluated at an
+    /// animation frame (the timeline preview / playback path).
+    pub fn visible_mesh_world_matrices_at(
+        &self,
+        frame: Option<f32>,
+    ) -> Vec<(ObjectId, PrimitiveKind, Mat4)> {
         let mut children: HashMap<Option<ObjectId>, Vec<&SceneObject>> = HashMap::new();
         for object in &self.objects {
             children.entry(object.parent).or_default().push(object);
@@ -932,7 +1236,11 @@ impl Scene {
             if !visited.insert(object.id) {
                 continue;
             }
-            let world = parent_world * object.transform.matrix();
+            let local = match frame {
+                Some(frame) => self.animation.evaluate(object.id, frame, object.transform),
+                None => object.transform,
+            };
+            let world = parent_world * local.matrix();
             let visible = ancestors_visible && object.visible;
             if visible {
                 if let Some(kind) = object.primitive() {
@@ -949,21 +1257,21 @@ impl Scene {
     }
 
     /// Reparent (or unparent with `None`) keeping the world
-    /// transform, so the object does not jump on screen. Rejects
-    /// fixtures on either side, self-parenting, and cycles. Also
+    /// transform, so the object does not jump on screen. Only
+    /// meshes can be parents; meshes, lights, and cameras can
+    /// all be children. Rejects self-parenting and cycles. Also
     /// rejects a parent whose world matrix is singular (a zero or
     /// near-zero scale axis in its chain): keeping the world
     /// transform would need its inverse, and a singular inverse
     /// would write NaN/inf into the child's local transform. A
     /// rejection changes nothing.
     pub fn set_parent(&mut self, id: ObjectId, parent: Option<ObjectId>) -> bool {
-        match self.get(id) {
-            Some(object) if object.is_mesh() || object.is_light() => {}
-            _ => return false,
+        if self.get(id).is_none() {
+            return false;
         }
         if let Some(parent_id) = parent {
             match self.get(parent_id) {
-                Some(object) if object.is_mesh() => {}
+                Some(object) if object.is_mesh() || object.is_armature() => {}
                 _ => return false,
             }
             if self.subtree_ids(id).contains(&parent_id) {
@@ -998,6 +1306,14 @@ impl Scene {
     /// no usable inverse, so the move is dropped instead of
     /// writing a NaN location.
     pub fn set_world_location(&mut self, id: ObjectId, location: Vec3) {
+        self.set_world_location_at(id, location, None);
+    }
+
+    /// [`Scene::set_world_location`] against the parent's
+    /// evaluated pose at `frame`: posing a child of a keyed
+    /// parent in the timeline writes the local location that
+    /// puts it where the finger dragged it *at that frame*.
+    pub fn set_world_location_at(&mut self, id: ObjectId, location: Vec3, frame: Option<f32>) {
         if !location.is_finite() {
             return;
         }
@@ -1007,7 +1323,7 @@ impl Scene {
         };
         let local = match parent {
             Some(parent_id) => {
-                let parent_world = self.world_matrix(parent_id);
+                let parent_world = self.world_matrix_at(parent_id, frame);
                 if !matrix_invertible(parent_world) {
                     return;
                 }
@@ -1023,6 +1339,367 @@ impl Scene {
         }
     }
 
+    // -- rigging + shape keys (Phase 5) ------------------------
+
+    /// Resize shape deltas and group weights to the current
+    /// base vertex count after a topology edit. New vertices
+    /// start undeformed/unweighted.
+    pub fn sync_rig_vertex_counts(&mut self, id: ObjectId) {
+        let Some(object) = self.get_mut(id) else {
+            return;
+        };
+        let Some(base) = object.base_mesh() else {
+            return;
+        };
+        let count = base.vertices.len();
+        for key in &mut object.shape_keys {
+            key.resize(count);
+        }
+        for group in &mut object.vertex_groups {
+            group.resize(count);
+        }
+    }
+
+    /// Bind a mesh to an armature: captures both world
+    /// matrices and auto-creates one vertex group per bone
+    /// (existing groups for a bone keep their weights).
+    /// Rebinding recaptures the matrices. False when either
+    /// object is the wrong kind.
+    pub fn bind_mesh_to_armature(&mut self, mesh: ObjectId, armature: ObjectId) -> bool {
+        let bones: Vec<(BoneId, String)> = match self.get(armature) {
+            Some(object) if object.is_armature() => object
+                .armature
+                .as_ref()
+                .map(|armature| {
+                    armature
+                        .bones
+                        .iter()
+                        .map(|bone| (bone.id, bone.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => return false,
+        };
+        if self.get(mesh).is_none_or(|object| !object.is_mesh()) {
+            return false;
+        }
+        let bind_mesh_world = self.world_matrix(mesh);
+        let bind_armature_world = self.world_matrix(armature);
+        let vertex_count = self
+            .get(mesh)
+            .and_then(|object| object.base_mesh())
+            .map(|base| base.vertices.len())
+            .unwrap_or(0);
+        let object = self.get_mut(mesh).expect("checked above");
+        for (bone_id, bone_name) in bones {
+            if let Some(group) = object
+                .vertex_groups
+                .iter_mut()
+                .find(|group| group.bone == Some(bone_id))
+            {
+                group.name = bone_name;
+                group.resize(vertex_count);
+            } else if object.vertex_groups.len() < MAX_VERTEX_GROUPS {
+                object
+                    .vertex_groups
+                    .push(VertexGroup::new(bone_name, Some(bone_id), vertex_count));
+            }
+        }
+        object.armature_binding = Some(ArmatureBinding {
+            armature,
+            bind_mesh_world,
+            bind_armature_world,
+        });
+        true
+    }
+
+    pub fn unbind_mesh(&mut self, mesh: ObjectId) -> bool {
+        match self.get_mut(mesh) {
+            Some(object) if object.armature_binding.is_some() => {
+                object.armature_binding = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Add a shape key with zero deltas; returns its index.
+    /// Names uniquify. `None` past the cap or for non-meshes.
+    pub fn add_shape_key(&mut self, mesh: ObjectId, name: &str) -> Option<usize> {
+        let object = self.get_mut(mesh)?;
+        if !object.is_mesh() || object.shape_keys.len() >= MAX_SHAPE_KEYS {
+            return None;
+        }
+        let vertex_count = object
+            .base_mesh()
+            .map(|base| base.vertices.len())
+            .unwrap_or(0);
+        let mut unique = name.trim().to_string();
+        if unique.is_empty() {
+            unique = "Key".to_string();
+        }
+        if object.shape_keys.iter().any(|key| key.name == unique) {
+            let mut n = 2;
+            loop {
+                let candidate = format!("{unique} {n}");
+                if !object.shape_keys.iter().any(|key| key.name == candidate) {
+                    unique = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+        object.shape_keys.push(ShapeKey::new(unique, vertex_count));
+        Some(object.shape_keys.len() - 1)
+    }
+
+    pub fn remove_shape_key(&mut self, mesh: ObjectId, index: usize) -> bool {
+        let Some(object) = self.get_mut(mesh) else {
+            return false;
+        };
+        if index >= object.shape_keys.len() {
+            return false;
+        }
+        let removed = object.shape_keys.remove(index);
+        self.animation
+            .shape_tracks
+            .retain(|track| !(track.object == mesh && track.key_name == removed.name));
+        true
+    }
+
+    /// Rename a shape key, carrying its animation track.
+    pub fn rename_shape_key(&mut self, mesh: ObjectId, index: usize, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let Some(object) = self.get_mut(mesh) else {
+            return false;
+        };
+        if index >= object.shape_keys.len()
+            || object
+                .shape_keys
+                .iter()
+                .enumerate()
+                .any(|(i, key)| i != index && key.name == name)
+        {
+            return false;
+        }
+        let old = std::mem::replace(&mut object.shape_keys[index].name, name.to_string());
+        for track in &mut self.animation.shape_tracks {
+            if track.object == mesh && track.key_name == old {
+                track.key_name = name.to_string();
+            }
+        }
+        true
+    }
+
+    /// Assign `weight` (0..=1) to `vertices` in the group for
+    /// `bone`, creating the group when missing. This is the
+    /// weight-paint-lite assign: exact selection, exact value,
+    /// no brush falloff to guess at on a phone.
+    pub fn assign_vertex_weights(
+        &mut self,
+        mesh: ObjectId,
+        bone: BoneId,
+        bone_name: &str,
+        vertices: &[u32],
+        weight: f32,
+    ) -> bool {
+        let Some(object) = self.get_mut(mesh) else {
+            return false;
+        };
+        if !object.is_mesh() {
+            return false;
+        }
+        let vertex_count = object
+            .base_mesh()
+            .map(|base| base.vertices.len())
+            .unwrap_or(0);
+        if !object
+            .vertex_groups
+            .iter()
+            .any(|group| group.bone == Some(bone))
+        {
+            if object.vertex_groups.len() >= MAX_VERTEX_GROUPS {
+                return false;
+            }
+            object.vertex_groups.push(VertexGroup::new(
+                bone_name.to_string(),
+                Some(bone),
+                vertex_count,
+            ));
+        }
+        let group = object
+            .vertex_groups
+            .iter_mut()
+            .find(|group| group.bone == Some(bone))
+            .expect("just ensured");
+        group.resize(vertex_count);
+        for &vertex in vertices {
+            if let Some(slot) = group.weights.get_mut(vertex as usize) {
+                *slot = weight.clamp(0.0, 1.0);
+            }
+        }
+        true
+    }
+
+    /// Normalize every vertex's weights across groups to sum
+    /// to 1 (unweighted vertices stay unweighted).
+    pub fn normalize_vertex_weights(&mut self, mesh: ObjectId) -> bool {
+        let Some(object) = self.get_mut(mesh) else {
+            return false;
+        };
+        if !object.is_mesh() {
+            return false;
+        }
+        let vertex_count = object
+            .base_mesh()
+            .map(|base| base.vertices.len())
+            .unwrap_or(0);
+        for group in &mut object.vertex_groups {
+            group.resize(vertex_count);
+        }
+        normalize_all_weights(&mut object.vertex_groups, vertex_count);
+        true
+    }
+
+    /// Bone pose rotation at `frame` (authored when `None` or
+    /// unkeyed).
+    pub fn bone_pose_deg(&self, armature: ObjectId, bone: BoneId, frame: Option<f32>) -> Vec3 {
+        let authored = self
+            .get(armature)
+            .and_then(|object| object.armature.as_ref())
+            .and_then(|armature| armature.bone(bone))
+            .map(|bone| bone.pose_rotation_deg)
+            .unwrap_or(Vec3::ZERO);
+        match frame {
+            Some(frame) => self
+                .animation
+                .evaluate_bone(armature, bone, frame, authored),
+            None => authored,
+        }
+    }
+
+    /// Shape-key value at `frame` (authored when `None`).
+    pub fn shape_value_at(&self, mesh: ObjectId, index: usize, frame: Option<f32>) -> f32 {
+        let Some(key) = self
+            .get(mesh)
+            .and_then(|object| object.shape_keys.get(index))
+        else {
+            return 0.0;
+        };
+        match frame {
+            Some(frame) => self
+                .animation
+                .evaluate_shape(mesh, &key.name, frame, key.value),
+            None => key.value.clamp(0.0, 1.0),
+        }
+    }
+
+    /// The mesh as it deforms at `frame`, in mesh-local space:
+    /// basis + shape keys, then linear-blend skinning, then
+    /// the modifier stack. `None` for fixtures. Past
+    /// [`MAX_DEFORM_VERTICES`] base vertices deformation is
+    /// skipped (modifiers still evaluate) rather than
+    /// crawling — the Rig panel states the cap.
+    pub fn deformed_mesh_at(
+        &self,
+        id: ObjectId,
+        frame: Option<f32>,
+    ) -> Option<Result<EditMesh, EditError>> {
+        let object = self.get(id)?;
+        let mut mesh = object.base_mesh()?;
+        if object.has_deformation() && mesh.vertices.len() <= MAX_DEFORM_VERTICES {
+            // Shape keys first, in mesh-local space.
+            for (index, key) in object.shape_keys.iter().enumerate() {
+                let value = self.shape_value_at(id, index, frame);
+                if value.abs() < 1e-6 {
+                    continue;
+                }
+                for (vertex, delta) in mesh.vertices.iter_mut().zip(&key.deltas) {
+                    *vertex += *delta * value;
+                }
+            }
+            // Skinning: world-space blend, converted back to
+            // mesh-local so the object model matrix still
+            // applies exactly once in the renderer/exporter.
+            if let Some(binding) = object.armature_binding {
+                if let Some(armature_object) = self
+                    .get(binding.armature)
+                    .filter(|object| object.is_armature())
+                {
+                    if let Some(armature) = &armature_object.armature {
+                        let skin = armature.skin_matrices(&|bone| {
+                            self.bone_pose_deg(binding.armature, bone, frame)
+                        });
+                        let mesh_now = self.world_matrix_at(id, frame);
+                        let armature_now = self.world_matrix_at(binding.armature, frame);
+                        if matrix_invertible(mesh_now)
+                            && matrix_invertible(binding.bind_mesh_world)
+                            && matrix_invertible(binding.bind_armature_world)
+                        {
+                            // Skin matrices live in armature-local
+                            // space: bind point goes mesh-local ->
+                            // bind world -> armature-local, blends
+                            // there, then armature_now and the
+                            // mesh's own move carry it to world.
+                            let to_armature_local =
+                                binding.bind_armature_world.inverse() * binding.bind_mesh_world;
+                            let frame_matrix =
+                                mesh_now * binding.bind_mesh_world.inverse() * armature_now;
+                            let back_to_local = mesh_now.inverse();
+                            // Group index -> skin matrix, once.
+                            let group_skin: Vec<Option<Mat4>> = object
+                                .vertex_groups
+                                .iter()
+                                .map(|group| {
+                                    group.bone.and_then(|bone| {
+                                        armature
+                                            .bones
+                                            .iter()
+                                            .position(|candidate| candidate.id == bone)
+                                            .map(|index| skin[index])
+                                    })
+                                })
+                                .collect();
+                            for (vertex_index, vertex) in mesh.vertices.iter_mut().enumerate() {
+                                let mut influences: Vec<(usize, f32)> = object
+                                    .vertex_groups
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(group_index, _)| group_skin[*group_index].is_some())
+                                    .filter_map(|(group_index, group)| {
+                                        group
+                                            .weights
+                                            .get(vertex_index)
+                                            .copied()
+                                            .filter(|weight| *weight > 0.0)
+                                            .map(|weight| (group_index, weight))
+                                    })
+                                    .collect();
+                                if influences.is_empty() {
+                                    continue;
+                                }
+                                normalize_influences(&mut influences);
+                                let bind_world = to_armature_local.transform_point3(*vertex);
+                                let mut blended = Vec3::ZERO;
+                                for (group_index, weight) in influences {
+                                    let skin_matrix =
+                                        group_skin[group_index].expect("filtered above");
+                                    blended += skin_matrix.transform_point3(bind_world) * weight;
+                                }
+                                *vertex = back_to_local
+                                    .transform_point3(frame_matrix.transform_point3(blended));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Some(evaluate(&mesh, &object.modifiers))
+    }
+
     /// Nearest effectively-visible mesh whose bounds the ray hits.
     /// The ray is transformed into each object's local space, so
     /// rotated and non-uniformly scaled objects pick correctly
@@ -1030,6 +1707,12 @@ impl Scene {
     /// unnormalized after the transform, which keeps the hit
     /// parameter in world-ray units and comparable across objects.
     pub fn pick(&self, ray: Ray) -> Option<ObjectId> {
+        self.pick_at(ray, None)
+    }
+
+    /// [`Scene::pick`] against the evaluated pose at `frame`,
+    /// so tapping during playback/scrub hits what is on screen.
+    pub fn pick_at(&self, ray: Ray, frame: Option<f32>) -> Option<ObjectId> {
         let mut best: Option<(f32, ObjectId)> = None;
         for object in &self.objects {
             let Some((center, half)) = object.local_bounds() else {
@@ -1038,7 +1721,7 @@ impl Scene {
             if !self.effectively_visible(object.id) {
                 continue;
             }
-            let world = self.world_matrix(object.id);
+            let world = self.world_matrix_at(object.id, frame);
             if !matrix_invertible(world) {
                 continue; // zero-scale objects have no pickable volume
             }
@@ -1154,7 +1837,7 @@ mod tests {
     }
 
     #[test]
-    fn parenting_rejects_cycles_self_and_fixtures() {
+    fn parenting_rejects_cycles_self_and_non_mesh_parents() {
         let mut scene = Scene::starter();
         let a = scene.add_primitive(PrimitiveKind::Cube);
         let b = scene.add_primitive(PrimitiveKind::Cube);
@@ -1162,7 +1845,9 @@ mod tests {
         assert!(!scene.set_parent(a, Some(b)), "cycle");
         assert!(!scene.set_parent(a, Some(a)), "self");
         assert!(!scene.set_parent(a, Some(ObjectId(1))), "camera parent");
-        assert!(!scene.set_parent(ObjectId(1), Some(a)), "camera child");
+        // A camera can ride under a mesh, though.
+        assert!(scene.set_parent(ObjectId(1), Some(a)), "camera child");
+        assert!(scene.set_parent(ObjectId(1), None));
         assert!(!scene.set_parent(a, Some(ObjectId(99))), "missing parent");
         assert_eq!(scene.get(a).unwrap().parent, None);
     }
@@ -1190,18 +1875,18 @@ mod tests {
 
         let again = scene.duplicate(ObjectId(0)).expect("second copy");
         assert_eq!(scene.get(again).unwrap().name, "Cube copy 2");
-        assert_eq!(scene.duplicate(ObjectId(1)), None, "fixture");
+        let camera_copy = scene.duplicate(ObjectId(1)).expect("camera duplicates");
+        assert!(scene.get(camera_copy).unwrap().is_camera());
         assert_eq!(scene.duplicate(ObjectId(99)), None, "missing");
     }
 
     #[test]
-    fn delete_removes_subtree_but_not_camera() {
+    fn delete_removes_subtree_and_cameras_are_ordinary() {
         let mut scene = Scene::starter();
         let child = scene.add_primitive(PrimitiveKind::Sphere);
         assert!(scene.set_parent(child, Some(ObjectId(0))));
         scene.selected = Some(child);
 
-        assert!(!scene.delete(ObjectId(1)), "camera fixture");
         assert!(!scene.delete(ObjectId(99)), "missing");
 
         assert!(scene.delete(ObjectId(0)));
@@ -1209,9 +1894,11 @@ mod tests {
         assert!(scene.get(child).is_none(), "child went with parent");
         assert_eq!(scene.selected, None);
         assert_eq!(scene.objects().len(), 2);
-        // Lights are ordinary objects: the sun deletes too.
+        // Lights and cameras are ordinary objects too.
         assert!(scene.delete(ObjectId(2)), "sun light deletes");
-        assert_eq!(scene.objects().len(), 1);
+        assert!(scene.delete(ObjectId(1)), "camera deletes");
+        assert_eq!(scene.objects().len(), 0);
+        assert_eq!(scene.render_camera(), None);
     }
 
     #[test]
@@ -1231,10 +1918,69 @@ mod tests {
         assert_eq!(scene.get(copy).unwrap().name, "Spot copy");
         assert!(scene.set_parent(spot, Some(ObjectId(0))));
         assert_eq!(scene.depth(spot), 1);
-        // The camera still refuses both.
-        assert_eq!(scene.duplicate(ObjectId(1)), None);
-        assert!(!scene.set_parent(ObjectId(1), Some(ObjectId(0))));
         assert_eq!(scene.lights().count(), 3);
+    }
+
+    #[test]
+    fn cameras_add_aim_and_render_choice() {
+        let mut scene = Scene::starter();
+        // Starter camera aims at the cube: forward is -Z local.
+        let starter = scene.get(ObjectId(1)).unwrap();
+        assert!(starter.camera.is_some());
+        let forward = starter.transform.rotation_quat() * Vec3::NEG_Z;
+        let to_cube = (Vec3::new(0.0, 0.0, 1.0) - starter.transform.location).normalize();
+        assert!(close(forward, to_cube), "starter aim {forward}");
+        assert_eq!(scene.render_camera(), Some(ObjectId(1)));
+
+        let second = scene.add_camera();
+        assert_eq!(scene.get(second).unwrap().name, "Camera 2");
+        assert_eq!(scene.selected, Some(second));
+        // Selected camera wins the render choice; hiding the
+        // first camera does not change that.
+        assert_eq!(scene.render_camera(), Some(second));
+        scene.selected = Some(ObjectId(0));
+        assert_eq!(scene.render_camera(), Some(ObjectId(1)), "first visible");
+        scene.get_mut(ObjectId(1)).unwrap().visible = false;
+        assert_eq!(scene.render_camera(), Some(second), "next visible");
+    }
+
+    #[test]
+    fn evaluated_pose_moves_children_and_pick() {
+        use crate::animation::{Channel, Interpolation};
+        let mut scene = Scene::starter();
+        let child = scene.add_primitive(PrimitiveKind::Sphere);
+        assert!(scene.set_parent(child, Some(ObjectId(0))));
+        let base = scene.get(ObjectId(0)).unwrap().transform;
+        scene
+            .animation
+            .insert_keys(ObjectId(0), 1, &base, &Channel::ALL, Interpolation::Linear);
+        let mut lifted = base;
+        lifted.location.z = 5.0;
+        scene.animation.insert_keys(
+            ObjectId(0),
+            13,
+            &lifted,
+            &Channel::ALL,
+            Interpolation::Linear,
+        );
+        // Base transform untouched; evaluated pose interpolates.
+        assert_eq!(scene.get(ObjectId(0)).unwrap().transform.location.z, 1.0);
+        assert_eq!(scene.world_location_at(ObjectId(0), Some(7.0)).z, 3.0);
+        // The unkeyed child rides the keyed parent.
+        let child_base = scene.world_location(child).z;
+        assert!((scene.world_location_at(child, Some(13.0)).z - child_base - 4.0).abs() < 1e-4);
+        // Picking at the evaluated pose hits where it is drawn.
+        let ray = Ray {
+            origin: Vec3::new(0.0, -10.0, 5.0),
+            dir: Vec3::Y,
+        };
+        assert_eq!(scene.pick_at(ray, Some(13.0)), Some(ObjectId(0)));
+        assert_eq!(scene.pick(ray), None, "base pose is lower");
+        // Duplicate copies the track; delete drops it.
+        let copy = scene.duplicate(ObjectId(0)).expect("duplicate");
+        assert!(scene.animation.track(copy).is_some());
+        assert!(scene.delete(copy));
+        assert!(scene.animation.track(copy).is_none());
     }
 
     #[test]
@@ -1568,5 +2314,87 @@ mod tests {
         assert!(scene.clear_edited_mesh(ObjectId(0)));
         assert_eq!(scene.pick(ray), None);
         assert!(!scene.clear_edited_mesh(ObjectId(1)), "fixture");
+    }
+
+    #[test]
+    fn shape_key_evaluation_midpoint() {
+        let mut scene = Scene::starter();
+        let cube = ObjectId(0);
+        let key = scene.add_shape_key(cube, "Stretch").expect("key");
+        // Delta: +2 Z on every vertex; value 0.5 => +1 Z.
+        let count = scene.get(cube).unwrap().base_mesh().unwrap().vertices.len();
+        scene.get_mut(cube).unwrap().shape_keys[key].deltas = vec![Vec3::new(0.0, 0.0, 2.0); count];
+        scene.get_mut(cube).unwrap().shape_keys[key].value = 0.5;
+        let mesh = scene.deformed_mesh_at(cube, None).unwrap().unwrap();
+        let base = EditMesh::from_primitive(PrimitiveKind::Cube);
+        for (got, want) in mesh.vertices.iter().zip(&base.vertices) {
+            assert!(close(*got, *want + Vec3::Z), "{got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn pose_rotation_deforms_bound_vertex() {
+        let mut scene = Scene::starter();
+        let cube = ObjectId(0);
+        // Cube at z=1; armature at origin with the starter
+        // bone head (0,0,0) tail (0,0,1).
+        let armature = scene.add_armature();
+        assert!(scene.bind_mesh_to_armature(cube, armature));
+        let bone = scene
+            .get(armature)
+            .unwrap()
+            .armature
+            .as_ref()
+            .unwrap()
+            .bones[0]
+            .id;
+        let count = scene.get(cube).unwrap().base_mesh().unwrap().vertices.len();
+        let all: Vec<u32> = (0..count as u32).collect();
+        assert!(scene.assign_vertex_weights(cube, bone, "Bone", &all, 1.0));
+        // Rest pose: identity, vertices unchanged.
+        let rest = scene.deformed_mesh_at(cube, None).unwrap().unwrap();
+        assert_eq!(
+            rest.vertices,
+            EditMesh::from_primitive(PrimitiveKind::Cube).vertices
+        );
+        // Pose 90 degrees about bone-frame X (= world X for a
+        // vertical bone): world point (x,y,z) -> (x,-z,y)
+        // around the armature origin. Cube local vertex
+        // (1,1,1) is world (1,1,2) -> (1,-2,1) -> local
+        // (1,-2,0) after removing the cube's z=1 offset.
+        scene
+            .get_mut(armature)
+            .unwrap()
+            .armature
+            .as_mut()
+            .unwrap()
+            .bones[0]
+            .pose_rotation_deg = Vec3::new(90.0, 0.0, 0.0);
+        let posed = scene.deformed_mesh_at(cube, None).unwrap().unwrap();
+        let base = EditMesh::from_primitive(PrimitiveKind::Cube);
+        let index = base
+            .vertices
+            .iter()
+            .position(|v| *v == Vec3::new(1.0, 1.0, 1.0))
+            .expect("corner");
+        assert!(
+            close(posed.vertices[index], Vec3::new(1.0, -2.0, 0.0)),
+            "{}",
+            posed.vertices[index]
+        );
+        // Moving the armature after bind moves the mesh once:
+        // rest pose + armature at x=3 shifts local x by +3
+        // (mesh itself did not move).
+        scene
+            .get_mut(armature)
+            .unwrap()
+            .armature
+            .as_mut()
+            .unwrap()
+            .bones[0]
+            .pose_rotation_deg = Vec3::ZERO;
+        scene.get_mut(armature).unwrap().transform.location = Vec3::new(3.0, 0.0, 0.0);
+        let moved = scene.deformed_mesh_at(cube, None).unwrap().unwrap();
+        assert!(close(moved.vertices[index], Vec3::new(4.0, 1.0, 1.0)));
     }
 }

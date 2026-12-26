@@ -220,6 +220,185 @@ impl OrbitCamera {
     }
 }
 
+/// A resolved camera for one frame: where the eye is, which
+/// way it looks, and its lens. The orbit camera and a camera
+/// object both resolve to this, so the renderer, picking, and
+/// overlays share one projection path and look-through-camera
+/// is the same code as the normal viewport, not a second one.
+///
+/// Convention matches desktop editors: a camera object looks
+/// along its local -Z, with local +X right and +Y up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewCamera {
+    pub eye: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+    /// Vertical field of view, radians.
+    pub fov_y: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl ViewCamera {
+    pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        (self.right, self.up, self.forward)
+    }
+
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        // Same projection flavor as the orbit camera: glam's
+        // directx perspective is Y-up with depth 0..1 for wgpu.
+        let proj = glam::camera::rh::proj::directx::perspective(
+            self.fov_y.clamp(0.05, 3.0),
+            aspect.max(0.1),
+            self.near.max(0.001),
+            self.far.max(self.near + 0.01),
+        );
+        let view = glam::camera::rh::view::look_at_mat4(self.eye, self.eye + self.forward, self.up);
+        proj * view
+    }
+
+    /// Project a world point to NDC plus view depth, or `None`
+    /// behind the eye. Same contract as [`OrbitCamera::project`].
+    pub fn project(&self, point: Vec3, aspect: f32) -> Option<(f32, f32, f32)> {
+        let view_depth = (point - self.eye).dot(self.forward);
+        if view_depth <= 0.0 {
+            return None;
+        }
+        let clip = self.view_proj(aspect) * point.extend(1.0);
+        if clip.w <= 1e-6 {
+            return None;
+        }
+        Some((clip.x / clip.w, clip.y / clip.w, view_depth))
+    }
+
+    /// Ray through a viewport point in NDC (-1..1, Y up).
+    pub fn ray(&self, ndc_x: f32, ndc_y: f32, aspect: f32) -> Ray {
+        let tan_half = (self.fov_y / 2.0).tan();
+        let dir = (self.forward
+            + self.right * ndc_x * tan_half * aspect.max(0.1)
+            + self.up * ndc_y * tan_half)
+            .normalize();
+        Ray {
+            origin: self.eye,
+            dir,
+        }
+    }
+}
+
+impl OrbitCamera {
+    /// This orbit camera as a resolved frame camera.
+    pub fn view_camera(&self) -> ViewCamera {
+        let (right, up, forward) = self.basis();
+        ViewCamera {
+            eye: self.eye(),
+            right,
+            up,
+            forward,
+            fov_y: FOV_Y,
+            near: self.near_plane(),
+            far: 200.0,
+        }
+    }
+}
+
+/// Lens settings of a camera object (Phase 4). The object's
+/// transform says where it sits and aims; this says how it
+/// sees. Ranges keep the projection matrix sane on any file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraSettings {
+    /// Vertical field of view, degrees.
+    pub fov_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl Default for CameraSettings {
+    fn default() -> Self {
+        Self {
+            fov_deg: 50.0,
+            near: 0.1,
+            far: 100.0,
+        }
+    }
+}
+
+impl CameraSettings {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.fov_deg.is_finite() || !(10.0..=120.0).contains(&self.fov_deg) {
+            return Err(format!(
+                "camera fov {} is outside 10 to 120 degrees",
+                self.fov_deg
+            ));
+        }
+        if !self.near.is_finite() || !(0.01..=10.0).contains(&self.near) {
+            return Err(format!("camera near {} is outside 0.01 to 10", self.near));
+        }
+        if !self.far.is_finite() || self.far <= self.near || self.far > 1000.0 {
+            return Err(format!(
+                "camera far {} must be past near and at most 1000",
+                self.far
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve against the camera object's world matrix. Scale
+    /// in the chain is ignored for direction (a camera parented
+    /// under a scaled mesh still aims where its rotation says,
+    /// like lights); the eye is the world origin.
+    pub fn view_camera(&self, world: Mat4) -> ViewCamera {
+        let axis = |column: glam::Vec4, fallback: Vec3| {
+            let dir = column.truncate();
+            if dir.is_finite() && dir.length_squared() > 1e-12 {
+                dir.normalize()
+            } else {
+                fallback
+            }
+        };
+        let right = axis(world.x_axis, Vec3::X);
+        let up = axis(world.y_axis, Vec3::Y);
+        let forward = -axis(world.z_axis, Vec3::Z);
+        ViewCamera {
+            eye: world.transform_point3(Vec3::ZERO),
+            right,
+            up,
+            forward,
+            fov_y: self.fov_deg.to_radians(),
+            near: self.near,
+            far: self.far,
+        }
+    }
+
+    /// World-space frustum corners for the viewport gizmo:
+    /// near rectangle then far rectangle, each ordered
+    /// top-left, top-right, bottom-right, bottom-left as seen
+    /// through the camera. The far rectangle sits at
+    /// `display_depth` (the caller caps it, so a 100-unit far
+    /// plane does not draw lines across the whole scene); the
+    /// shape still follows the real FOV and aspect.
+    pub fn frustum_corners(&self, world: Mat4, aspect: f32, display_depth: f32) -> [Vec3; 8] {
+        let view = self.view_camera(world);
+        let tan_half = (view.fov_y / 2.0).tan();
+        let rectangle = |depth: f32| {
+            let half_h = tan_half * depth;
+            let half_w = half_h * aspect.max(0.1);
+            let center = view.eye + view.forward * depth;
+            [
+                center - view.right * half_w + view.up * half_h,
+                center + view.right * half_w + view.up * half_h,
+                center + view.right * half_w - view.up * half_h,
+                center - view.right * half_w - view.up * half_h,
+            ]
+        };
+        let near = rectangle(self.near.max(0.01));
+        let far = rectangle(display_depth.max(self.near + 0.01));
+        [
+            near[0], near[1], near[2], near[3], far[0], far[1], far[2], far[3],
+        ]
+    }
+}
+
 /// One event's zoom factor, clamped so a noisy touch sample
 /// cannot step the camera. Invalid factors are a no-op (1.0).
 pub fn clamp_zoom_factor(factor: f32) -> f32 {
@@ -855,6 +1034,74 @@ mod tests {
         let stopped = cam.yaw;
         motion.step(&mut cam, 1.0 / 60.0, MIN_DISTANCE, 720.0);
         assert_eq!(cam.yaw, stopped, "drift after stop");
+    }
+
+    #[test]
+    fn camera_object_projection_matrix_centers_its_target() {
+        // Camera at (0,-10,1) with identity rotation looks
+        // along -Z (down); rotate +90 about X so -Z aims +Y,
+        // at the cube spot (0,0,1).
+        let settings = CameraSettings::default();
+        let world = Mat4::from_rotation_translation(
+            glam::Quat::from_axis_angle(Vec3::X, std::f32::consts::FRAC_PI_2),
+            Vec3::new(0.0, -10.0, 1.0),
+        );
+        let view = settings.view_camera(world);
+        assert!(
+            (view.forward - Vec3::Y).length() < 1e-5,
+            "fwd {}",
+            view.forward
+        );
+        assert!((view.up - Vec3::Z).length() < 1e-5, "up {}", view.up);
+        let (ndc_x, ndc_y, depth) = view
+            .project(Vec3::new(0.0, 0.0, 1.0), 16.0 / 9.0)
+            .expect("target in front");
+        assert!(
+            ndc_x.abs() < 1e-5 && ndc_y.abs() < 1e-5,
+            "ndc {ndc_x} {ndc_y}"
+        );
+        assert!((depth - 10.0).abs() < 1e-4);
+        // A point above the target projects up (positive NDC y),
+        // and a point behind the eye does not project at all.
+        let (_, above_y, _) = view.project(Vec3::new(0.0, 0.0, 3.0), 1.0).unwrap();
+        assert!(above_y > 0.0);
+        assert!(view.project(Vec3::new(0.0, -20.0, 1.0), 1.0).is_none());
+        // FOV: at depth 10 with 50-degree vertical FOV, the top
+        // edge sits at 10*tan(25deg) above center.
+        let edge = 10.0 * (25.0_f32.to_radians()).tan();
+        let (_, edge_y, _) = view.project(Vec3::new(0.0, 0.0, 1.0 + edge), 1.0).unwrap();
+        assert!((edge_y - 1.0).abs() < 1e-4, "fov edge ndc {edge_y}");
+        // Frustum corners: far rectangle is wider and ahead.
+        let corners = settings.frustum_corners(world, 16.0 / 9.0, 8.0);
+        assert!(corners[4].y > corners[0].y);
+        assert!((corners[5] - corners[4]).length() > (corners[1] - corners[0]).length());
+        // Validation ranges.
+        assert!(settings.validate().is_ok());
+        assert!(CameraSettings {
+            fov_deg: 200.0,
+            ..settings
+        }
+        .validate()
+        .is_err());
+        assert!(CameraSettings {
+            near: 5.0,
+            far: 1.0,
+            ..settings
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn orbit_view_camera_matches_orbit_projection() {
+        let orbit = OrbitCamera::starter();
+        let view = orbit.view_camera();
+        let point = Vec3::new(1.0, 2.0, 3.0);
+        let a = orbit.project(point, 1.8).unwrap();
+        let b = view.project(point, 1.8).unwrap();
+        assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6);
+        let ray = view.ray(0.0, 0.0, 1.8);
+        assert!((ray.dir - view.forward).length() < 1e-6);
     }
 
     #[test]

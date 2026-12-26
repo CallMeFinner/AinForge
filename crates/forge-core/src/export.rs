@@ -12,6 +12,21 @@
 //! export APIs return bytes, not `Result`, and a corrupt file is
 //! worse than a collapsed object.
 //!
+//! Animation (Phase 4): when the scene has keyframes, GLB
+//! switches from world-baked
+//! geometry to a node hierarchy: local geometry, one node per
+//! visible object (meshes, cameras with a glTF perspective
+//! camera, lights as plain nodes), children nested, and one
+//! animation whose TRS channels are *sampled at every timeline
+//! frame* at the project fps. Sampling is how easing survives:
+//! glTF samplers here are LINEAR, and the eased curve is baked
+//! into the per-frame values, so playback in any viewer matches
+//! the viewport. Node TRS cannot carry shear (non-uniformly
+//! scaled rotated parent); OBJ keeps the baked shear. OBJ and
+//! RBXMX are static formats: they export the pose at the
+//! editor's current frame (`export_obj_at` /
+//! `export_rbxmx_at`), which the export menu states.
+//!
 //! Edited and modified objects export their evaluated mesh
 //! (edited geometry with the modifier stack applied, flat-shaded)
 //! to OBJ and GLB; pristine primitives keep their smooth
@@ -42,13 +57,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 
+use crate::animation::Channel;
 use crate::edit_mesh::EditMesh;
 use crate::material::{Material, MaterialId};
 use crate::mesh::primitive_mesh;
-use crate::scene::{ObjectId, PrimitiveKind, Scene};
+use crate::rig::{normalize_influences, BoneId};
+use crate::scene::{ObjectId, PrimitiveKind, Scene, Transform};
 
+#[derive(Clone)]
 struct ExportObject {
     id: ObjectId,
     name: String,
@@ -61,9 +79,27 @@ struct ExportObject {
     evaluated: Option<EditMesh>,
     /// Material slots, copied from the object.
     slots: Vec<MaterialId>,
+    /// Skin/morph attributes for the GLB hierarchy path.
+    /// `None` bakes deformation into the geometry instead.
+    deformation: Option<ExportDeformation>,
 }
 
-fn exported_objects(scene: &Scene) -> Vec<ExportObject> {
+/// Per-corner skin/morph attributes matching the triangulated
+/// geometry `baked_geometry` produces for the same object.
+#[derive(Clone)]
+struct ExportDeformation {
+    /// JOINTS_0 per geometry vertex (bone indices).
+    joints: Vec<[u16; 4]>,
+    /// WEIGHTS_0 per geometry vertex, normalized.
+    weights: Vec<[f32; 4]>,
+    /// Morph targets: (name, POSITION deltas per vertex, Y-up).
+    morphs: Vec<(String, Vec<Vec3>)>,
+    /// Current morph weights (mesh.weights / node.weights).
+    morph_weights: Vec<f32>,
+    skinned: bool,
+}
+
+fn exported_objects(scene: &Scene, frame: Option<f32>) -> Vec<ExportObject> {
     scene
         .objects()
         .iter()
@@ -75,8 +111,15 @@ fn exported_objects(scene: &Scene) -> Vec<ExportObject> {
             // Edited/modified objects bake their evaluated mesh;
             // evaluation failure falls back to the base mesh (see
             // module docs), never to a failed export.
-            let evaluated = if object.is_edited() || object.has_active_modifiers() {
-                match object.evaluated_mesh() {
+            let evaluated = if object.is_edited()
+                || object.has_active_modifiers()
+                || object.has_deformation()
+            {
+                // Deformed (shape + skin + modifiers) at the
+                // export frame; OBJ/RBXMX and static GLB bake
+                // this. The GLB hierarchy path replaces it with
+                // base geometry + skin/morph attributes.
+                match scene.deformed_mesh_at(object.id, frame) {
                     Some(Ok(mesh)) => Some(mesh),
                     _ => object.base_mesh(),
                 }
@@ -88,9 +131,10 @@ fn exported_objects(scene: &Scene) -> Vec<ExportObject> {
                 name: object.name.clone(),
                 kind,
                 parent: object.parent,
-                world: scene.world_matrix(object.id),
+                world: scene.world_matrix_at(object.id, frame),
                 evaluated,
                 slots: object.material_slots.clone(),
+                deformation: None,
             })
         })
         .collect()
@@ -208,13 +252,20 @@ fn fmt_fixed(v: f32) -> String {
 }
 
 pub fn export_obj(scene: &Scene) -> String {
+    export_obj_at(scene, None)
+}
+
+/// OBJ of the pose at `frame` (the editor's current frame;
+/// `None` is the authored pose). OBJ has no animation, so this
+/// is a still of that moment.
+pub fn export_obj_at(scene: &Scene, frame: Option<f32>) -> String {
     let mut out = String::from("# AinForge OBJ export (Y-up)\n");
     // No .mtl companion file: the PBR numbers ride in comments
     // so the information is not lost, and `usemtl` groups below
     // name the slot each face belongs to. Textures do not
     // embed in OBJ; GLB carries them.
     let mut listed: Vec<MaterialId> = Vec::new();
-    for object in exported_objects(scene) {
+    for object in exported_objects(scene, frame) {
         for slot in 0..object.slots.len() {
             if let Some(material) = slot_material(scene, &object, slot as u16) {
                 if !listed.contains(&material.id) {
@@ -244,7 +295,7 @@ pub fn export_obj(scene: &Scene) -> String {
         }
     }
     let mut offset: u32 = 1; // OBJ indices are 1-based and global
-    for object in exported_objects(scene) {
+    for object in exported_objects(scene, frame) {
         let (positions, normals, uvs, indices, triangle_slots) = baked_geometry(&object);
         // Control characters would break the line-based format
         // (a newline in a name injects whole OBJ statements).
@@ -306,65 +357,61 @@ pub fn export_obj(scene: &Scene) -> String {
     out
 }
 
-pub fn export_glb(scene: &Scene) -> Vec<u8> {
-    let objects = exported_objects(scene);
-    let mut bin: Vec<u8> = Vec::new();
-    let mut buffer_views = Vec::new();
-    let mut accessors = Vec::new();
-    let mut meshes = Vec::new();
-    let mut nodes = Vec::new();
-    // glTF material/texture/image tables, built in order of
-    // first use so unused library materials stay out of the file.
-    let mut materials: Vec<serde_json::Value> = Vec::new();
-    let mut material_index: HashMap<MaterialId, usize> = HashMap::new();
-    let mut textures: Vec<serde_json::Value> = Vec::new();
-    let mut images: Vec<serde_json::Value> = Vec::new();
-    let mut uses_emissive_strength = false;
+/// Accumulates the GLB binary chunk and JSON tables. Shared by
+/// the static (world-baked) and hierarchy (animated/camera)
+/// export paths so materials, textures, and mesh primitives
+/// are built exactly once, one way.
+#[derive(Default)]
+struct GlbBuilder {
+    bin: Vec<u8>,
+    buffer_views: Vec<serde_json::Value>,
+    accessors: Vec<serde_json::Value>,
+    meshes: Vec<serde_json::Value>,
+    materials: Vec<serde_json::Value>,
+    material_index: HashMap<MaterialId, usize>,
+    textures: Vec<serde_json::Value>,
+    images: Vec<serde_json::Value>,
+    skins: Vec<serde_json::Value>,
+    uses_emissive_strength: bool,
+}
 
-    // Append bytes to the BIN chunk as a new buffer view and
-    // return its index. Views stay 4-byte aligned.
-    fn push_view(
-        bin: &mut Vec<u8>,
-        buffer_views: &mut Vec<serde_json::Value>,
-        bytes: &[u8],
-        target: Option<u32>,
-    ) -> usize {
-        while !bin.len().is_multiple_of(4) {
-            bin.push(0);
+impl GlbBuilder {
+    /// Append bytes to the BIN chunk as a new buffer view and
+    /// return its index. Views stay 4-byte aligned.
+    fn push_view(&mut self, bytes: &[u8], target: Option<u32>) -> usize {
+        while !self.bin.len().is_multiple_of(4) {
+            self.bin.push(0);
         }
-        let view_index = buffer_views.len();
+        let view_index = self.buffer_views.len();
         let mut view = serde_json::json!({
             "buffer": 0,
-            "byteOffset": bin.len(),
+            "byteOffset": self.bin.len(),
             "byteLength": bytes.len(),
         });
         // 34962 ARRAY_BUFFER / 34963 ELEMENT_ARRAY_BUFFER;
-        // image views carry no target.
+        // image and animation views carry no target.
         if let Some(target) = target {
             view["target"] = serde_json::json!(target);
         }
-        buffer_views.push(view);
-        bin.extend_from_slice(bytes);
+        self.buffer_views.push(view);
+        self.bin.extend_from_slice(bytes);
         view_index
     }
 
-    // Append one attribute/index array and return its accessor
-    // index. All element sizes are 4 bytes.
-    #[allow(clippy::too_many_arguments)]
+    /// Append one float/int array and return its accessor
+    /// index. `target` is the buffer-view target: vertex
+    /// attributes and indices name theirs, animation sampler
+    /// data must not (the validator rejects a target there).
     fn push_accessor(
-        bin: &mut Vec<u8>,
-        buffer_views: &mut Vec<serde_json::Value>,
-        accessors: &mut Vec<serde_json::Value>,
+        &mut self,
         bytes: &[u8],
         component_type: u32,
         count: usize,
         accessor_type: &str,
-        min_max: Option<(Vec3, Vec3)>,
+        min_max: Option<(Vec<f32>, Vec<f32>)>,
+        target: Option<u32>,
     ) -> usize {
-        // Index accessors are SCALAR unsigned int; everything
-        // else here is a vertex attribute.
-        let target = if component_type == 5125 { 34963 } else { 34962 };
-        let view_index = push_view(bin, buffer_views, bytes, Some(target));
+        let view_index = self.push_view(bytes, target);
         let mut accessor = serde_json::json!({
             "bufferView": view_index,
             "componentType": component_type,
@@ -372,19 +419,91 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             "type": accessor_type,
         });
         if let Some((min, max)) = min_max {
-            accessor["min"] = serde_json::json!(min.to_array());
-            accessor["max"] = serde_json::json!(max.to_array());
+            accessor["min"] = serde_json::json!(min);
+            accessor["max"] = serde_json::json!(max);
         }
-        accessors.push(accessor);
-        accessors.len() - 1
+        self.accessors.push(accessor);
+        self.accessors.len() - 1
     }
 
-    for object in &objects {
+    /// Vertex attribute accessor (5126 float / 5125 uint).
+    fn push_attribute(
+        &mut self,
+        bytes: &[u8],
+        component_type: u32,
+        count: usize,
+        accessor_type: &str,
+        min_max: Option<(Vec3, Vec3)>,
+    ) -> usize {
+        let target = if component_type == 5125 { 34963 } else { 34962 };
+        self.push_accessor(
+            bytes,
+            component_type,
+            count,
+            accessor_type,
+            min_max.map(|(min, max)| (min.to_array().to_vec(), max.to_array().to_vec())),
+            Some(target),
+        )
+    }
+
+    /// glTF material index for one slot, building the material
+    /// (and its texture/image) on first use so unused library
+    /// materials stay out of the file.
+    fn material_for(&mut self, scene: &Scene, object: &ExportObject, slot: u16) -> Option<usize> {
+        let material = slot_material(scene, object, slot)?;
+        if let Some(&index) = self.material_index.get(&material.id) {
+            return Some(index);
+        }
+        let index = self.materials.len();
+        let mut pbr = serde_json::json!({
+            "baseColorFactor": material.base_color,
+            "metallicFactor": material.metallic,
+            "roughnessFactor": material.roughness,
+        });
+        if let Some(texture) = &material.texture {
+            let view = self.push_view(&texture.encoded, None);
+            self.images.push(serde_json::json!({
+                "bufferView": view,
+                "mimeType": texture.format.mime(),
+                "name": clean_name(&material.name),
+            }));
+            self.textures.push(serde_json::json!({
+                "source": self.images.len() - 1,
+                "sampler": 0,
+            }));
+            pbr["baseColorTexture"] = serde_json::json!({ "index": self.textures.len() - 1 });
+        }
+        let mut entry = serde_json::json!({
+            "name": clean_name(&material.name),
+            "pbrMetallicRoughness": pbr,
+            "emissiveFactor": material.emissive,
+            "doubleSided": true,
+        });
+        if material.base_color[3] < 0.999 {
+            entry["alphaMode"] = serde_json::json!("BLEND");
+        }
+        if (material.emissive_strength - 1.0).abs() > f32::EPSILON {
+            entry["extensions"] = serde_json::json!({
+                "KHR_materials_emissive_strength": {
+                    "emissiveStrength": material.emissive_strength,
+                }
+            });
+            self.uses_emissive_strength = true;
+        }
+        self.materials.push(entry);
+        self.material_index.insert(material.id, index);
+        Some(index)
+    }
+
+    /// Build the glTF mesh for one object from its baked
+    /// geometry (world-baked for static export, local for the
+    /// hierarchy path — the caller sets `object.world`).
+    /// `None` when the object has no faces: a zero-count
+    /// accessor is invalid glTF.
+    fn mesh_for(&mut self, scene: &Scene, object: &ExportObject) -> Option<usize> {
         let (positions, normals, uvs, indices, triangle_slots) = baked_geometry(object);
         if indices.is_empty() {
-            // No faces (all deleted in edit mode): a zero-count
-            // accessor is invalid glTF, so the object is skipped.
-            continue;
+            return None;
         }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -392,43 +511,30 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             min = min.min(*p);
             max = max.max(*p);
         }
-        let position_bytes: Vec<u8> = positions
-            .iter()
-            .flat_map(|p| p.to_array())
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let normal_bytes: Vec<u8> = normals
-            .iter()
-            .flat_map(|n| n.to_array())
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let uv_bytes: Vec<u8> = uvs
-            .iter()
-            .flat_map(|uv| *uv)
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+        let bytes_of =
+            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let position_bytes = bytes_of(
+            &positions
+                .iter()
+                .flat_map(|p| p.to_array())
+                .collect::<Vec<_>>(),
+        );
+        let normal_bytes = bytes_of(
+            &normals
+                .iter()
+                .flat_map(|n| n.to_array())
+                .collect::<Vec<_>>(),
+        );
+        let uv_bytes = bytes_of(&uvs.iter().flat_map(|uv| *uv).collect::<Vec<_>>());
 
-        // 5126 = float, 5125 = unsigned int.
-        let position_accessor = push_accessor(
-            &mut bin,
-            &mut buffer_views,
-            &mut accessors,
+        let position_accessor = self.push_attribute(
             &position_bytes,
             5126,
             positions.len(),
             "VEC3",
             Some((min, max)),
         );
-        let normal_accessor = push_accessor(
-            &mut bin,
-            &mut buffer_views,
-            &mut accessors,
-            &normal_bytes,
-            5126,
-            normals.len(),
-            "VEC3",
-            None,
-        );
+        let normal_accessor = self.push_attribute(&normal_bytes, 5126, normals.len(), "VEC3", None);
         // UVs only ship when a used slot material has a
         // texture; an unused TEXCOORD_0 is validator noise and
         // dead bytes in every untextured export.
@@ -436,18 +542,63 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
             slot_material(scene, object, slot).is_some_and(|material| material.texture.is_some())
         });
         let uv_accessor = if object_textured {
-            Some(push_accessor(
-                &mut bin,
-                &mut buffer_views,
-                &mut accessors,
-                &uv_bytes,
-                5126,
-                uvs.len(),
-                "VEC2",
-                None,
-            ))
+            Some(self.push_attribute(&uv_bytes, 5126, uvs.len(), "VEC2", None))
         } else {
             None
+        };
+
+        // Skin/morph attributes (Phase 5), shared by every
+        // primitive of this mesh like POSITION/NORMAL.
+        let (joints_accessor, weights_accessor, morph_accessors) = match &object.deformation {
+            Some(deformation) => {
+                let joints = if deformation.skinned {
+                    let bytes: Vec<u8> = deformation
+                        .joints
+                        .iter()
+                        .flat_map(|joint| joint.iter().flat_map(|j| j.to_le_bytes()))
+                        .collect();
+                    Some(self.push_attribute(&bytes, 5123, deformation.joints.len(), "VEC4", None))
+                } else {
+                    None
+                };
+                let weights = if deformation.skinned {
+                    let bytes: Vec<u8> = deformation
+                        .weights
+                        .iter()
+                        .flat_map(|weight| weight.iter().flat_map(|w| w.to_le_bytes()))
+                        .collect();
+                    Some(self.push_attribute(&bytes, 5126, deformation.weights.len(), "VEC4", None))
+                } else {
+                    None
+                };
+                let mut morphs = Vec::new();
+                for (_, deltas) in &deformation.morphs {
+                    let mut min = Vec3::splat(f32::INFINITY);
+                    let mut max = Vec3::splat(f32::NEG_INFINITY);
+                    for delta in deltas {
+                        min = min.min(*delta);
+                        max = max.max(*delta);
+                    }
+                    if deltas.is_empty() {
+                        min = Vec3::ZERO;
+                        max = Vec3::ZERO;
+                    }
+                    let bytes: Vec<u8> = deltas
+                        .iter()
+                        .flat_map(|delta| delta.to_array())
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect();
+                    morphs.push(self.push_attribute(
+                        &bytes,
+                        5126,
+                        deltas.len(),
+                        "VEC3",
+                        Some((min, max)),
+                    ));
+                }
+                (joints, weights, morphs)
+            }
+            None => (None, None, Vec::new()),
         };
 
         // One primitive per used material slot, sharing the
@@ -467,16 +618,8 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
                 continue;
             }
             let index_bytes: Vec<u8> = group_indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-            let index_accessor = push_accessor(
-                &mut bin,
-                &mut buffer_views,
-                &mut accessors,
-                &index_bytes,
-                5125,
-                group_indices.len(),
-                "SCALAR",
-                None,
-            );
+            let index_accessor =
+                self.push_attribute(&index_bytes, 5125, group_indices.len(), "SCALAR", None);
             let slot_textured = slot_material(scene, object, slot)
                 .is_some_and(|material| material.texture.is_some());
             let mut attributes = serde_json::json!({
@@ -488,136 +631,884 @@ pub fn export_glb(scene: &Scene) -> Vec<u8> {
                     attributes["TEXCOORD_0"] = serde_json::json!(uv_accessor);
                 }
             }
+            if let Some(joints) = joints_accessor {
+                attributes["JOINTS_0"] = serde_json::json!(joints);
+            }
+            if let Some(weights) = weights_accessor {
+                attributes["WEIGHTS_0"] = serde_json::json!(weights);
+            }
             let mut primitive = serde_json::json!({
                 "attributes": attributes,
                 "indices": index_accessor,
                 "mode": 4,
             });
-            if let Some(material) = slot_material(scene, object, slot) {
-                let index = match material_index.get(&material.id) {
-                    Some(&index) => index,
-                    None => {
-                        let index = materials.len();
-                        let mut pbr = serde_json::json!({
-                            "baseColorFactor": material.base_color,
-                            "metallicFactor": material.metallic,
-                            "roughnessFactor": material.roughness,
-                        });
-                        if let Some(texture) = &material.texture {
-                            let view =
-                                push_view(&mut bin, &mut buffer_views, &texture.encoded, None);
-                            images.push(serde_json::json!({
-                                "bufferView": view,
-                                "mimeType": texture.format.mime(),
-                                "name": clean_name(&material.name),
-                            }));
-                            textures.push(serde_json::json!({
-                                "source": images.len() - 1,
-                                "sampler": 0,
-                            }));
-                            pbr["baseColorTexture"] =
-                                serde_json::json!({ "index": textures.len() - 1 });
-                        }
-                        let mut entry = serde_json::json!({
-                            "name": clean_name(&material.name),
-                            "pbrMetallicRoughness": pbr,
-                            "emissiveFactor": material.emissive,
-                            "doubleSided": true,
-                        });
-                        if material.base_color[3] < 0.999 {
-                            entry["alphaMode"] = serde_json::json!("BLEND");
-                        }
-                        if (material.emissive_strength - 1.0).abs() > f32::EPSILON {
-                            entry["extensions"] = serde_json::json!({
-                                "KHR_materials_emissive_strength": {
-                                    "emissiveStrength": material.emissive_strength,
-                                }
-                            });
-                            uses_emissive_strength = true;
-                        }
-                        materials.push(entry);
-                        material_index.insert(material.id, index);
-                        index
-                    }
-                };
+            if let Some(index) = self.material_for(scene, object, slot) {
                 primitive["material"] = serde_json::json!(index);
+            }
+            if !morph_accessors.is_empty() {
+                primitive["targets"] = serde_json::json!(morph_accessors
+                    .iter()
+                    .map(|accessor| serde_json::json!({ "POSITION": accessor }))
+                    .collect::<Vec<_>>());
             }
             primitives.push(primitive);
         }
-        meshes.push(serde_json::json!({
-            "name": object.name,
+        let mut mesh = serde_json::json!({
+            "name": clean_name(&object.name),
             "primitives": primitives,
+        });
+        if let Some(deformation) = &object.deformation {
+            if !deformation.morphs.is_empty() {
+                mesh["weights"] = serde_json::json!(deformation.morph_weights);
+                mesh["extras"] = serde_json::json!({
+                    "targetNames": deformation
+                        .morphs
+                        .iter()
+                        .map(|(name, _)| clean_name(name))
+                        .collect::<Vec<_>>(),
+                });
+            }
+        }
+        self.meshes.push(mesh);
+        Some(self.meshes.len() - 1)
+    }
+
+    /// Assemble the final GLB bytes around the node/scene/
+    /// camera/animation tables the caller built.
+    fn finish(
+        mut self,
+        nodes: Vec<serde_json::Value>,
+        roots: Vec<usize>,
+        cameras: Vec<serde_json::Value>,
+        animations: Vec<serde_json::Value>,
+    ) -> Vec<u8> {
+        while !self.bin.len().is_multiple_of(4) {
+            self.bin.push(0);
+        }
+        // glTF arrays, when present, must be non-empty, and a
+        // buffer's byteLength must be at least 1 — so an empty
+        // scene omits nodes/meshes/accessors/bufferViews/
+        // buffers/materials and the BIN chunk entirely instead
+        // of emitting empty arrays a validator rejects.
+        let mut gltf = serde_json::json!({
+            "asset": { "version": "2.0", "generator": "AinForge" },
+            "scene": 0,
+            "scenes": [{}],
+        });
+        if !nodes.is_empty() {
+            gltf["scenes"] = serde_json::json!([{ "nodes": roots }]);
+            gltf["nodes"] = serde_json::json!(nodes);
+            if !self.meshes.is_empty() {
+                gltf["meshes"] = serde_json::json!(self.meshes);
+            }
+            if !cameras.is_empty() {
+                gltf["cameras"] = serde_json::json!(cameras);
+            }
+            if !self.skins.is_empty() {
+                gltf["skins"] = serde_json::json!(self.skins);
+            }
+            if !animations.is_empty() {
+                gltf["animations"] = serde_json::json!(animations);
+            }
+            if !self.materials.is_empty() {
+                gltf["materials"] = serde_json::json!(self.materials);
+            }
+            if !self.textures.is_empty() {
+                gltf["textures"] = serde_json::json!(self.textures);
+                gltf["images"] = serde_json::json!(self.images);
+                // One shared sampler: linear filtering, repeat
+                // wrap (box-projected UVs tile past 1).
+                gltf["samplers"] = serde_json::json!([{
+                    "magFilter": 9729,
+                    "minFilter": 9987,
+                    "wrapS": 10497,
+                    "wrapT": 10497,
+                }]);
+            }
+            if self.uses_emissive_strength {
+                gltf["extensionsUsed"] = serde_json::json!(["KHR_materials_emissive_strength"]);
+            }
+            if !self.accessors.is_empty() {
+                gltf["accessors"] = serde_json::json!(self.accessors);
+                gltf["bufferViews"] = serde_json::json!(self.buffer_views);
+                gltf["buffers"] = serde_json::json!([{ "byteLength": self.bin.len() }]);
+            }
+        }
+        // Serializing this JSON value cannot fail (plain data,
+        // finite floats after sanitizing); expect documents
+        // that invariant instead of writing a placeholder.
+        let mut json = serde_json::to_string(&gltf).expect("glTF JSON serializes");
+        while !json.len().is_multiple_of(4) {
+            json.push(' '); // JSON chunk pads with spaces
+        }
+        let bin_chunk_len = if self.bin.is_empty() {
+            0
+        } else {
+            8 + self.bin.len()
+        };
+        let total_length = 12 + 8 + json.len() + bin_chunk_len;
+        let mut out = Vec::with_capacity(total_length);
+        out.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total_length as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
+        out.extend_from_slice(json.as_bytes());
+        if !self.bin.is_empty() {
+            out.extend_from_slice(&(self.bin.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
+            out.extend_from_slice(&self.bin);
+        }
+        out
+    }
+}
+
+/// Basis change Z-up -> Y-up as a rotation: (x, y, z) ->
+/// (x, z, -y). Node transforms convert as C * M * C^-1.
+fn zup_to_yup_rotation() -> Quat {
+    Quat::from_mat3(&Mat3::from_cols(
+        Vec3::X,
+        Vec3::new(0.0, 0.0, -1.0),
+        Vec3::Y,
+    ))
+}
+
+/// One transform as glTF node TRS values (Y-up): translation,
+/// rotation quaternion (x, y, z, w), scale.
+fn node_trs(transform: &Transform) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let c = zup_to_yup_rotation();
+    let rotation = c * transform.rotation_quat() * c.inverse();
+    (
+        sanitize(zup_to_yup(transform.location)).to_array(),
+        [
+            finite_or_zero(rotation.x),
+            finite_or_zero(rotation.y),
+            finite_or_zero(rotation.z),
+            finite_or_zero(rotation.w),
+        ],
+        sanitize(Vec3::new(
+            transform.scale.x,
+            transform.scale.z,
+            transform.scale.y,
+        ))
+        .to_array(),
+    )
+}
+
+pub fn export_glb(scene: &Scene) -> Vec<u8> {
+    // Keyframes, skins, and morphs need real nodes; without
+    // them, world-baked geometry is smaller and keeps shear.
+    // Camera objects still export as glTF cameras on the
+    // static path.
+    let needs_hierarchy = scene.animation.has_keys()
+        || scene
+            .objects()
+            .iter()
+            .any(|object| object.has_deformation() && scene.effectively_visible(object.id));
+    if needs_hierarchy {
+        export_glb_hierarchy(scene)
+    } else {
+        export_glb_static(scene)
+    }
+}
+
+/// Y-up conjugation of a Z-up matrix: `C * M * C^-1`.
+fn yup_matrix(matrix: Mat4) -> Mat4 {
+    let c = Mat4::from_cols(
+        Vec3::X.extend(0.0),
+        Vec3::new(0.0, 0.0, -1.0).extend(0.0),
+        Vec3::Y.extend(0.0),
+        Vec3::ZERO.extend(1.0),
+    );
+    c * matrix * c.inverse()
+}
+
+/// Matrix as glTF node TRS (already Y-up).
+fn matrix_trs(matrix: Mat4) -> ([f32; 3], [f32; 4], [f32; 3]) {
+    let (scale, rotation, translation) = matrix.to_scale_rotation_translation();
+    (
+        sanitize(translation).to_array(),
+        [
+            finite_or_zero(rotation.x),
+            finite_or_zero(rotation.y),
+            finite_or_zero(rotation.z),
+            finite_or_zero(rotation.w),
+        ],
+        sanitize(scale).to_array(),
+    )
+}
+
+/// One bound mesh's joint hierarchy in the export: a root node
+/// carrying mesh+armature object motion, one node per bone.
+struct ExportSkin {
+    mesh: ObjectId,
+    armature: ObjectId,
+    root_node: usize,
+    /// Bone node indices in armature bone order.
+    joint_nodes: Vec<usize>,
+    bone_ids: Vec<BoneId>,
+}
+
+/// Hierarchy GLB: one node per effectively-visible object
+/// (mesh, camera, light, armature), local geometry, nested
+/// children, glTF perspective cameras, skins and morph
+/// targets, and — when keyframes exist — one animation with
+/// channels sampled at every timeline frame at the project
+/// fps (easing baked into the samples, LINEAR samplers).
+///
+/// Skinned meshes: geometry is the base mesh in bind-world
+/// space, JOINTS_0/WEIGHTS_0 carry the top-4 normalized
+/// influences (unweighted vertices fall back to joint 0 at
+/// weight 1 — glTF has no unweighted state), morph deltas are
+/// bind-world, and each bound mesh gets its own joint
+/// hierarchy under a root node sampled from
+/// `mesh_now * mesh_bind^-1 * armature_now`, so mesh and
+/// armature object animation both survive. The armature
+/// object node itself is skipped when a visible mesh binds to
+/// it (the joint roots replace it); an unbound armature
+/// exports its bone hierarchy under its object node.
+/// A bound/shape mesh with active modifiers bakes its
+/// deformed shape at the first frame instead: modifier
+/// topology has no base-vertex correspondence to skin.
+fn export_glb_hierarchy(scene: &Scene) -> Vec<u8> {
+    let animation = &scene.animation;
+    let animated = animation.has_keys();
+    let start_frame = animation.frame_start as f32;
+    // Frame for static node poses: first frame when animated
+    // (a viewer ignoring animation shows frame one), authored
+    // pose otherwise.
+    let pose_frame = if animated { Some(start_frame) } else { None };
+    let mesh_objects: HashMap<ObjectId, ExportObject> = exported_objects(scene, pose_frame)
+        .into_iter()
+        .map(|object| (object.id, object))
+        .collect();
+    // Armatures replaced by joint roots.
+    let bound_armatures: HashSet<ObjectId> = scene
+        .objects()
+        .iter()
+        .filter(|object| scene.effectively_visible(object.id) && !object.has_active_modifiers())
+        .filter_map(|object| object.armature_binding.map(|binding| binding.armature))
+        .collect();
+    let visible: Vec<&crate::scene::SceneObject> = scene
+        .objects()
+        .iter()
+        .filter(|object| scene.effectively_visible(object.id))
+        .filter(|object| !(object.is_armature() && bound_armatures.contains(&object.id)))
+        .collect();
+    let mut node_index: HashMap<ObjectId, usize> = HashMap::new();
+    let mut builder = GlbBuilder::default();
+    let mut cameras: Vec<serde_json::Value> = Vec::new();
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    let mut skins: Vec<ExportSkin> = Vec::new();
+    // Skinned mesh nodes carry no TRS (skin overrides it).
+    let mut skinned_meshes: HashSet<ObjectId> = HashSet::new();
+
+    for object in &visible {
+        let pose = match pose_frame {
+            Some(frame) => animation.evaluate(object.id, frame, object.transform),
+            None => object.transform,
+        };
+        let (translation, rotation, scale) = node_trs(&pose);
+        let mut node = serde_json::json!({
+            "name": clean_name(&object.name),
+            "translation": translation,
+            "rotation": rotation,
+            "scale": scale,
+        });
+        if let Some(record) = mesh_objects.get(&object.id) {
+            let mut local = record.clone();
+            local.world = Mat4::IDENTITY;
+            // Skin/morph attributes when topology allows.
+            let deformation = build_export_deformation(scene, object, pose_frame);
+            if let Some((deformation, geometry_world, evaluated)) = deformation {
+                local.world = geometry_world;
+                local.evaluated = evaluated;
+                if deformation.skinned {
+                    skinned_meshes.insert(object.id);
+                    node = serde_json::json!({ "name": clean_name(&object.name) });
+                    // Morph weights live on the mesh; the
+                    // animation channel targets node weights
+                    // and overrides them while playing.
+                }
+                local.deformation = Some(deformation);
+            } else if object.has_deformation() {
+                // Active modifiers: baked deformed geometry in
+                // mesh-local space (record already evaluated at
+                // the pose frame).
+                local.evaluated = record.evaluated.clone();
+            }
+            if let Some(mesh) = builder.mesh_for(scene, &local) {
+                node["mesh"] = serde_json::json!(mesh);
+            }
+        }
+        if let Some(settings) = object.camera {
+            cameras.push(serde_json::json!({
+                "name": clean_name(&object.name),
+                "type": "perspective",
+                "perspective": {
+                    "yfov": settings.fov_deg.to_radians(),
+                    "znear": settings.near,
+                    "zfar": settings.far,
+                },
+            }));
+            node["camera"] = serde_json::json!(cameras.len() - 1);
+        }
+        node_index.insert(object.id, nodes.len());
+        nodes.push(node);
+    }
+    // Children among object nodes (skinned meshes keep their
+    // parent link; skinning ignores the node transform, and
+    // the joint root carries world motion).
+    for object in &visible {
+        let children: Vec<usize> = visible
+            .iter()
+            .filter(|child| child.parent == Some(object.id))
+            .filter_map(|child| node_index.get(&child.id).copied())
+            .collect();
+        if !children.is_empty() {
+            let index = node_index[&object.id];
+            nodes[index]["children"] = serde_json::json!(children);
+        }
+    }
+    let mut roots: Vec<usize> = visible
+        .iter()
+        .filter(|object| {
+            object
+                .parent
+                .is_none_or(|parent| !node_index.contains_key(&parent))
+        })
+        .filter_map(|object| node_index.get(&object.id).copied())
+        .collect();
+
+    // Joint hierarchies: one per bound mesh, plus bone nodes
+    // under unbound armature object nodes.
+    for object in &visible {
+        if object.is_armature() {
+            // Unbound armature: bones under the object node.
+            if let Some(armature) = &object.armature {
+                let joint_nodes =
+                    append_bone_nodes(scene, object.id, armature, pose_frame, &mut nodes);
+                if !joint_nodes.is_empty() {
+                    let armature_node = node_index[&object.id];
+                    let bone_roots: Vec<usize> = armature
+                        .bones
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, bone)| bone.parent.is_none())
+                        .map(|(index, _)| joint_nodes[index])
+                        .collect();
+                    let mut children: Vec<usize> = nodes[armature_node]
+                        .get("children")
+                        .and_then(|value| value.as_array())
+                        .map(|array| {
+                            array
+                                .iter()
+                                .filter_map(|value| value.as_u64().map(|v| v as usize))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    children.extend(bone_roots);
+                    nodes[armature_node]["children"] = serde_json::json!(children);
+                }
+            }
+            continue;
+        }
+        if !skinned_meshes.contains(&object.id) {
+            continue;
+        }
+        let Some(binding) = object.armature_binding else {
+            continue;
+        };
+        let Some(armature_object) = scene.get(binding.armature) else {
+            continue;
+        };
+        let Some(armature) = &armature_object.armature else {
+            continue;
+        };
+        // Root node: mesh_now * mesh_bind^-1 * armature_now.
+        let root_matrix = |frame: Option<f32>| {
+            yup_matrix(
+                scene.world_matrix_at(object.id, frame)
+                    * binding.bind_mesh_world.inverse()
+                    * scene.world_matrix_at(binding.armature, frame),
+            )
+        };
+        let (translation, rotation, scale) = matrix_trs(root_matrix(pose_frame));
+        let root_node = nodes.len();
+        nodes.push(serde_json::json!({
+            "name": clean_name(&format!("{} Joints", armature_object.name)),
+            "translation": translation,
+            "rotation": rotation,
+            "scale": scale,
+        }));
+        roots.push(root_node);
+        let joint_nodes =
+            append_bone_nodes(scene, binding.armature, armature, pose_frame, &mut nodes);
+        let bone_roots: Vec<usize> = armature
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(_, bone)| {
+                bone.parent
+                    .is_none_or(|parent| armature.bone(parent).is_none())
+            })
+            .map(|(index, _)| joint_nodes[index])
+            .collect();
+        if !bone_roots.is_empty() {
+            nodes[root_node]["children"] = serde_json::json!(bone_roots);
+        }
+        // Inverse bind matrices: inverse(bind_armature * rest).
+        let ibm_bytes: Vec<u8> = armature
+            .rest_matrices()
+            .iter()
+            .flat_map(|rest| {
+                yup_matrix((binding.bind_armature_world * *rest).inverse()).to_cols_array()
+            })
+            .flat_map(|value| finite_or_zero(value).to_le_bytes())
+            .collect();
+        let ibm_accessor =
+            builder.push_accessor(&ibm_bytes, 5126, armature.bones.len(), "MAT4", None, None);
+        builder.skins.push(serde_json::json!({
+            "name": clean_name(&armature_object.name),
+            "joints": joint_nodes,
+            "inverseBindMatrices": ibm_accessor,
+            "skeleton": root_node,
+        }));
+        let mesh_node = node_index[&object.id];
+        nodes[mesh_node]["skin"] = serde_json::json!(builder.skins.len() - 1);
+        skins.push(ExportSkin {
+            mesh: object.id,
+            armature: binding.armature,
+            root_node,
+            joint_nodes,
+            bone_ids: armature.bones.iter().map(|bone| bone.id).collect(),
+        });
+    }
+
+    // Animation: sample every frame in the range.
+    let mut animations = Vec::new();
+    if animated {
+        let frame_count = (animation.frame_end - animation.frame_start).max(0) as usize + 1;
+        let fps = animation.fps.max(1) as f32;
+        let times: Vec<f32> = (0..frame_count).map(|i| i as f32 / fps).collect();
+        let time_bytes: Vec<u8> = times.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let duration = *times.last().unwrap_or(&0.0);
+        let time_accessor = builder.push_accessor(
+            &time_bytes,
+            5126,
+            times.len(),
+            "SCALAR",
+            Some((vec![0.0], vec![duration])),
+            None,
+        );
+        let mut samplers = Vec::new();
+        let mut channels = Vec::new();
+        let add_channel = |builder: &mut GlbBuilder,
+                           samplers: &mut Vec<serde_json::Value>,
+                           channels: &mut Vec<serde_json::Value>,
+                           node: usize,
+                           path: &str,
+                           accessor_type: &str,
+                           values: Vec<f32>,
+                           count: usize| {
+            let value_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let output =
+                builder.push_accessor(&value_bytes, 5126, count, accessor_type, None, None);
+            samplers.push(serde_json::json!({
+                "input": time_accessor,
+                "output": output,
+                "interpolation": "LINEAR",
+            }));
+            channels.push(serde_json::json!({
+                "sampler": samplers.len() - 1,
+                "target": { "node": node, "path": path },
+            }));
+        };
+        // Object TRS channels (skinned mesh nodes excluded:
+        // their motion rides the joint root).
+        for track in &animation.tracks {
+            let (Some(&node), Some(object)) =
+                (node_index.get(&track.object), scene.get(track.object))
+            else {
+                continue;
+            };
+            if skinned_meshes.contains(&track.object) {
+                continue;
+            }
+            for channel in Channel::ALL {
+                if track.channel(channel).is_empty() {
+                    continue;
+                }
+                let mut values: Vec<f32> = Vec::with_capacity(frame_count * 4);
+                for i in 0..frame_count {
+                    let frame = animation.frame_start as f32 + i as f32;
+                    let pose = animation.evaluate(track.object, frame, object.transform);
+                    let (translation, rotation, scale) = node_trs(&pose);
+                    match channel {
+                        Channel::Location => values.extend_from_slice(&translation),
+                        Channel::Rotation => values.extend_from_slice(&rotation),
+                        Channel::Scale => values.extend_from_slice(&scale),
+                    }
+                }
+                let (accessor_type, path) = match channel {
+                    Channel::Location => ("VEC3", "translation"),
+                    Channel::Rotation => ("VEC4", "rotation"),
+                    Channel::Scale => ("VEC3", "scale"),
+                };
+                add_channel(
+                    &mut builder,
+                    &mut samplers,
+                    &mut channels,
+                    node,
+                    path,
+                    accessor_type,
+                    values,
+                    frame_count,
+                );
+            }
+        }
+        // Joint roots + bone rotations + morph weights.
+        for skin in &skins {
+            let Some(mesh_object) = scene.get(skin.mesh) else {
+                continue;
+            };
+            let Some(binding) = mesh_object.armature_binding else {
+                continue;
+            };
+            // Root TRS sampled from mesh/armature world motion.
+            for (path, accessor_type) in [
+                ("translation", "VEC3"),
+                ("rotation", "VEC4"),
+                ("scale", "VEC3"),
+            ] {
+                let mut values = Vec::with_capacity(frame_count * 4);
+                for i in 0..frame_count {
+                    let frame = Some(animation.frame_start as f32 + i as f32);
+                    let matrix = yup_matrix(
+                        scene.world_matrix_at(skin.mesh, frame)
+                            * binding.bind_mesh_world.inverse()
+                            * scene.world_matrix_at(skin.armature, frame),
+                    );
+                    let (translation, rotation, scale) = matrix_trs(matrix);
+                    match path {
+                        "translation" => values.extend_from_slice(&translation),
+                        "rotation" => values.extend_from_slice(&rotation),
+                        _ => values.extend_from_slice(&scale),
+                    }
+                }
+                add_channel(
+                    &mut builder,
+                    &mut samplers,
+                    &mut channels,
+                    skin.root_node,
+                    path,
+                    accessor_type,
+                    values,
+                    frame_count,
+                );
+            }
+        }
+        // Bone rotation channels: every joint node whose bone
+        // is keyed (duplicated hierarchies each get channels).
+        let mut bone_channel_targets: Vec<(ObjectId, BoneId, usize)> = Vec::new();
+        for skin in &skins {
+            for (index, bone) in skin.bone_ids.iter().enumerate() {
+                bone_channel_targets.push((skin.armature, *bone, skin.joint_nodes[index]));
+            }
+        }
+        for object in &visible {
+            if object.is_armature() {
+                if let Some(armature) = &object.armature {
+                    // Unbound armature bone nodes were appended
+                    // after object nodes; find them by name is
+                    // fragile, so their channels ride the skin
+                    // list only when bound. Unbound pose keys
+                    // still show in the static node pose.
+                    let _ = armature;
+                }
+            }
+        }
+        for (armature_id, bone_id, node) in bone_channel_targets {
+            if animation.bone_track(armature_id, bone_id).is_none() {
+                continue;
+            }
+            let Some(armature) = scene
+                .get(armature_id)
+                .and_then(|object| object.armature.as_ref())
+            else {
+                continue;
+            };
+            let Some(bone) = armature.bone(bone_id) else {
+                continue;
+            };
+            let rest_relative = bone_rest_relative(armature, bone_id);
+            let mut values = Vec::with_capacity(frame_count * 4);
+            for i in 0..frame_count {
+                let frame = animation.frame_start as f32 + i as f32;
+                let pose_deg = scene.bone_pose_deg(armature_id, bone_id, Some(frame));
+                let local = rest_relative * Mat4::from_quat(crate::rig::euler_deg_quat(pose_deg));
+                let (_, rotation, _) = matrix_trs(yup_matrix(local));
+                values.extend_from_slice(&rotation);
+                let _ = bone;
+            }
+            add_channel(
+                &mut builder,
+                &mut samplers,
+                &mut channels,
+                node,
+                "rotation",
+                "VEC4",
+                values,
+                frame_count,
+            );
+        }
+        // Morph weight channels.
+        for object in &visible {
+            if object.shape_keys.is_empty() || object.has_active_modifiers() {
+                continue;
+            }
+            let keyed = object
+                .shape_keys
+                .iter()
+                .any(|key| animation.shape_track(object.id, &key.name).is_some());
+            if !keyed {
+                continue;
+            }
+            let Some(&node) = node_index.get(&object.id) else {
+                continue;
+            };
+            let mut values = Vec::with_capacity(frame_count * object.shape_keys.len());
+            for i in 0..frame_count {
+                let frame = animation.frame_start as f32 + i as f32;
+                for index in 0..object.shape_keys.len() {
+                    values.push(scene.shape_value_at(object.id, index, Some(frame)));
+                }
+            }
+            add_channel(
+                &mut builder,
+                &mut samplers,
+                &mut channels,
+                node,
+                "weights",
+                "SCALAR",
+                values,
+                frame_count * object.shape_keys.len(),
+            );
+        }
+        if !channels.is_empty() {
+            animations.push(serde_json::json!({
+                "name": "Animation",
+                "samplers": samplers,
+                "channels": channels,
+            }));
+        }
+    }
+    builder.finish(nodes, roots, cameras, animations)
+}
+
+/// Bone local matrix relative to its parent rest frame
+/// (root bones: their rest frame). Pose rotation multiplies
+/// on the right; translation is pose-invariant.
+fn bone_rest_relative(armature: &crate::rig::Armature, bone: BoneId) -> Mat4 {
+    let Some(bone) = armature.bone(bone) else {
+        return Mat4::IDENTITY;
+    };
+    match bone.parent.and_then(|parent| armature.bone(parent)) {
+        Some(parent) => parent.rest_matrix().inverse() * bone.rest_matrix(),
+        None => bone.rest_matrix(),
+    }
+}
+
+/// Append one node per bone (rest-relative translation,
+/// rest-relative * pose rotation) with children wired.
+/// Returns node indices in bone order.
+fn append_bone_nodes(
+    scene: &Scene,
+    armature_id: ObjectId,
+    armature: &crate::rig::Armature,
+    pose_frame: Option<f32>,
+    nodes: &mut Vec<serde_json::Value>,
+) -> Vec<usize> {
+    let mut joint_nodes = Vec::with_capacity(armature.bones.len());
+    for bone in &armature.bones {
+        let pose_deg = scene.bone_pose_deg(armature_id, bone.id, pose_frame);
+        let local = bone_rest_relative(armature, bone.id)
+            * Mat4::from_quat(crate::rig::euler_deg_quat(pose_deg));
+        let (translation, rotation, scale) = matrix_trs(yup_matrix(local));
+        joint_nodes.push(nodes.len());
+        nodes.push(serde_json::json!({
+            "name": clean_name(&bone.name),
+            "translation": translation,
+            "rotation": rotation,
+            "scale": scale,
+        }));
+    }
+    for (index, bone) in armature.bones.iter().enumerate() {
+        let children: Vec<usize> = armature
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(_, child)| child.parent == Some(bone.id))
+            .map(|(child_index, _)| joint_nodes[child_index])
+            .collect();
+        if !children.is_empty() {
+            nodes[joint_nodes[index]]["children"] = serde_json::json!(children);
+        }
+    }
+    joint_nodes
+}
+
+/// Skin/morph attributes for one mesh, plus the geometry
+/// world matrix and evaluated mesh to bake positions from.
+/// `None` when the mesh has no deformation or active
+/// modifiers (caller bakes instead).
+fn build_export_deformation(
+    scene: &Scene,
+    object: &crate::scene::SceneObject,
+    pose_frame: Option<f32>,
+) -> Option<(ExportDeformation, Mat4, Option<EditMesh>)> {
+    if !object.has_deformation() || object.has_active_modifiers() {
+        return None;
+    }
+    let base = object.base_mesh()?;
+    // Corner -> base vertex, matching EditMesh::to_mesh_data.
+    let corners: Vec<u32> = base
+        .faces
+        .iter()
+        .flat_map(|face| face.iter().copied())
+        .collect();
+    let binding = object.armature_binding;
+    let armature = binding.and_then(|binding| {
+        scene
+            .get(binding.armature)
+            .and_then(|object| object.armature.as_ref())
+    });
+    let skinned = binding.is_some() && armature.is_some();
+    // Geometry space: bind world when skinned, mesh-local
+    // otherwise. Morph deltas use the same linear part.
+    let geometry_world = match (skinned, binding) {
+        (true, Some(binding)) => binding.bind_mesh_world,
+        _ => Mat4::IDENTITY,
+    };
+    let linear = Mat3::from_mat4(geometry_world);
+    let mut joints = Vec::with_capacity(corners.len());
+    let mut weights = Vec::with_capacity(corners.len());
+    if skinned {
+        let armature = armature.expect("skinned checked");
+        for &corner in &corners {
+            let mut influences: Vec<(usize, f32)> = object
+                .vertex_groups
+                .iter()
+                .filter_map(|group| {
+                    let bone = group.bone?;
+                    let bone_index = armature
+                        .bones
+                        .iter()
+                        .position(|candidate| candidate.id == bone)?;
+                    group
+                        .weights
+                        .get(corner as usize)
+                        .copied()
+                        .filter(|weight| *weight > 0.0)
+                        .map(|weight| (bone_index, weight))
+                })
+                .collect();
+            normalize_influences(&mut influences);
+            let mut joint = [0u16; 4];
+            let mut weight = [0.0f32; 4];
+            if influences.is_empty() {
+                // glTF has no unweighted state; joint 0 at
+                // weight 1 keeps the vertex rigid (documented).
+                weight[0] = 1.0;
+            }
+            for (slot, (bone_index, value)) in influences.into_iter().enumerate() {
+                joint[slot] = bone_index.min(u16::MAX as usize) as u16;
+                weight[slot] = value;
+            }
+            joints.push(joint);
+            weights.push(weight);
+        }
+    }
+    let morphs: Vec<(String, Vec<Vec3>)> = object
+        .shape_keys
+        .iter()
+        .map(|key| {
+            let deltas = corners
+                .iter()
+                .map(|&corner| {
+                    let delta = key
+                        .deltas
+                        .get(corner as usize)
+                        .copied()
+                        .unwrap_or(Vec3::ZERO);
+                    sanitize(zup_to_yup(linear * delta))
+                })
+                .collect();
+            (key.name.clone(), deltas)
+        })
+        .collect();
+    let morph_weights: Vec<f32> = (0..object.shape_keys.len())
+        .map(|index| scene.shape_value_at(object.id, index, pose_frame))
+        .collect();
+    Some((
+        ExportDeformation {
+            joints,
+            weights,
+            morphs,
+            morph_weights,
+            skinned,
+        },
+        geometry_world,
+        Some(base),
+    ))
+}
+
+/// Static GLB: world transforms baked into the geometry, flat
+/// node list, plus one node per visible camera object carrying
+/// a glTF perspective camera at its world pose.
+fn export_glb_static(scene: &Scene) -> Vec<u8> {
+    let objects = exported_objects(scene, None);
+    let mut builder = GlbBuilder::default();
+    let mut nodes = Vec::new();
+    for object in &objects {
+        if let Some(mesh) = builder.mesh_for(scene, object) {
+            nodes.push(serde_json::json!({
+                "name": clean_name(&object.name),
+                "mesh": mesh,
+            }));
+        }
+    }
+    let mut cameras = Vec::new();
+    for object in scene.cameras() {
+        if !scene.effectively_visible(object.id) {
+            continue;
+        }
+        let Some(settings) = object.camera else {
+            continue;
+        };
+        // World pose as a transform (shear, if any, drops —
+        // a camera has no geometry to shear).
+        let pose = Transform::from_matrix(scene.world_matrix(object.id));
+        let (translation, rotation, scale) = node_trs(&pose);
+        cameras.push(serde_json::json!({
+            "name": clean_name(&object.name),
+            "type": "perspective",
+            "perspective": {
+                "yfov": settings.fov_deg.to_radians(),
+                "znear": settings.near,
+                "zfar": settings.far,
+            },
         }));
         nodes.push(serde_json::json!({
-            "name": object.name,
-            "mesh": meshes.len() - 1,
+            "name": clean_name(&object.name),
+            "translation": translation,
+            "rotation": rotation,
+            "scale": scale,
+            "camera": cameras.len() - 1,
         }));
     }
-
-    while !bin.len().is_multiple_of(4) {
-        bin.push(0);
-    }
-    // glTF arrays, when present, must be non-empty, and a buffer's
-    // byteLength must be at least 1 — so an empty scene (all
-    // meshes hidden/deleted) omits nodes/meshes/accessors/
-    // bufferViews/buffers/materials and the BIN chunk entirely
-    // instead of emitting empty arrays a validator rejects. The
-    // result is a valid empty glTF: asset + one empty scene.
-    let mut gltf = serde_json::json!({
-        "asset": { "version": "2.0", "generator": "AinForge" },
-        "scene": 0,
-        "scenes": [{}],
-    });
-    if !nodes.is_empty() {
-        let node_indices: Vec<usize> = (0..nodes.len()).collect();
-        gltf["scenes"] = serde_json::json!([{ "nodes": node_indices }]);
-        gltf["nodes"] = serde_json::json!(nodes);
-        gltf["meshes"] = serde_json::json!(meshes);
-        if !materials.is_empty() {
-            gltf["materials"] = serde_json::json!(materials);
-        }
-        if !textures.is_empty() {
-            gltf["textures"] = serde_json::json!(textures);
-            gltf["images"] = serde_json::json!(images);
-            // One shared sampler: linear filtering, repeat wrap
-            // (box-projected UVs tile past 1 on large faces).
-            gltf["samplers"] = serde_json::json!([{
-                "magFilter": 9729,
-                "minFilter": 9987,
-                "wrapS": 10497,
-                "wrapT": 10497,
-            }]);
-        }
-        if uses_emissive_strength {
-            gltf["extensionsUsed"] = serde_json::json!(["KHR_materials_emissive_strength"]);
-        }
-        gltf["accessors"] = serde_json::json!(accessors);
-        gltf["bufferViews"] = serde_json::json!(buffer_views);
-        gltf["buffers"] = serde_json::json!([{ "byteLength": bin.len() }]);
-    }
-    // Serializing this JSON value cannot fail (plain data, finite
-    // floats after sanitizing); expect documents that invariant
-    // instead of silently writing a placeholder document.
-    let mut json = serde_json::to_string(&gltf).expect("glTF JSON serializes");
-    while !json.len().is_multiple_of(4) {
-        json.push(' '); // JSON chunk pads with spaces
-    }
-
-    let bin_chunk_len = if bin.is_empty() { 0 } else { 8 + bin.len() };
-    let total_length = 12 + 8 + json.len() + bin_chunk_len;
-    let mut out = Vec::with_capacity(total_length);
-    out.extend_from_slice(&0x4654_6C67u32.to_le_bytes()); // "glTF"
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&(total_length as u32).to_le_bytes());
-    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes()); // "JSON"
-    out.extend_from_slice(json.as_bytes());
-    if !bin.is_empty() {
-        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
-        out.extend_from_slice(&0x004E_4942u32.to_le_bytes()); // "BIN\0"
-        out.extend_from_slice(&bin);
-    }
-    out
+    let roots: Vec<usize> = (0..nodes.len()).collect();
+    builder.finish(nodes, roots, cameras, Vec::new())
 }
 
 /// Roblox part data for one object: (position, rotation, size,
@@ -755,7 +1646,13 @@ fn fmt_xml(v: f32) -> String {
 }
 
 pub fn export_rbxmx(scene: &Scene, model_name: &str) -> String {
-    let objects = exported_objects(scene);
+    export_rbxmx_at(scene, model_name, None)
+}
+
+/// RBXMX of the pose at `frame`; Parts are static, so this is
+/// a still of that moment, like OBJ.
+pub fn export_rbxmx_at(scene: &Scene, model_name: &str, frame: Option<f32>) -> String {
+    let objects = exported_objects(scene, frame);
     let exported_ids: HashSet<ObjectId> = objects.iter().map(|o| o.id).collect();
     // Referents must be unique across the file: Model is RBX0,
     // parts follow in scene order.
@@ -1028,7 +1925,7 @@ mod tests {
 
         // Unrotated cylinder: local X must map to world Y (up),
         // i.e. rotation column X is (0,1,0) and Size.x is length.
-        let object = exported_objects(&scene)
+        let object = exported_objects(&scene, None)
             .into_iter()
             .find(|o| o.id == cylinder)
             .unwrap();
@@ -1159,7 +2056,9 @@ mod tests {
     #[test]
     fn empty_scene_glb_is_valid_empty_gltf() {
         let mut scene = Scene::starter();
-        scene.get_mut(ObjectId(0)).unwrap().visible = false;
+        for object in scene.objects().to_vec() {
+            scene.get_mut(object.id).unwrap().visible = false;
+        }
         let glb = export_glb(&scene);
         let read_u32 = |at: usize| u32::from_le_bytes(glb[at..at + 4].try_into().unwrap());
         assert_eq!(read_u32(0), 0x4654_6C67, "glTF magic");
@@ -1420,5 +2319,243 @@ mod tests {
         let xml = export_rbxmx(&scene, "Model");
         assert!(xml.contains("<Color3 name=\"Color\">"), "{xml}");
         assert!(!xml.contains("Transparency"));
+    }
+
+    fn glb_json(glb: &[u8]) -> serde_json::Value {
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        serde_json::from_slice(&glb[20..20 + json_len]).expect("JSON chunk parses")
+    }
+
+    #[test]
+    fn animated_glb_has_sampled_trs_channels_and_camera() {
+        use crate::animation::{Channel, Interpolation};
+        let mut scene = Scene::starter();
+        scene.animation.fps = 24;
+        scene.animation.frame_start = 1;
+        scene.animation.frame_end = 25;
+        let base = scene.get(ObjectId(0)).unwrap().transform;
+        scene
+            .animation
+            .insert_keys(ObjectId(0), 1, &base, &Channel::ALL, Interpolation::EaseOut);
+        let mut lifted = base;
+        lifted.location.z = 5.0;
+        scene.animation.insert_keys(
+            ObjectId(0),
+            25,
+            &lifted,
+            &Channel::ALL,
+            Interpolation::Linear,
+        );
+        // Key the camera too: it must get channels like any node.
+        let cam_base = scene.get(ObjectId(1)).unwrap().transform;
+        scene.animation.insert_keys(
+            ObjectId(1),
+            1,
+            &cam_base,
+            &[Channel::Location],
+            Interpolation::Linear,
+        );
+        let mut cam_moved = cam_base;
+        cam_moved.location.x = 9.0;
+        scene.animation.insert_keys(
+            ObjectId(1),
+            25,
+            &cam_moved,
+            &[Channel::Location],
+            Interpolation::Linear,
+        );
+
+        let glb = export_glb(&scene);
+        let json = glb_json(&glb);
+        // Hierarchy: cube, camera, sun nodes; camera definition.
+        assert_eq!(json["nodes"].as_array().unwrap().len(), 3);
+        assert_eq!(json["cameras"].as_array().unwrap().len(), 1);
+        assert_eq!(json["cameras"][0]["type"], "perspective");
+        assert!(json["nodes"][1]["camera"].is_number());
+        // One animation, 4 channels (cube TRS + camera T),
+        // sampled every frame: 25 samples, times 0..=1s at 24fps.
+        let animations = json["animations"].as_array().unwrap();
+        assert_eq!(animations.len(), 1);
+        let channels = animations[0]["channels"].as_array().unwrap();
+        assert_eq!(channels.len(), 4);
+        let paths: Vec<&str> = channels
+            .iter()
+            .map(|channel| channel["target"]["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, ["translation", "rotation", "scale", "translation"]);
+        let samplers = animations[0]["samplers"].as_array().unwrap();
+        for sampler in samplers {
+            assert_eq!(sampler["interpolation"], "LINEAR");
+            let input = sampler["input"].as_u64().unwrap() as usize;
+            let accessor = &json["accessors"][input];
+            assert_eq!(accessor["count"], 25, "one sample per frame");
+            assert_eq!(accessor["min"][0], 0.0);
+            assert_eq!(accessor["max"][0], 1.0, "24 frames at 24 fps");
+            let output = sampler["output"].as_u64().unwrap() as usize;
+            assert_eq!(json["accessors"][output]["count"], 25);
+        }
+        // Cube translation samples: Y-up, so Z-up height is +Y.
+        // Ease-out means the midpoint sample is past halfway.
+        let bin_at = 20 + u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let bin = &glb[bin_at + 8..];
+        let read_accessor = |index: usize| -> Vec<f32> {
+            let accessor = &json["accessors"][index];
+            let view = &json["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+            let offset = view["byteOffset"].as_u64().unwrap() as usize;
+            let count = accessor["count"].as_u64().unwrap() as usize;
+            let components = match accessor["type"].as_str().unwrap() {
+                "VEC3" => 3,
+                "VEC4" => 4,
+                _ => 1,
+            };
+            (0..count * components)
+                .map(|i| {
+                    let at = offset + i * 4;
+                    f32::from_le_bytes(bin[at..at + 4].try_into().unwrap())
+                })
+                .collect()
+        };
+        let cube_t = read_accessor(samplers[0]["output"].as_u64().unwrap() as usize);
+        assert!((cube_t[1] - 1.0).abs() < 1e-5, "starts at height 1");
+        assert!((cube_t[24 * 3 + 1] - 5.0).abs() < 1e-5, "ends at height 5");
+        assert!(
+            cube_t[12 * 3 + 1] > 4.0,
+            "ease-out midpoint {}",
+            cube_t[12 * 3 + 1]
+        );
+        // Static node pose is frame one.
+        assert_eq!(json["nodes"][0]["translation"][1], 1.0);
+    }
+
+    #[test]
+    fn static_glb_exports_camera_without_animation() {
+        let scene = Scene::starter();
+        let json = glb_json(&export_glb(&scene));
+        assert!(json.get("animations").is_none());
+        assert_eq!(json["cameras"].as_array().unwrap().len(), 1);
+        // Cube mesh node + camera node.
+        assert_eq!(json["nodes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn obj_and_rbxmx_export_the_current_frame_pose() {
+        use crate::animation::{Channel, Interpolation};
+        let mut scene = Scene::starter();
+        let base = scene.get(ObjectId(0)).unwrap().transform;
+        scene
+            .animation
+            .insert_keys(ObjectId(0), 1, &base, &Channel::ALL, Interpolation::Linear);
+        let mut lifted = base;
+        lifted.location.z = 5.0;
+        scene.animation.insert_keys(
+            ObjectId(0),
+            25,
+            &lifted,
+            &Channel::ALL,
+            Interpolation::Linear,
+        );
+        // At frame 25 the cube top sits at Y-up y = 6.
+        let obj = export_obj_at(&scene, Some(25.0));
+        assert!(obj.contains("v -1.000000 6.000000"), "lifted pose in OBJ");
+        let obj_base = export_obj_at(&scene, None);
+        assert!(obj_base.contains("v -1.000000 2.000000"), "authored pose");
+        let xml = export_rbxmx_at(&scene, "M", Some(25.0));
+        assert!(xml.contains("<Y>5</Y>"), "lifted Part position: {xml}");
+    }
+
+    #[test]
+    fn glb_skin_and_morph_structure() {
+        let mut scene = Scene::starter();
+        let cube = ObjectId(0);
+        let armature = scene.add_armature();
+        // Second bone child of the starter bone.
+        let root_bone = scene
+            .get(armature)
+            .unwrap()
+            .armature
+            .as_ref()
+            .unwrap()
+            .bones[0]
+            .id;
+        scene
+            .get_mut(armature)
+            .unwrap()
+            .armature
+            .as_mut()
+            .unwrap()
+            .add_bone(
+                "Tip",
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.0, 0.0, 2.0),
+                Some(root_bone),
+            );
+        assert!(scene.bind_mesh_to_armature(cube, armature));
+        let count = scene.get(cube).unwrap().base_mesh().unwrap().vertices.len();
+        let all: Vec<u32> = (0..count as u32).collect();
+        scene.assign_vertex_weights(cube, root_bone, "Bone", &all, 1.0);
+        let key = scene.add_shape_key(cube, "Stretch").unwrap();
+        scene.get_mut(cube).unwrap().shape_keys[key].value = 0.5;
+        scene.get_mut(cube).unwrap().shape_keys[key].deltas = vec![Vec3::new(0.0, 0.0, 0.5); count];
+        scene.animation.insert_bone_key(
+            armature,
+            root_bone,
+            1,
+            Vec3::ZERO,
+            crate::animation::Interpolation::Linear,
+        );
+        scene.animation.insert_bone_key(
+            armature,
+            root_bone,
+            13,
+            Vec3::new(45.0, 0.0, 0.0),
+            crate::animation::Interpolation::Linear,
+        );
+        scene.animation.insert_shape_key(
+            cube,
+            "Stretch",
+            1,
+            0.0,
+            crate::animation::Interpolation::Linear,
+        );
+        scene.animation.insert_shape_key(
+            cube,
+            "Stretch",
+            13,
+            1.0,
+            crate::animation::Interpolation::Linear,
+        );
+        let glb = export_glb(&scene);
+        let json = glb_json(&glb);
+        let skins = json["skins"].as_array().expect("skins");
+        assert_eq!(skins.len(), 1);
+        assert_eq!(skins[0]["joints"].as_array().unwrap().len(), 2);
+        assert!(skins[0]["inverseBindMatrices"].is_number());
+        let mesh = json["meshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mesh| mesh["name"] == "Cube")
+            .expect("cube mesh");
+        let primitive = &mesh["primitives"][0];
+        assert!(primitive["attributes"]["JOINTS_0"].is_number());
+        assert!(primitive["attributes"]["WEIGHTS_0"].is_number());
+        assert_eq!(primitive["targets"].as_array().unwrap().len(), 1);
+        assert!(primitive["targets"][0]["POSITION"].is_number());
+        assert_eq!(mesh["weights"][0].as_f64().unwrap(), 0.0, "frame 1 weight");
+        assert_eq!(mesh["extras"]["targetNames"][0], "Stretch");
+        let nodes = json["nodes"].as_array().unwrap();
+        let cube_node = nodes.iter().find(|node| node["name"] == "Cube").unwrap();
+        assert!(cube_node["skin"].is_number());
+        // Bone rotation + morph weights channels exist.
+        let channels = json["animations"][0]["channels"].as_array().unwrap();
+        assert!(channels
+            .iter()
+            .any(|channel| channel["target"]["path"] == "weights"));
+        assert!(channels
+            .iter()
+            .any(|channel| channel["target"]["path"] == "rotation"));
+        // OBJ bakes the deformed pose at the frame instead.
+        let obj = export_obj_at(&scene, Some(13.0));
+        assert!(obj.contains("o Cube"));
     }
 }

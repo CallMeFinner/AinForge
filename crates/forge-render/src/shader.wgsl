@@ -19,7 +19,9 @@
 // 4 edit cage (PBR with backface tint),
 // 5 ground (cheap diffuse-only shading, horizon fade to the
 // clear color; no texture fetch, no GGX — the floor covers
-// half the viewport, so it must not pay the object price).
+// half the viewport, so it must not pay the object price),
+// 6 weight overlay (vertex colors, hemisphere shade only so
+// the weight ramp reads at any material/lighting).
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -204,11 +206,14 @@ fn shadow_factor(
         pcf *= 0.25;
     }
     let shadowed = mix(SHADOW_FLOOR, 1.0, pcf);
-    // Fade to fully lit near the map border (8% of the map):
-    // a shadow that runs off the fitted frustum dissolves
-    // instead of ending on the frustum's straight edge.
+    // Fade to fully lit near the map border (16% of the map,
+    // widened from 8%: the slab edge still showed at the side
+    // of the ground on the phone). A shadow that runs off the
+    // fitted frustum dissolves instead of ending on the
+    // frustum's straight edge; the CPU bounds fit also pads
+    // wider now so real shadows rarely reach this band.
     let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    let edge_fade = smoothstep(0.0, 0.08, edge);
+    let edge_fade = smoothstep(0.0, 0.16, edge);
     return mix(1.0, shadowed, edge_fade);
 }
 
@@ -368,6 +373,16 @@ fn shade_ground(in: VertexOut, front: bool) -> vec4<f32> {
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let mode = u.light.w;
+    if (mode > 5.5) {
+        // Weight overlay: vertex color with a cheap hemisphere
+        // term so the form still reads under the ramp.
+        var n = normalize(in.normal);
+        if (!front) {
+            n = -n;
+        }
+        let shade = 0.55 + 0.45 * (n.z * 0.5 + 0.5);
+        return vec4<f32>(in.color.rgb * shade, 1.0);
+    }
     if (mode > 4.5) {
         return shade_ground(in, front);
     }

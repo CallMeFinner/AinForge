@@ -73,6 +73,10 @@ struct Press {
     /// This press is drawing a box-select rectangle (edit mode
     /// with the Box toggle on); moves resize it, release picks.
     box_select: bool,
+    /// This press is a sculpt stroke (sculpt mode, one
+    /// finger); moves lay dabs, release commits one undo
+    /// entry. It never orbits, even off the mesh.
+    sculpt: bool,
     /// Leftover finger after its pinch partner lifted. It must
     /// not orbit/pan until it lifts and presses again (or a
     /// new finger joins and pinch resumes from fresh
@@ -203,14 +207,19 @@ impl App {
         if multi_touch {
             // A second finger turns the gesture into pan/pinch; a
             // gizmo drag in progress is abandoned, not committed.
+            // A sculpt stroke commits instead: the user added a
+            // finger to orbit the work they just made, and the
+            // stroke becomes its one undo entry.
             if self.editor.gizmo_active() {
                 self.editor.gizmo_cancel();
             }
             self.editor.box_cancel();
+            self.editor.sculpt_release();
             for press in self.presses.values_mut() {
                 press.multi_touch = true;
                 press.gizmo = false;
                 press.box_select = false;
+                press.sculpt = false;
             }
         }
         // Box select owns the drag while its toggle is on.
@@ -219,6 +228,14 @@ impl App {
         if box_select {
             self.editor.box_begin(self.to_points(pos));
         }
+        // Sculpt mode: one finger always sculpts (the editor
+        // owns the press even on a miss, so a stroke can never
+        // turn into an orbit). Two fingers orbit/pan/pinch.
+        let sculpt = in_viewport
+            && !multi_touch
+            && !force_pan
+            && !box_select
+            && self.editor.sculpt_press(self.to_points(pos));
         // Transform tools grab a gizmo axis first; a press that
         // misses every axis falls through to orbiting, so the
         // viewport never feels dead.
@@ -226,6 +243,7 @@ impl App {
             && !multi_touch
             && !force_pan
             && !box_select
+            && !sculpt
             && self.editor.gizmo_press(self.to_points(pos));
         let now = Instant::now();
         self.presses.insert(
@@ -240,6 +258,7 @@ impl App {
                 multi_touch,
                 gizmo,
                 box_select,
+                sculpt,
                 dead: false,
                 last_move: now,
                 camera_drag: false,
@@ -307,6 +326,7 @@ impl App {
         let force_pan = press.force_pan;
         let gizmo = press.gizmo;
         let box_select = press.box_select;
+        let sculpt = press.sculpt;
         let dead = press.dead;
         press.last = pos;
         if !was_in_viewport || dead {
@@ -320,6 +340,10 @@ impl App {
         }
         if box_select {
             self.editor.box_drag_to(self.to_points(pos));
+            return;
+        }
+        if sculpt {
+            self.editor.sculpt_drag_to(self.to_points(pos));
             return;
         }
 
@@ -346,6 +370,9 @@ impl App {
         // Single finger: apply 1:1 so the scene tracks the
         // finger, and record the smoothed velocity for the
         // release glide.
+        // Orbiting/panning exits look-through-camera first,
+        // like Blender camera view, then moves the orbit cam.
+        self.editor.exit_look_through();
         let pan_drag =
             force_pan || (self.editor.tool == Tool::Pan && self.editor.mode == Mode::Object);
         if pan_drag {
@@ -358,7 +385,8 @@ impl App {
         } else {
             // Select, Orbit, and transform-tool drags that
             // missed the gizmo all orbit. (Pan is Object-mode
-            // only; edit drags orbit.)
+            // only; edit drags orbit, sculpt drags never reach
+            // here — the sculpt press owns them above.)
             self.editor.camera.orbit(delta.0 as f32, delta.1 as f32);
             self.motion
                 .note_orbit(delta.0 as f32, delta.1 as f32, event_dt);
@@ -374,6 +402,7 @@ impl App {
     /// Zoom is queued, not applied — `render` steps it toward
     /// the goal each frame, absorbing per-event noise.
     fn pinch_moved(&mut self) {
+        self.editor.exit_look_through();
         let Some((a, b)) = self.pinch_positions() else {
             return;
         };
@@ -426,6 +455,7 @@ impl App {
                     remaining.multi_touch = true;
                     remaining.gizmo = false;
                     remaining.box_select = false;
+                    remaining.sculpt = false;
                     remaining.camera_drag = false;
                 }
             }
@@ -443,6 +473,17 @@ impl App {
                 && press.max_moved > TAP_SLOP_PX
                 && press.last_move.elapsed().as_millis() <= INERTIA_RECENCY_MS;
             self.motion.release(allow_inertia);
+        }
+        if press.sculpt {
+            // Lift commits the stroke as one undo entry; a
+            // cancelled touch abandons it and restores the
+            // pre-stroke mesh.
+            if cancelled {
+                self.editor.sculpt_cancel();
+            } else {
+                self.editor.sculpt_release();
+            }
+            return;
         }
         if press.gizmo {
             if cancelled {
@@ -490,6 +531,10 @@ impl App {
             self.editor.edit_tap(self.to_points(pos));
             return;
         }
+        if self.editor.mode == Mode::Rig {
+            self.editor.rig_tap(self.to_points(pos));
+            return;
+        }
         let (_, _, w, h) = self.viewport_px();
         let (ndc_x, ndc_y) = self.ndc_of(pos);
         // Light icons first: they are small screen-space
@@ -498,8 +543,18 @@ impl App {
             self.editor.scene.selected = Some(light);
             return;
         }
-        let ray = self.editor.camera.ray(ndc_x, ndc_y, w / h);
-        self.editor.scene.selected = self.editor.scene.pick(ray);
+        if let Some(camera) = self.editor.pick_camera_icon(self.to_points(pos)) {
+            self.editor.scene.selected = Some(camera);
+            return;
+        }
+        if let Some((armature, bone)) = self.editor.pick_bone(self.to_points(pos)) {
+            self.editor.scene.selected = Some(armature);
+            self.editor.set_selected_bone(Some(bone));
+            return;
+        }
+        let ray = self.editor.view_camera().ray(ndc_x, ndc_y, w / h);
+        let frame = self.editor.preview_frame();
+        self.editor.scene.selected = self.editor.scene.pick_at(ray, frame);
     }
 
     fn render(&mut self) {
@@ -602,12 +657,9 @@ impl App {
         // frame so the status lands in the same redraw.
         if let Some(request) = self.editor.take_render_request() {
             let render_scene = self.editor.render_frame_scene(request.quality);
-            let result = gpu.render_png(
-                &self.editor.camera,
-                &render_scene,
-                request.width,
-                request.height,
-            );
+            let (render_camera, _) = self.editor.render_view_camera();
+            let result =
+                gpu.render_png(&render_camera, &render_scene, request.width, request.height);
             self.editor.finish_render(result);
         }
         // Publish job: 512px thumbnail render, then the editor
@@ -615,7 +667,8 @@ impl App {
         if self.editor.take_publish_thumbnail_request() {
             let quality = self.editor.quality;
             let render_scene = self.editor.render_frame_scene(quality);
-            let result = gpu.render_thumbnail_png(&self.editor.camera, &render_scene);
+            let (render_camera, _) = self.editor.render_view_camera();
+            let result = gpu.render_thumbnail_png(&render_camera, &render_scene);
             self.editor.finish_publish_thumbnail(result);
         }
 
@@ -628,7 +681,7 @@ impl App {
             full_output.pixels_per_point,
             viewport_px,
             self.editor.quality.scale(),
-            &self.editor.camera,
+            &self.editor.view_camera(),
             frame_scene,
         );
     }
@@ -762,6 +815,7 @@ impl ApplicationHandler for App {
                 // Queued damped zoom toward the cursor, like
                 // pinch toward the midpoint.
                 if self.viewport_gesture_at(self.cursor) {
+                    self.editor.exit_look_through();
                     let lines = match delta {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(p) => p.y as f32 / 40.0,

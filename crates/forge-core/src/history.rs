@@ -16,6 +16,39 @@ use crate::scene::Scene;
 
 /// Oldest entries drop off past this many undo steps.
 const MAX_ENTRIES: usize = 100;
+/// Estimated snapshot memory budget across the undo stack.
+/// Sculpting a near-cap mesh (50,000 vertices) makes each
+/// entry hold two full mesh copies; 100 of those would be
+/// hundreds of megabytes on a phone. Past the budget the
+/// oldest entries drop first, so a big-mesh session keeps
+/// fewer, still-exact undo steps instead of running the
+/// phone out of memory. Small scenes never reach it and keep
+/// all [`MAX_ENTRIES`] steps.
+const MAX_SNAPSHOT_BYTES: usize = 96 * 1024 * 1024;
+
+/// Rough heap size of a scene snapshot: edited meshes dominate
+/// (vertices plus per-face vectors). Pristine primitives and
+/// Arc-shared textures clone cheap and are not counted.
+fn estimated_bytes(scene: &Scene) -> usize {
+    // Keyframes are small (frame + Vec3 + easing) but a dense
+    // track set still counts against the budget.
+    let animation_bytes = scene.animation.key_count() * 24;
+    animation_bytes
+        + scene
+            .objects()
+            .iter()
+            .filter_map(|object| object.edited_mesh.as_ref())
+            .map(|mesh| {
+                mesh.vertices.len() * 12
+                    + mesh
+                        .faces
+                        .iter()
+                        .map(|face| 24 + face.len() * 4)
+                        .sum::<usize>()
+                    + mesh.face_materials.len() * 2
+            })
+            .sum::<usize>()
+}
 
 struct Entry {
     label: String,
@@ -46,6 +79,7 @@ impl History {
         while self.undo_stack.len() > MAX_ENTRIES {
             self.undo_stack.pop_front();
         }
+        self.trim_to_budget();
         self.redo_stack.clear();
     }
 
@@ -84,6 +118,22 @@ impl History {
     pub fn amend_last_after(&mut self, after: Scene) {
         if let Some(entry) = self.undo_stack.back_mut() {
             entry.after = after;
+        }
+        self.trim_to_budget();
+    }
+
+    /// Drop oldest entries until the estimated snapshot size
+    /// fits the budget. The newest entry always stays, even
+    /// if it alone is over budget: one exact undo beats none.
+    fn trim_to_budget(&mut self) {
+        let mut total: usize = self
+            .undo_stack
+            .iter()
+            .map(|entry| estimated_bytes(&entry.before) + estimated_bytes(&entry.after))
+            .sum();
+        while self.undo_stack.len() > 1 && total > MAX_SNAPSHOT_BYTES {
+            let dropped = self.undo_stack.pop_front().expect("len checked");
+            total -= estimated_bytes(&dropped.before) + estimated_bytes(&dropped.after);
         }
     }
 
@@ -152,6 +202,39 @@ mod tests {
         assert_eq!(undos, MAX_ENTRIES);
         // The 5 oldest adds survive because their entries dropped.
         assert_eq!(scene.objects().len(), 3 + 5);
+    }
+
+    #[test]
+    fn byte_budget_drops_oldest_big_mesh_entries() {
+        // A sculpt-sized mesh in every snapshot: the entry cap
+        // alone would keep 100 copies, the byte budget must
+        // trim oldest-first while the newest undo stays exact.
+        use crate::edit_mesh::EditMesh;
+        let mut scene = Scene::starter();
+        let big = EditMesh::new(
+            vec![glam::Vec3::ZERO; 50_000],
+            (0..49_998).map(|i| vec![i, i + 1, i + 2]).collect(),
+        );
+        scene.get_mut(ObjectId(0)).unwrap().edited_mesh = Some(big);
+        let mut history = History::new();
+        for n in 0..40 {
+            let before = scene.clone();
+            scene
+                .get_mut(ObjectId(0))
+                .unwrap()
+                .edited_mesh
+                .as_mut()
+                .unwrap()
+                .vertices[0]
+                .x = n as f32;
+            history.record(&format!("Sculpt {n}"), before, scene.clone());
+        }
+        let mut undos = 0;
+        while history.undo(&mut scene).is_some() {
+            undos += 1;
+        }
+        assert!(undos >= 1, "newest entry always kept");
+        assert!(undos < 40, "budget trimmed old entries, kept {undos}");
     }
 
     #[test]

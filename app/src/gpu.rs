@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use forge_core::OrbitCamera;
+use forge_core::ViewCamera;
 use forge_render::{FrameScene, Renderer, CLEAR_COLOR, DEPTH_FORMAT};
 use winit::window::Window;
 
@@ -147,7 +147,7 @@ impl Gpu {
         pixels_per_point: f32,
         viewport_px: (f32, f32, f32, f32),
         render_scale: f32,
-        camera: &OrbitCamera,
+        camera: &ViewCamera,
         scene: FrameScene,
     ) {
         let size = window.inner_size();
@@ -346,7 +346,7 @@ impl Gpu {
     /// GPU readback finishes; the editor sets status around it.
     pub fn render_png(
         &mut self,
-        camera: &OrbitCamera,
+        camera: &ViewCamera,
         scene: &FrameScene,
         width: u32,
         height: u32,
@@ -358,7 +358,7 @@ impl Gpu {
     /// 512x512 thumbnail PNG for gallery publish (Phase 3B).
     pub fn render_thumbnail_png(
         &mut self,
-        camera: &OrbitCamera,
+        camera: &ViewCamera,
         scene: &FrameScene,
     ) -> Result<Vec<u8>, String> {
         self.renderer

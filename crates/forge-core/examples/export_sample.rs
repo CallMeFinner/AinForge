@@ -5,9 +5,15 @@
 //! The starter cube is edited (top face extruded, then inset)
 //! and carries a Mirror modifier, so the sample also covers the
 //! evaluated-mesh OBJ/GLB path and the RBXMX Part placeholder
-//! for edited objects.
+//! for edited objects. A second file, `animated.glb`, keys a
+//! bounce on the cube and a move on the camera so the Khronos
+//! validator checks the sampled animation channels and camera
+//! node too.
 
-use forge_core::{export_glb, export_obj, export_rbxmx, Axis, Modifier, PrimitiveKind, Scene};
+use forge_core::{
+    export_glb, export_obj, export_rbxmx, Axis, Channel, Interpolation, Modifier, PrimitiveKind,
+    Scene,
+};
 use glam::Vec3;
 
 fn main() {
@@ -33,5 +39,103 @@ fn main() {
         export_rbxmx(&scene, "Sample"),
     )
     .unwrap();
-    println!("wrote sample.obj/.glb/.rbxmx to {out}");
+    // Animated sample: cube bounce with easing, camera dolly.
+    let mut animated = Scene::starter();
+    animated.animation.frame_end = 25;
+    let cube = animated.selected.expect("starter cube");
+    let base = animated.get(cube).unwrap().transform;
+    animated
+        .animation
+        .insert_keys(cube, 1, &base, &Channel::ALL, Interpolation::EaseOut);
+    let mut lifted = base;
+    lifted.location.z = 5.0;
+    lifted.rotation_deg.z = 90.0;
+    animated
+        .animation
+        .insert_keys(cube, 13, &lifted, &Channel::ALL, Interpolation::EaseIn);
+    animated
+        .animation
+        .insert_keys(cube, 25, &base, &Channel::ALL, Interpolation::Linear);
+    let camera = animated.cameras().next().expect("starter camera").id;
+    let cam_base = animated.get(camera).unwrap().transform;
+    animated.animation.insert_keys(
+        camera,
+        1,
+        &cam_base,
+        &[Channel::Location],
+        Interpolation::EaseInOut,
+    );
+    let mut cam_moved = cam_base;
+    cam_moved.location = Vec3::new(9.0, -9.0, 6.0);
+    animated.animation.insert_keys(
+        camera,
+        25,
+        &cam_moved,
+        &[Channel::Location],
+        Interpolation::Linear,
+    );
+    std::fs::write(format!("{out}/animated.glb"), export_glb(&animated)).unwrap();
+    // Rigged sample: bound cube, two bones, shape key, bone +
+    // shape animation, so the validator checks skins, morph
+    // targets, inverse bind matrices, and weight channels.
+    let mut rigged = Scene::starter();
+    rigged.animation.frame_end = 25;
+    let cube = rigged.selected.expect("starter cube");
+    let armature = rigged.add_armature();
+    let root_bone = rigged
+        .get(armature)
+        .unwrap()
+        .armature
+        .as_ref()
+        .unwrap()
+        .bones[0]
+        .id;
+    rigged
+        .get_mut(armature)
+        .unwrap()
+        .armature
+        .as_mut()
+        .unwrap()
+        .add_bone(
+            "Tip",
+            Vec3::new(0.0, 0.0, 1.0),
+            Vec3::new(0.0, 0.0, 2.0),
+            Some(root_bone),
+        );
+    assert!(rigged.bind_mesh_to_armature(cube, armature));
+    let count = rigged
+        .get(cube)
+        .unwrap()
+        .base_mesh()
+        .unwrap()
+        .vertices
+        .len();
+    let all: Vec<u32> = (0..count as u32).collect();
+    rigged.assign_vertex_weights(cube, root_bone, "Bone", &all, 1.0);
+    let key = rigged.add_shape_key(cube, "Stretch").unwrap();
+    rigged.get_mut(cube).unwrap().shape_keys[key].deltas = vec![Vec3::new(0.0, 0.0, 0.5); count];
+    rigged
+        .animation
+        .insert_bone_key(armature, root_bone, 1, Vec3::ZERO, Interpolation::EaseInOut);
+    rigged.animation.insert_bone_key(
+        armature,
+        root_bone,
+        13,
+        Vec3::new(45.0, 0.0, 0.0),
+        Interpolation::EaseInOut,
+    );
+    rigged
+        .animation
+        .insert_bone_key(armature, root_bone, 25, Vec3::ZERO, Interpolation::Linear);
+    rigged
+        .animation
+        .insert_shape_key(cube, "Stretch", 1, 0.0, Interpolation::Linear);
+    rigged
+        .animation
+        .insert_shape_key(cube, "Stretch", 13, 1.0, Interpolation::Linear);
+    rigged
+        .animation
+        .insert_shape_key(cube, "Stretch", 25, 0.0, Interpolation::Linear);
+    std::fs::write(format!("{out}/rigged.glb"), export_glb(&rigged)).unwrap();
+    println!("wrote sample.obj/.glb/.rbxmx, animated.glb and rigged.glb to {out}");
 }

@@ -26,11 +26,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use forge_core::mesh::{primitive_mesh, wireframe_edges, MeshData};
 use forge_core::{
-    encode_png, world_aabb_from_model, LightKind, Material, MaterialId, OrbitCamera, TextureData,
+    encode_png, world_aabb_from_model, LightKind, Material, MaterialId, TextureData, ViewCamera,
 };
 use glam::{Mat4, Vec2, Vec3};
 
@@ -66,6 +67,11 @@ pub struct DynamicMesh {
     pub key: u64,
     pub data: Arc<MeshData>,
     pub edges: Arc<Vec<(Vec3, Vec3)>>,
+    /// Per-vertex colors parallel to `data.positions`
+    /// (weight-paint overlay). When present and length-matched
+    /// the object draws unlit vertex colors (shader mode 6)
+    /// instead of its material.
+    pub colors: Option<Arc<Vec<[f32; 3]>>>,
 }
 
 /// Edit-mode selection overlay for the object being edited:
@@ -201,6 +207,28 @@ pub struct FrameScene {
     pub shadow_map_size: u32,
     /// Grid + axes. Off for render PNGs.
     pub show_grid: bool,
+    /// A gizmo/sculpt/edit drag is under the finger. Shadow
+    /// maps throttle to [`SHADOW_DRAG_INTERVAL`] while it is
+    /// set (the drag invalidates the cache every frame, and
+    /// re-rendering 1024px depth maps per frame was the
+    /// 21-35 FPS drag cost on the test phone); the first
+    /// frame after release renders immediately.
+    pub interaction_drag: bool,
+}
+
+/// Minimum interval between shadow-map re-renders during an
+/// interaction drag (10 Hz). Shadows lag the drag by at most
+/// this long and catch up on release.
+pub const SHADOW_DRAG_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Pure throttle decision, unit-tested: render when not
+/// dragging, when no map exists yet, or when the interval
+/// has elapsed since the last shadow render.
+pub fn shadow_render_due(dragging: bool, has_map: bool, since_last: Option<Duration>) -> bool {
+    if !dragging || !has_map {
+        return true;
+    }
+    since_last.is_none_or(|elapsed| elapsed >= SHADOW_DRAG_INTERVAL)
 }
 
 #[repr(C)]
@@ -429,6 +457,13 @@ pub struct Renderer {
     /// resized). A frame whose key matches skips that light's
     /// shadow pass entirely; see [`shadow_cache_key`].
     shadow_cache: [Option<u64>; MAX_SHADOW_LIGHTS],
+    /// View-projection the cached map was rendered with, per
+    /// light. While a drag throttles re-renders the shader
+    /// must keep sampling with this matrix, not the new
+    /// bounds fit, or the shadow swims against its map.
+    shadow_view_proj_cache: [Option<Mat4>; MAX_SHADOW_LIGHTS],
+    /// When a shadow pass last rendered (throttle clock).
+    last_shadow_render: Option<Instant>,
     /// Reused scratch sets/vecs so a steady-state frame
     /// allocates nothing on the CPU either.
     seen_meshes: HashSet<u64>,
@@ -850,6 +885,8 @@ impl Renderer {
             shadow_targets: [None, None],
             shadow_size: 0,
             shadow_cache: [None, None],
+            shadow_view_proj_cache: [None, None],
+            last_shadow_render: None,
             seen_meshes: HashSet::new(),
             seen_overlays: HashSet::new(),
             seen_materials: HashSet::new(),
@@ -879,14 +916,19 @@ impl Renderer {
             if let Some(mesh) = &object.mesh {
                 seen_meshes.insert(mesh.key);
                 if !self.dynamic.contains_key(&mesh.key) {
-                    let buffers = mesh_buffers(&self.device, &mesh.data, &mesh.edges);
+                    let buffers = mesh_buffers(
+                        &self.device,
+                        &mesh.data,
+                        &mesh.edges,
+                        mesh.colors.as_deref(),
+                    );
                     self.dynamic.insert(mesh.key, buffers);
                 }
             }
             if let Some(ghost) = &object.ghost {
                 seen_meshes.insert(ghost.key);
                 if !self.dynamic.contains_key(&ghost.key) {
-                    let buffers = mesh_buffers(&self.device, &ghost.data, &ghost.edges);
+                    let buffers = mesh_buffers(&self.device, &ghost.data, &ghost.edges, None);
                     self.dynamic.insert(ghost.key, buffers);
                 }
             }
@@ -944,6 +986,8 @@ impl Renderer {
         self.shadow_size = size;
         // Fresh targets hold no valid shadow map.
         self.shadow_cache = [None, None];
+        self.shadow_view_proj_cache = [None, None];
+        self.last_shadow_render = None;
         for target in &mut self.shadow_targets {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("ainforge shadow map"),
@@ -1005,7 +1049,7 @@ impl Renderer {
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
-        camera: &OrbitCamera,
+        camera: &ViewCamera,
         aspect: f32,
         viewport_height_px: f32,
         scene: &FrameScene,
@@ -1015,7 +1059,7 @@ impl Renderer {
         self.ensure_shadow_targets(scene.shadow_map_size);
 
         let view_proj = camera.view_proj(aspect);
-        let eye = camera.eye();
+        let eye = camera.eye;
         let (right, up, _) = camera.basis();
         let solid = scene.shading == Shading::Solid;
 
@@ -1041,6 +1085,37 @@ impl Renderer {
             }
         }
         let (bounds_center, bounds_radius) = scene_bounds(&scene.objects);
+
+        // Shadow dirty/throttle decision, made before the
+        // lights uniform so a throttled frame samples the
+        // cached map with the matrix it was rendered with.
+        // During a drag every frame changes a caster transform
+        // or geometry key, so without the throttle each drag
+        // frame re-rendered the shadow maps (the 21-35 FPS
+        // drag cost); now they re-render at most every
+        // SHADOW_DRAG_INTERVAL and immediately on release.
+        let mut shadow_keys = [0u64; MAX_SHADOW_LIGHTS];
+        let mut shadow_dirty = [false; MAX_SHADOW_LIGHTS];
+        if solid && shadow_count > 0 {
+            let objects_hash = shadow_objects_hash(&scene.objects);
+            for i in 0..shadow_count {
+                let light = shadow_lights[i].expect("filled up to shadow_count");
+                shadow_keys[i] = shadow_cache_key(
+                    light,
+                    bounds_center,
+                    bounds_radius,
+                    self.shadow_size,
+                    objects_hash,
+                );
+                shadow_dirty[i] = self.shadow_cache[i] != Some(shadow_keys[i]);
+            }
+        }
+        let shadow_due = shadow_render_due(
+            scene.interaction_drag,
+            self.shadow_cache.iter().any(|cache| cache.is_some()),
+            self.last_shadow_render.map(|last| last.elapsed()),
+        );
+        let shadow_render = shadow_due && shadow_dirty.iter().any(|dirty| *dirty);
 
         // Lights uniform.
         let mut lights_uniform = LightsUniform::zeroed();
@@ -1080,8 +1155,15 @@ impl Renderer {
         }
         for (i, light) in shadow_lights[..shadow_count].iter().enumerate() {
             let light = light.expect("filled up to shadow_count");
-            lights_uniform.shadow_view_proj[i] =
-                shadow_view_proj(light, bounds_center, bounds_radius).to_cols_array_2d();
+            let fresh = shadow_view_proj(light, bounds_center, bounds_radius);
+            // Throttled dirty frame: keep the cached matrix so
+            // the old map still lines up with the ground.
+            let effective = if shadow_dirty[i] && !shadow_render {
+                self.shadow_view_proj_cache[i].unwrap_or(fresh)
+            } else {
+                fresh
+            };
+            lights_uniform.shadow_view_proj[i] = effective.to_cols_array_2d();
         }
         lights_uniform.params = [
             rendered.len() as f32,
@@ -1242,7 +1324,18 @@ impl Renderer {
             // Mode 4 = edit cage: fragment shader tints
             // backfaces so an open shell's inside reads apart
             // from its outside.
-            let object_mode = if object.overlay.is_some() { 4.0 } else { 0.0 };
+            let object_mode = if object
+                .mesh
+                .as_ref()
+                .is_some_and(|mesh| mesh.colors.is_some())
+            {
+                // Weight-paint overlay: unlit vertex colors.
+                6.0
+            } else if object.overlay.is_some() {
+                4.0
+            } else {
+                0.0
+            };
             if solid {
                 // One slot per used material group.
                 let group_count = self.object_buffers(object).groups.len();
@@ -1339,13 +1432,16 @@ impl Renderer {
                     );
                 }
                 if !overlay.faces.indices.is_empty() {
-                    // Alpha 0.35: the face shading and material
-                    // color read through the tint instead of the
-                    // opaque peach wash 0.55 gave over a lit face.
+                    // Alpha 0.22 with a brighter orange: at
+                    // 0.35 over a shaded face the tint read as
+                    // opaque brown on the phone and hid the
+                    // shading/material under it. The orange
+                    // edges + vertices carry the selection;
+                    // the face wash only marks the area.
                     assignment.faces = push_slot(
                         &mut staging,
                         object.model,
-                        [1.0, 0.45, 0.15, 0.35],
+                        [1.0, 0.55, 0.18, 0.22],
                         [0.0, 1.0, 0.0, 2.0],
                         0.0,
                         None,
@@ -1410,106 +1506,93 @@ impl Renderer {
         // recorded when the pass is encoded; the caller submits
         // this encoder the same frame (gpu::draw, render_png),
         // which is the prepare contract.
-        if solid && shadow_count > 0 {
-            let objects_hash = shadow_objects_hash(&scene.objects);
-            let mut shadow_keys = [0u64; MAX_SHADOW_LIGHTS];
-            let mut shadow_dirty = [false; MAX_SHADOW_LIGHTS];
+        if solid && shadow_count > 0 && shadow_render {
+            let objects_per_light = scene.objects.len().min(MAX_SLOTS);
+            let mut slot_base = [0usize; MAX_SHADOW_LIGHTS];
+            let mut shadow_staging = std::mem::take(&mut self.shadow_staging);
+            shadow_staging.clear();
             for i in 0..shadow_count {
+                if !shadow_dirty[i] {
+                    continue;
+                }
                 let light = shadow_lights[i].expect("filled up to shadow_count");
-                shadow_keys[i] = shadow_cache_key(
-                    light,
-                    bounds_center,
-                    bounds_radius,
-                    self.shadow_size,
-                    objects_hash,
-                );
-                shadow_dirty[i] = self.shadow_cache[i] != Some(shadow_keys[i]);
-            }
-            if shadow_dirty[..shadow_count].iter().any(|dirty| *dirty) {
-                let objects_per_light = scene.objects.len().min(MAX_SLOTS);
-                let mut slot_base = [0usize; MAX_SHADOW_LIGHTS];
-                let mut shadow_staging = std::mem::take(&mut self.shadow_staging);
-                shadow_staging.clear();
-                for i in 0..shadow_count {
-                    if !shadow_dirty[i] {
-                        continue;
+                let shadow_vp =
+                    shadow_view_proj(light, bounds_center, bounds_radius).to_cols_array_2d();
+                slot_base[i] = shadow_staging.len() / SLOT as usize;
+                for object in scene.objects.iter().take(objects_per_light) {
+                    if shadow_staging.len() / SLOT as usize >= MAX_SLOTS {
+                        break;
                     }
-                    let light = shadow_lights[i].expect("filled up to shadow_count");
-                    let shadow_vp =
-                        shadow_view_proj(light, bounds_center, bounds_radius).to_cols_array_2d();
-                    slot_base[i] = shadow_staging.len() / SLOT as usize;
-                    for object in scene.objects.iter().take(objects_per_light) {
-                        if shadow_staging.len() / SLOT as usize >= MAX_SLOTS {
-                            break;
-                        }
-                        let uniforms = Uniforms {
-                            view_proj: shadow_vp,
-                            model: object.model.to_cols_array_2d(),
-                            tint: [1.0; 4],
-                            light: [0.0; 4],
-                            camera: [0.0; 4],
-                            right: [0.0; 4],
-                            up: [0.0; 4],
-                            material: [1.0; 4],
-                            material_params: [0.0; 4],
-                            emissive: [0.0; 4],
-                        };
-                        shadow_staging.extend_from_slice(bytemuck::bytes_of(&uniforms));
-                        shadow_staging.resize(
-                            shadow_staging.len()
-                                + (SLOT as usize - std::mem::size_of::<Uniforms>()),
-                            0,
-                        );
-                    }
+                    let uniforms = Uniforms {
+                        view_proj: shadow_vp,
+                        model: object.model.to_cols_array_2d(),
+                        tint: [1.0; 4],
+                        light: [0.0; 4],
+                        camera: [0.0; 4],
+                        right: [0.0; 4],
+                        up: [0.0; 4],
+                        material: [1.0; 4],
+                        material_params: [0.0; 4],
+                        emissive: [0.0; 4],
+                    };
+                    shadow_staging.extend_from_slice(bytemuck::bytes_of(&uniforms));
+                    shadow_staging.resize(
+                        shadow_staging.len() + (SLOT as usize - std::mem::size_of::<Uniforms>()),
+                        0,
+                    );
                 }
-                queue.write_buffer(&self.shadow_uniforms, 0, &shadow_staging);
-                for i in 0..shadow_count {
-                    if !shadow_dirty[i] {
-                        continue;
-                    }
-                    let target = self.shadow_targets[i]
-                        .as_ref()
-                        .expect("shadow target created in ensure");
-                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("ainforge shadow pass"),
-                        color_attachments: &[],
-                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                            view: &target.view,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(1.0),
-                                // Stored: sampled by the main pass
-                                // and reused by later frames while
-                                // the cache key holds.
-                                store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
+            }
+            queue.write_buffer(&self.shadow_uniforms, 0, &shadow_staging);
+            for i in 0..shadow_count {
+                if !shadow_dirty[i] {
+                    continue;
+                }
+                let target = self.shadow_targets[i]
+                    .as_ref()
+                    .expect("shadow target created in ensure");
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("ainforge shadow pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &target.view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            // Stored: sampled by the main pass
+                            // and reused by later frames while
+                            // the cache key holds.
+                            store: wgpu::StoreOp::Store,
                         }),
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    pass.set_pipeline(&self.shadow_depth_pipeline);
-                    for (object_index, object) in
-                        scene.objects.iter().take(objects_per_light).enumerate()
-                    {
-                        let buffers = self.object_buffers(object);
-                        if buffers.index_count == 0 {
-                            continue;
-                        }
-                        let slot = (slot_base[i] + object_index) as u32;
-                        if slot as usize >= MAX_SLOTS {
-                            break;
-                        }
-                        pass.set_bind_group(0, &self.shadow_bind_group, &[slot * SLOT as u32]);
-                        pass.set_vertex_buffer(0, buffers.vertices.slice(..));
-                        pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.shadow_depth_pipeline);
+                for (object_index, object) in
+                    scene.objects.iter().take(objects_per_light).enumerate()
+                {
+                    let buffers = self.object_buffers(object);
+                    if buffers.index_count == 0 {
+                        continue;
                     }
-                    drop(pass);
-                    self.shadow_cache[i] = Some(shadow_keys[i]);
+                    let slot = (slot_base[i] + object_index) as u32;
+                    if slot as usize >= MAX_SLOTS {
+                        break;
+                    }
+                    pass.set_bind_group(0, &self.shadow_bind_group, &[slot * SLOT as u32]);
+                    pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+                    pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..buffers.index_count, 0, 0..1);
                 }
-                self.shadow_staging = shadow_staging;
+                drop(pass);
+                self.shadow_cache[i] = Some(shadow_keys[i]);
+                let light = shadow_lights[i].expect("filled up to shadow_count");
+                self.shadow_view_proj_cache[i] =
+                    Some(shadow_view_proj(light, bounds_center, bounds_radius));
             }
+            self.shadow_staging = shadow_staging;
+            self.last_shadow_render = Some(Instant::now());
         }
 
         self.prepared = Prepared {
@@ -1716,7 +1799,7 @@ impl Renderer {
     pub fn render_png(
         &mut self,
         queue: &wgpu::Queue,
-        camera: &OrbitCamera,
+        camera: &ViewCamera,
         scene: &FrameScene,
         width: u32,
         height: u32,
@@ -1863,7 +1946,7 @@ impl Renderer {
     pub fn render_thumbnail_png(
         &mut self,
         queue: &wgpu::Queue,
-        camera: &OrbitCamera,
+        camera: &ViewCamera,
         scene: &FrameScene,
     ) -> Result<Vec<u8>, String> {
         self.render_png(queue, camera, scene, 512, 512)
@@ -1900,7 +1983,12 @@ fn scene_bounds(objects: &[DrawObject]) -> (Vec3, f32) {
         return (Vec3::ZERO, 3.0);
     };
     let center = (min + max) * 0.5;
-    let radius = (((max - min) * 0.5).length() * 1.15 + 1.25).clamp(3.0, 32.0);
+    // Wider margin (was 1.15x + 1.25): a low sun throws the
+    // shadow well past the casters, and a throw that runs off
+    // the fitted box ended as a visible slab edge at the side
+    // of the ground. The shader edge fade (below) dissolves
+    // what still reaches the border.
+    let radius = (((max - min) * 0.5).length() * 1.35 + 2.0).clamp(3.5, 32.0);
     (center, radius)
 }
 
@@ -2271,7 +2359,7 @@ fn point_quad_vertices(points: &[Vec3]) -> Vec<Vertex> {
 /// Builds the solid mesh and edge lines for one primitive kind from
 /// forge-core's CPU geometry.
 fn primitive_buffers(device: &wgpu::Device, kind: PrimitiveKind) -> PrimitiveBuffers {
-    mesh_buffers(device, &primitive_mesh(kind), &wireframe_edges(kind))
+    mesh_buffers(device, &primitive_mesh(kind), &wireframe_edges(kind), None)
 }
 
 /// Builds GPU buffers for one dynamic (edited/modified) mesh.
@@ -2280,8 +2368,14 @@ fn mesh_buffers(
     device: &wgpu::Device,
     mesh: &MeshData,
     edges: &[(Vec3, Vec3)],
+    colors: Option<&Vec<[f32; 3]>>,
 ) -> PrimitiveBuffers {
-    let verts = mesh_vertices(mesh, FACE_COLOR);
+    let mut verts = mesh_vertices(mesh, FACE_COLOR);
+    if let Some(colors) = colors.filter(|colors| colors.len() == verts.len()) {
+        for (vertex, color) in verts.iter_mut().zip(colors) {
+            vertex.color = *color;
+        }
+    }
     let edge_verts = edge_vertices(edges, EDGE_COLOR);
     let (indices, groups) = grouped_indices(mesh);
     PrimitiveBuffers {
@@ -2692,7 +2786,7 @@ mod tests {
         )))];
         let (center, radius) = scene_bounds(&objects);
         assert_eq!(center, Vec3::new(0.0, 0.0, 1.0));
-        assert!(radius > 3.0 && radius < 3.5, "radius {radius}");
+        assert!(radius > 3.5 && radius < 4.5, "radius {radius}");
         // A cube far from the origin fits around itself instead
         // of stretching the frustum back to the grid center.
         let far = vec![draw_object(Mat4::from_translation(Vec3::new(
@@ -2700,7 +2794,7 @@ mod tests {
         )))];
         let (center, radius) = scene_bounds(&far);
         assert_eq!(center, Vec3::new(20.0, 0.0, 1.0));
-        assert!(radius < 3.5, "radius {radius}");
+        assert!(radius < 4.5, "radius {radius}");
         // Empty scene: a sane default, never NaN or zero.
         let (center, radius) = scene_bounds(&[]);
         assert_eq!(center, Vec3::ZERO);
@@ -2725,5 +2819,22 @@ mod tests {
         // Lights block: 8 lights x 64 + 2 matrices x 64 + params.
         assert_eq!(std::mem::size_of::<LightsUniform>(), 8 * 64 + 2 * 64 + 16);
         assert_eq!(std::mem::size_of::<Vertex>(), 13 * 4);
+    }
+
+    #[test]
+    fn shadow_throttle_during_drag() {
+        // Not dragging: always due (release catches up).
+        assert!(shadow_render_due(false, true, Some(Duration::ZERO)));
+        // Dragging with no map yet: render once.
+        assert!(shadow_render_due(true, false, Some(Duration::ZERO)));
+        // Dragging inside the interval: throttled.
+        assert!(!shadow_render_due(
+            true,
+            true,
+            Some(Duration::from_millis(50))
+        ));
+        // Dragging past the interval: due (10 Hz cap).
+        assert!(shadow_render_due(true, true, Some(SHADOW_DRAG_INTERVAL)));
+        assert!(shadow_render_due(true, true, None));
     }
 }

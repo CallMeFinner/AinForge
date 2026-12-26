@@ -1,58 +1,82 @@
-//! `.aforge` project files: JSON, format version 3.
+//! `.aforge` project files: JSON, format version 5.
 //!
-//! Shape: `{"format":"aforge","version":3,"name":...,"camera":
+//! Shape: `{"format":"aforge","version":4,"name":...,"camera":
 //! {target,yaw,pitch,distance},"selected":id|null,"next_id":n,
 //! "next_material_id":n,"materials":[{id,name,base_color,
 //! metallic,roughness,emissive,emissive_strength,texture?}],
+//! "animation":{fps,frame_start,frame_end,tracks:[{object,
+//! location:[{frame,value,interpolation}],rotation:[...],
+//! scale:[...]}]},
 //! "objects":[{id,name,kind,location,rotation_deg,scale,visible,
-//! parent,edited_mesh?,modifiers?,material_slots?,light?}]}`
-//! where `kind` is a primitive label ("Cube", ...), "Camera", or
-//! "Light" (with a `light` object naming Sun/Point/Spot and its
-//! parameters). A material texture is `{format:"png"|"jpeg",
+//! parent,edited_mesh?,modifiers?,material_slots?,light?,
+//! camera?}]}` where `kind` is a primitive label ("Cube", ...),
+//! "Camera" (with a `camera` object holding fov_deg/near/far),
+//! or "Light" (with a `light` object naming Sun/Point/Spot and
+//! its parameters). A material texture is `{format:"png"|"jpeg",
 //! data:"<base64>"}` — the encoded image bytes, capped at
 //! 1024px / 1 MiB by the material module. Edited meshes carry
 //! optional `face_materials` slot indices parallel to `faces`.
 //!
 //! Version 2 added the optional per-object `edited_mesh` and
-//! `modifiers`; version 1 has neither. Both still load: their
-//! `"SunLight"` fixture migrates to a real sun light with the
-//! old fixed direction, every mesh gets slot 0 of a fresh
-//! default material, and saving always writes version 3.
-//! Material/light fields in a version 1/2 file are rejected
-//! rather than half-read, same as edit-mode data in version 1.
+//! `modifiers`; version 1 has neither. Version 3 added the
+//! material library, slots, and light objects. Version 4 adds
+//! the `animation` block and camera lens settings, and cameras
+//! become ordinary objects: several may exist, parented under
+//! meshes, keyframed like anything else — or none at all.
+//! Version 5 adds armature objects (bones, pose), vertex
+//! groups, armature bindings, shape keys, and bone/shape
+//! animation tracks.
+//! Older files still load: their `"SunLight"` fixture migrates
+//! to a real sun light with the old fixed direction, every mesh
+//! gets slot 0 of a fresh default material, the single camera
+//! fixture gets default lens settings and is aimed at the saved
+//! viewport target (its old rotation meant nothing), animation
+//! starts empty at 24 fps, and saving always writes version 5.
+//! Fields from a newer version in an older file are rejected
+//! rather than half-read.
 //!
 //! The `format` tag and a supported `version` are required — a
 //! file without them (including `{}`) is rejected rather than
 //! guessed at. Other missing fields fall back to sensible
 //! defaults so hand-edited files still open. Scene invariants
-//! are validated on both load and save (exactly one Camera,
-//! lights parented only under meshes, meshes never parented
-//! under fixtures, unique IDs, existing acyclic parents, finite
-//! floats, positive scale, material slots and face indices
-//! pointing at real materials, light/material parameters in
-//! range), so a file this build writes always loads, and a
-//! damaged file fails with a reason instead of opening as a
-//! broken scene. Camera distance/pitch are the exception: they
-//! are clamped into the orbit camera's valid range on load.
+//! are validated on both load and save (at most 64 cameras and
+//! 64 lights, lens/light parameters exactly on their objects,
+//! parents are meshes, unique IDs, existing acyclic parents,
+//! finite floats, positive scale, material slots and face
+//! indices pointing at real materials, animation fps/range/
+//! tracks/keys in range and frame order), so a file this build
+//! writes always loads, and a damaged file fails with a reason
+//! instead of opening as a broken scene. Viewport camera
+//! distance/pitch are the exception: they are clamped into the
+//! orbit camera's valid range on load.
 
 use std::collections::HashSet;
 
 use base64::Engine as _;
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::camera::{OrbitCamera, MAX_DISTANCE, MAX_PITCH, MIN_DISTANCE};
+use crate::animation::{
+    Animation, BoneTrack, Interpolation, Keyframe, ObjectAnimation, ShapeTrack,
+};
+use crate::camera::{CameraSettings, OrbitCamera, MAX_DISTANCE, MAX_PITCH, MIN_DISTANCE};
 use crate::edit_mesh::EditMesh;
 use crate::material::{Light, LightKind, Material, MaterialId, TextureData, TextureFormat};
 use crate::modifiers::{Axis, Modifier, ModifierKind};
+use crate::rig::{
+    Armature, ArmatureBinding, Bone, BoneId, ShapeKey, VertexGroup, MAX_BONES, MAX_SHAPE_KEYS,
+    MAX_VERTEX_GROUPS,
+};
 use crate::scene::{
-    ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform, MAX_MATERIAL_SLOTS,
+    camera_transform_at, ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform,
+    MAX_MATERIAL_SLOTS,
 };
 
 const FORMAT_NAME: &str = "aforge";
-/// Written by save. Load also accepts version 1 (pre-edit-mode)
-/// and version 2 (pre-materials), migrating both.
-const FORMAT_VERSION: u32 = 3;
+/// Written by save. Load also accepts versions 1 (pre-edit-mode),
+/// 2 (pre-materials), 3 (pre-animation/cameras), and 4
+/// (pre-rigging), migrating.
+const FORMAT_VERSION: u32 = 5;
 const OLDEST_SUPPORTED_VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile file from exhausting the
 /// phone: a cloud project is at most 1 MiB, so a mesh past these
@@ -62,6 +86,8 @@ const MAX_MESH_FACES: usize = 100_000;
 const MAX_MODIFIERS_PER_OBJECT: usize = 16;
 const MAX_MATERIALS: usize = 256;
 const MAX_LIGHTS: usize = 64;
+const MAX_CAMERAS: usize = 64;
+const MAX_ARMATURES: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -87,6 +113,123 @@ struct ProjectFile {
     next_material_id: u32,
     #[serde(default)]
     objects: Vec<ObjectFile>,
+    /// Version 4 keyframe animation; absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    animation: Option<AnimationFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnimationFile {
+    #[serde(default = "default_fps")]
+    fps: u32,
+    #[serde(default = "default_frame_start")]
+    frame_start: i32,
+    #[serde(default = "default_frame_end")]
+    frame_end: i32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tracks: Vec<TrackFile>,
+    /// Version 5 bone pose tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bone_tracks: Vec<BoneTrackFile>,
+    /// Version 5 shape-key value tracks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shape_tracks: Vec<ShapeTrackFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BoneTrackFile {
+    armature: u32,
+    bone: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rotation: Vec<KeyframeFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShapeTrackFile {
+    object: u32,
+    key_name: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    values: Vec<KeyframeFile>,
+}
+
+fn default_fps() -> u32 {
+    Animation::default().fps
+}
+fn default_frame_start() -> i32 {
+    Animation::default().frame_start
+}
+fn default_frame_end() -> i32 {
+    Animation::default().frame_end
+}
+
+#[derive(Serialize, Deserialize)]
+struct TrackFile {
+    object: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    location: Vec<KeyframeFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rotation: Vec<KeyframeFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scale: Vec<KeyframeFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyframeFile {
+    frame: i32,
+    value: [f32; 3],
+    #[serde(default = "default_interpolation")]
+    interpolation: String,
+}
+
+fn default_interpolation() -> String {
+    Interpolation::Linear.label().to_string()
+}
+
+impl From<&Keyframe> for KeyframeFile {
+    fn from(key: &Keyframe) -> Self {
+        Self {
+            frame: key.frame,
+            value: key.value.to_array(),
+            interpolation: key.interpolation.label().to_string(),
+        }
+    }
+}
+
+impl TryFrom<&KeyframeFile> for Keyframe {
+    type Error = String;
+
+    fn try_from(file: &KeyframeFile) -> Result<Self, String> {
+        Ok(Self {
+            frame: file.frame,
+            value: Vec3::from_array(file.value),
+            interpolation: Interpolation::from_label(&file.interpolation).ok_or_else(|| {
+                format!(
+                    "unknown keyframe interpolation {:?} in project",
+                    file.interpolation
+                )
+            })?,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct CameraSettingsFile {
+    #[serde(default = "default_fov_deg")]
+    fov_deg: f32,
+    #[serde(default = "default_near")]
+    near: f32,
+    #[serde(default = "default_far")]
+    far: f32,
+}
+
+fn default_fov_deg() -> f32 {
+    CameraSettings::default().fov_deg
+}
+fn default_near() -> f32 {
+    CameraSettings::default().near
+}
+fn default_far() -> f32 {
+    CameraSettings::default().far
 }
 
 #[derive(Serialize, Deserialize)]
@@ -219,6 +362,67 @@ struct ObjectFile {
     /// Version 3 light parameters (lights only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     light: Option<LightFile>,
+    /// Version 4 lens settings (cameras only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    camera: Option<CameraSettingsFile>,
+    /// Version 5 bones (armatures only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    armature: Option<ArmatureFile>,
+    /// Version 5 shape keys (meshes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    shape_keys: Vec<ShapeKeyFile>,
+    /// Version 5 vertex groups (meshes only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    vertex_groups: Vec<VertexGroupFile>,
+    /// Version 5 armature binding (meshes only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    armature_binding: Option<BindingFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ArmatureFile {
+    #[serde(default)]
+    next_bone_id: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bones: Vec<BoneFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BoneFile {
+    id: u32,
+    #[serde(default)]
+    name: String,
+    head: [f32; 3],
+    tail: [f32; 3],
+    #[serde(default)]
+    parent: Option<u32>,
+    #[serde(default)]
+    pose_rotation_deg: [f32; 3],
+}
+
+#[derive(Serialize, Deserialize)]
+struct ShapeKeyFile {
+    name: String,
+    #[serde(default)]
+    value: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deltas: Vec<[f32; 3]>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VertexGroupFile {
+    name: String,
+    #[serde(default)]
+    bone: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    weights: Vec<f32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BindingFile {
+    armature: u32,
+    bind_mesh_world: [f32; 16],
+    bind_armature_world: [f32; 16],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -321,7 +525,11 @@ fn default_visible() -> bool {
 
 /// Scene invariants shared by load and save. Keeping one checker
 /// means save can never write a file load would reject.
-fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(), String> {
+fn validate_objects(
+    objects: &[SceneObject],
+    materials: &[Material],
+    animation: &Animation,
+) -> Result<(), String> {
     if materials.is_empty() || materials.len() > MAX_MATERIALS {
         return Err(format!(
             "project must contain 1 to {MAX_MATERIALS} materials, found {}",
@@ -344,6 +552,7 @@ fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(
     let mut seen_ids = HashSet::new();
     let mut cameras = 0;
     let mut lights = 0;
+    let mut armatures = 0;
     for object in objects {
         if !seen_ids.insert(object.id) {
             return Err(format!("duplicate object id {} in project", object.id.0));
@@ -355,6 +564,7 @@ fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(
             ObjectKind::Camera => cameras += 1,
             ObjectKind::Light(_) => lights += 1,
             ObjectKind::Mesh(_) => {}
+            ObjectKind::Armature => armatures += 1,
         }
         let transform = &object.transform;
         if !transform.location.is_finite()
@@ -376,17 +586,111 @@ fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(
                 object.id.0, object.name, transform.scale
             ));
         }
-        if matches!(object.kind, ObjectKind::Camera) && object.parent.is_some() {
+        if !object.is_mesh()
+            && (object.edited_mesh.is_some()
+                || !object.modifiers.is_empty()
+                || !object.shape_keys.is_empty()
+                || !object.vertex_groups.is_empty()
+                || object.armature_binding.is_some())
+        {
             return Err(format!(
-                "camera object {} ({:?}) must not have a parent in project",
+                "non-mesh object {} ({:?}) must not have an edited mesh, modifiers, shape keys, vertex groups, or an armature binding in project",
                 object.id.0, object.name
             ));
         }
-        if !object.is_mesh() && (object.edited_mesh.is_some() || !object.modifiers.is_empty()) {
-            return Err(format!(
-                "non-mesh object {} ({:?}) must not have an edited mesh or modifiers in project",
-                object.id.0, object.name
-            ));
+        // Bones exactly on armature objects, valid chain.
+        match (object.is_armature(), &object.armature) {
+            (true, Some(armature)) => {
+                armature.validate().map_err(|error| {
+                    format!(
+                        "armature object {} ({:?}): {error}",
+                        object.id.0, object.name
+                    )
+                })?;
+                if armature.bones.len() > MAX_BONES {
+                    return Err(format!(
+                        "armature {} has over {MAX_BONES} bones",
+                        object.id.0
+                    ));
+                }
+            }
+            (false, None) => {}
+            _ => {
+                return Err(format!(
+                    "object {} ({:?}) armature data does not match its kind in project",
+                    object.id.0, object.name
+                ));
+            }
+        }
+        // Shape keys / vertex groups: caps, lengths parallel to
+        // the base mesh, finite, values in range, unique names.
+        if object.is_mesh() {
+            let base_count = object
+                .base_mesh()
+                .map(|base| base.vertices.len())
+                .unwrap_or(0);
+            if object.shape_keys.len() > MAX_SHAPE_KEYS {
+                return Err(format!(
+                    "object {} has over {MAX_SHAPE_KEYS} shape keys",
+                    object.id.0
+                ));
+            }
+            let mut key_names = HashSet::new();
+            for key in &object.shape_keys {
+                if !key_names.insert(&key.name) {
+                    return Err(format!(
+                        "object {} duplicate shape key {:?}",
+                        object.id.0, key.name
+                    ));
+                }
+                if key.deltas.len() != base_count {
+                    return Err(format!(
+                        "object {} shape key {:?} has {} deltas for {base_count} base vertices in project",
+                        object.id.0, key.name, key.deltas.len()
+                    ));
+                }
+                if !(0.0..=1.0).contains(&key.value) || key.deltas.iter().any(|d| !d.is_finite()) {
+                    return Err(format!(
+                        "object {} shape key {:?} value/deltas out of range",
+                        object.id.0, key.name
+                    ));
+                }
+            }
+            if object.vertex_groups.len() > MAX_VERTEX_GROUPS {
+                return Err(format!(
+                    "object {} has over {MAX_VERTEX_GROUPS} vertex groups",
+                    object.id.0
+                ));
+            }
+            for group in &object.vertex_groups {
+                if group.weights.len() != base_count {
+                    return Err(format!(
+                        "object {} vertex group {:?} has {} weights for {base_count} base vertices in project",
+                        object.id.0, group.name, group.weights.len()
+                    ));
+                }
+                if group.weights.iter().any(|w| !(0.0..=1.0).contains(w)) {
+                    return Err(format!(
+                        "object {} vertex group {:?} weight out of range",
+                        object.id.0, group.name
+                    ));
+                }
+            }
+            if let Some(binding) = &object.armature_binding {
+                if binding.armature == object.id {
+                    return Err(format!(
+                        "object {} is bound to itself in project",
+                        object.id.0
+                    ));
+                }
+                if !binding.bind_mesh_world.is_finite() || !binding.bind_armature_world.is_finite()
+                {
+                    return Err(format!(
+                        "object {} binding matrices are not finite",
+                        object.id.0
+                    ));
+                }
+            }
         }
         // Material slots: meshes hold 1..=cap real materials,
         // everything else holds none.
@@ -427,6 +731,21 @@ fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(
                 ));
             }
         }
+        // Lens settings exactly on camera objects, in range.
+        match (object.is_camera(), &object.camera) {
+            (true, Some(settings)) => {
+                settings.validate().map_err(|error| {
+                    format!("camera object {} ({:?}): {error}", object.id.0, object.name)
+                })?;
+            }
+            (false, None) => {}
+            _ => {
+                return Err(format!(
+                    "object {} ({:?}) camera settings do not match its kind in project",
+                    object.id.0, object.name
+                ));
+            }
+        }
         if let Some(mesh) = &object.edited_mesh {
             if mesh
                 .face_materials
@@ -459,9 +778,14 @@ fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(
             })?;
         }
     }
-    if cameras != 1 {
+    if cameras > MAX_CAMERAS {
         return Err(format!(
-            "project must contain exactly one Camera fixture, found {cameras}"
+            "project has {cameras} cameras, over the {MAX_CAMERAS} cap"
+        ));
+    }
+    if armatures > MAX_ARMATURES {
+        return Err(format!(
+            "project has {armatures} armatures, over the {MAX_ARMATURES} cap"
         ));
     }
     if lights > MAX_LIGHTS {
@@ -482,10 +806,10 @@ fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(
             }
             seen.push(parent_id);
             match objects.iter().find(|o| o.id == parent_id) {
-                Some(parent) if parent.is_mesh() => current = parent.parent,
+                Some(parent) if parent.is_mesh() || parent.is_armature() => current = parent.parent,
                 Some(parent) => {
                     return Err(format!(
-                        "object {} is parented under fixture {} ({:?}) in project",
+                        "object {} is parented under non-mesh/armature {} ({:?}) in project",
                         object.id.0, parent.id.0, parent.name
                     ))
                 }
@@ -496,6 +820,45 @@ fn validate_objects(objects: &[SceneObject], materials: &[Material]) -> Result<(
                     ))
                 }
             }
+        }
+    }
+    animation.validate(|id| seen_ids.contains(&id))?;
+    for object in objects {
+        if let Some(binding) = &object.armature_binding {
+            match objects.iter().find(|o| o.id == binding.armature) {
+                Some(target) if target.is_armature() => {}
+                _ => {
+                    return Err(format!(
+                        "object {} armature binding points at missing/non-armature {} in project",
+                        object.id.0, binding.armature.0
+                    ))
+                }
+            }
+        }
+    }
+    for track in &animation.bone_tracks {
+        let exists = objects
+            .iter()
+            .find(|o| o.id == track.armature)
+            .and_then(|o| o.armature.as_ref())
+            .is_some_and(|armature| armature.bone(track.bone).is_some());
+        if !exists {
+            return Err(format!(
+                "bone track points at missing bone {} on object {} in project",
+                track.bone.0, track.armature.0
+            ));
+        }
+    }
+    for track in &animation.shape_tracks {
+        let exists = objects
+            .iter()
+            .find(|o| o.id == track.object)
+            .is_some_and(|o| o.shape_keys.iter().any(|key| key.name == track.key_name));
+        if !exists {
+            return Err(format!(
+                "shape track points at missing key {:?} on object {} in project",
+                track.key_name, track.object.0
+            ));
         }
     }
     Ok(())
@@ -547,7 +910,7 @@ fn clamped_camera(camera: &OrbitCamera) -> OrbitCamera {
 /// write NaN/inf as `null`, which load then rejects — validating
 /// first is what makes the failure honest and immediate.
 pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<String, String> {
-    validate_objects(scene.objects(), scene.materials())?;
+    validate_objects(scene.objects(), scene.materials(), &scene.animation)?;
     validate_camera(camera)?;
     let camera = clamped_camera(camera);
     // A stale selection is written as null, matching load.
@@ -595,6 +958,7 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     ObjectKind::Mesh(kind) => kind.label().to_string(),
                     ObjectKind::Camera => "Camera".to_string(),
                     ObjectKind::Light(_) => "Light".to_string(),
+                    ObjectKind::Armature => "Armature".to_string(),
                 },
                 location: object.transform.location.to_array(),
                 rotation_deg: object.transform.rotation_deg.to_array(),
@@ -616,8 +980,87 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     cone_deg: light.cone_deg,
                     cast_shadow: light.cast_shadow,
                 }),
+                camera: object.camera.map(|settings| CameraSettingsFile {
+                    fov_deg: settings.fov_deg,
+                    near: settings.near,
+                    far: settings.far,
+                }),
+                armature: object.armature.as_ref().map(|armature| ArmatureFile {
+                    next_bone_id: armature.next_bone_id,
+                    bones: armature
+                        .bones
+                        .iter()
+                        .map(|bone| BoneFile {
+                            id: bone.id.0,
+                            name: bone.name.clone(),
+                            head: bone.head.to_array(),
+                            tail: bone.tail.to_array(),
+                            parent: bone.parent.map(|id| id.0),
+                            pose_rotation_deg: bone.pose_rotation_deg.to_array(),
+                        })
+                        .collect(),
+                }),
+                shape_keys: object
+                    .shape_keys
+                    .iter()
+                    .map(|key| ShapeKeyFile {
+                        name: key.name.clone(),
+                        value: key.value,
+                        deltas: key.deltas.iter().map(|d| d.to_array()).collect(),
+                    })
+                    .collect(),
+                vertex_groups: object
+                    .vertex_groups
+                    .iter()
+                    .map(|group| VertexGroupFile {
+                        name: group.name.clone(),
+                        bone: group.bone.map(|id| id.0),
+                        weights: group.weights.clone(),
+                    })
+                    .collect(),
+                armature_binding: object.armature_binding.map(|binding| BindingFile {
+                    armature: binding.armature.0,
+                    bind_mesh_world: binding.bind_mesh_world.to_cols_array(),
+                    bind_armature_world: binding.bind_armature_world.to_cols_array(),
+                }),
             })
             .collect(),
+        animation: Some(AnimationFile {
+            fps: scene.animation.fps,
+            frame_start: scene.animation.frame_start,
+            frame_end: scene.animation.frame_end,
+            tracks: scene
+                .animation
+                .tracks
+                .iter()
+                .map(|track| TrackFile {
+                    object: track.object.0,
+                    location: track.location.iter().map(KeyframeFile::from).collect(),
+                    rotation: track.rotation.iter().map(KeyframeFile::from).collect(),
+                    scale: track.scale.iter().map(KeyframeFile::from).collect(),
+                })
+                .collect(),
+            bone_tracks: scene
+                .animation
+                .bone_tracks
+                .iter()
+                .map(|track| BoneTrackFile {
+                    armature: track.armature.0,
+                    bone: track.bone.0,
+                    rotation: track.rotation.iter().map(KeyframeFile::from).collect(),
+                })
+                .collect(),
+            shape_tracks: scene
+                .animation
+                .shape_tracks
+                .iter()
+                .map(|track| ShapeTrackFile {
+                    object: track.object.0,
+                    key_name: track.key_name.clone(),
+                    values: track.values.iter().map(KeyframeFile::from).collect(),
+                })
+                .collect(),
+        }),
     };
     serde_json::to_string_pretty(&file).map_err(|e| format!("could not serialize project: {e}"))
 }
@@ -644,6 +1087,25 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
         Some(version) => version,
     };
 
+    // Animation and camera lens settings exist only from
+    // version 4; an older file carrying them is rejected.
+    if version < 4 && file.animation.is_some() {
+        return Err(format!("project has animation but is version {version}"));
+    }
+    if version < 5 {
+        let has_rig = file.objects.iter().any(|object| {
+            object.armature.is_some()
+                || !object.shape_keys.is_empty()
+                || !object.vertex_groups.is_empty()
+                || object.armature_binding.is_some()
+                || object.kind == "Armature"
+        }) || file.animation.as_ref().is_some_and(|animation| {
+            !animation.bone_tracks.is_empty() || !animation.shape_tracks.is_empty()
+        });
+        if has_rig {
+            return Err(format!("project has rigging data but is version {version}"));
+        }
+    }
     // Material library. Versions 1/2 predate materials: they
     // migrate to one default material every mesh slots into.
     // A version 3 file must carry its library.
@@ -691,7 +1153,7 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
     if version < 3 {
         materials.push(Material::default_gray(MaterialId(0)));
     } else if materials.is_empty() {
-        return Err("version 3 project has no materials".to_string());
+        return Err(format!("version {version} project has no materials"));
     }
     let default_material = materials[0].id;
 
@@ -702,6 +1164,7 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
         let legacy_sun = object.kind == "SunLight";
         let kind = match object.kind.as_str() {
             "Camera" => ObjectKind::Camera,
+            "Armature" => ObjectKind::Armature,
             "SunLight" => ObjectKind::Light(LightKind::Sun),
             "Light" => {
                 let light = object.light.as_ref().ok_or_else(|| {
@@ -733,6 +1196,12 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             .edited_mesh
             .as_ref()
             .is_some_and(|mesh| !mesh.face_materials.is_empty());
+        if version < 4 && object.camera.is_some() {
+            return Err(format!(
+                "object {} has camera settings but the project is version {version}",
+                object.id
+            ));
+        }
         if version < 3
             && (!object.material_slots.is_empty()
                 || object.light.is_some()
@@ -785,11 +1254,35 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             }
             _ => None,
         };
+        // Lens settings ride through as written so validation
+        // can reject them on a non-camera; a camera without
+        // them (every pre-4 file, hand-edited v4) gets defaults.
+        let camera_settings = match (&object.camera, kind) {
+            (Some(settings), _) => Some(CameraSettings {
+                fov_deg: settings.fov_deg,
+                near: settings.near,
+                far: settings.far,
+            }),
+            (None, ObjectKind::Camera) => Some(CameraSettings::default()),
+            (None, _) => None,
+        };
         let mut transform = Transform {
             location: Vec3::from_array(object.location),
             rotation_deg: Vec3::from_array(object.rotation_deg),
             scale: Vec3::from_array(object.scale),
         };
+        if version < 4 && matches!(kind, ObjectKind::Camera) {
+            // The old camera fixture's rotation meant nothing;
+            // aim the migrated camera at the saved viewport
+            // target so Render frames roughly what the user
+            // last saw, instead of staring at the floor.
+            let scale = transform.scale;
+            transform =
+                camera_transform_at(transform.location, Vec3::from_array(file.camera.target));
+            // Keep the authored scale so validation still sees
+            // (and rejects) a damaged zero/negative scale.
+            transform.scale = scale;
+        }
         if legacy_sun {
             // The old fixture's rotation meant nothing; the sun
             // direction was fixed in the shader. Give the
@@ -797,6 +1290,66 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             // lights exactly as it did before.
             transform.rotation_deg = crate::scene::sun_transform(transform.location).rotation_deg;
         }
+        let armature = object.armature.as_ref().map(|file_armature| Armature {
+            next_bone_id: file_armature.next_bone_id.max(
+                file_armature
+                    .bones
+                    .iter()
+                    .map(|bone| bone.id.saturating_add(1))
+                    .max()
+                    .unwrap_or(0),
+            ),
+            bones: file_armature
+                .bones
+                .iter()
+                .map(|bone| Bone {
+                    id: BoneId(bone.id),
+                    name: if bone.name.is_empty() {
+                        "Bone".to_string()
+                    } else {
+                        bone.name.clone()
+                    },
+                    head: Vec3::from_array(bone.head),
+                    tail: Vec3::from_array(bone.tail),
+                    parent: bone.parent.map(BoneId),
+                    pose_rotation_deg: Vec3::from_array(bone.pose_rotation_deg),
+                })
+                .collect(),
+        });
+        // An armature object without bones data (hand-edited)
+        // gets the starter bone so Rig mode always has a bone;
+        // bones data on a non-armature rides through so
+        // validation rejects it instead of dropping it.
+        let armature = match (&armature, kind) {
+            (None, ObjectKind::Armature) => Some(Armature::starter()),
+            _ => armature,
+        };
+        let shape_keys: Vec<ShapeKey> = object
+            .shape_keys
+            .iter()
+            .map(|key| ShapeKey {
+                name: key.name.clone(),
+                value: key.value,
+                deltas: key.deltas.iter().map(|d| Vec3::from_array(*d)).collect(),
+            })
+            .collect();
+        let vertex_groups: Vec<VertexGroup> = object
+            .vertex_groups
+            .iter()
+            .map(|group| VertexGroup {
+                name: group.name.clone(),
+                bone: group.bone.map(BoneId),
+                weights: group.weights.clone(),
+            })
+            .collect();
+        let armature_binding = object
+            .armature_binding
+            .as_ref()
+            .map(|binding| ArmatureBinding {
+                armature: ObjectId(binding.armature),
+                bind_mesh_world: Mat4::from_cols_array(&binding.bind_mesh_world),
+                bind_armature_world: Mat4::from_cols_array(&binding.bind_armature_world),
+            });
         objects.push(SceneObject {
             id: ObjectId(object.id),
             name: if object.name.is_empty() {
@@ -812,9 +1365,55 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             modifiers,
             material_slots,
             light,
+            camera: camera_settings,
+            armature,
+            shape_keys,
+            vertex_groups,
+            armature_binding,
         });
     }
-    validate_objects(&objects, &materials)?;
+    let animation = match &file.animation {
+        Some(file_animation) => {
+            let keys = |files: &[KeyframeFile]| -> Result<Vec<Keyframe>, String> {
+                files.iter().map(Keyframe::try_from).collect()
+            };
+            let mut tracks = Vec::with_capacity(file_animation.tracks.len());
+            for track in &file_animation.tracks {
+                tracks.push(ObjectAnimation {
+                    object: ObjectId(track.object),
+                    location: keys(&track.location)?,
+                    rotation: keys(&track.rotation)?,
+                    scale: keys(&track.scale)?,
+                });
+            }
+            let mut bone_tracks = Vec::with_capacity(file_animation.bone_tracks.len());
+            for track in &file_animation.bone_tracks {
+                bone_tracks.push(BoneTrack {
+                    armature: ObjectId(track.armature),
+                    bone: BoneId(track.bone),
+                    rotation: keys(&track.rotation)?,
+                });
+            }
+            let mut shape_tracks = Vec::with_capacity(file_animation.shape_tracks.len());
+            for track in &file_animation.shape_tracks {
+                shape_tracks.push(ShapeTrack {
+                    object: ObjectId(track.object),
+                    key_name: track.key_name.clone(),
+                    values: keys(&track.values)?,
+                });
+            }
+            Animation {
+                fps: file_animation.fps,
+                frame_start: file_animation.frame_start,
+                frame_end: file_animation.frame_end,
+                tracks,
+                bone_tracks,
+                shape_tracks,
+            }
+        }
+        None => Animation::default(),
+    };
+    validate_objects(&objects, &materials, &animation)?;
 
     // A stale selection is dropped, not an error.
     let selected = file
@@ -826,7 +1425,14 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
     } else {
         file.next_material_id
     };
-    let scene = Scene::from_parts(objects, materials, selected, file.next_id, next_material_id);
+    let scene = Scene::from_parts(
+        objects,
+        materials,
+        animation,
+        selected,
+        file.next_id,
+        next_material_id,
+    );
     let camera = OrbitCamera {
         target: Vec3::from_array(file.camera.target),
         yaw: file.camera.yaw,
@@ -925,32 +1531,33 @@ mod tests {
     }
 
     #[test]
-    fn exactly_one_camera_required_lights_are_free() {
+    fn cameras_and_lights_are_ordinary_objects() {
+        // No camera at all loads (render falls back to the
+        // viewport camera), and so do several cameras.
         let missing_camera = r#"{"format":"aforge","version":1,"objects":[
             {"id":0,"kind":"Cube"},{"id":2,"kind":"SunLight"}]}"#;
-        let error = load_json(missing_camera).expect_err("missing camera refused");
-        assert!(error.contains("Camera"), "{error}");
-        // No lights at all is a valid scene now (ambient only),
-        // and so are several suns.
+        let (_, scene, _) = load_json(missing_camera).expect("no-camera scene loads");
+        assert_eq!(scene.cameras().count(), 0);
+        assert_eq!(scene.render_camera(), None);
         let missing_sun = r#"{"format":"aforge","version":1,"objects":[
             {"id":0,"kind":"Cube"},{"id":1,"kind":"Camera"}]}"#;
         let (_, scene, _) = load_json(missing_sun).expect("no-light scene loads");
         assert_eq!(scene.lights().count(), 0);
-        assert!(
-            load_json(&valid_file(r#",{"id":3,"kind":"Camera"}"#)).is_err(),
-            "second camera"
-        );
+        let (_, scene, _) =
+            load_json(&valid_file(r#",{"id":3,"kind":"Camera"}"#)).expect("second camera loads");
+        assert_eq!(scene.cameras().count(), 2);
         let (_, scene, _) =
             load_json(&valid_file(r#",{"id":3,"kind":"SunLight"}"#)).expect("second sun loads");
         assert_eq!(scene.lights().count(), 2);
-        assert!(
-            load_json(r#"{"format":"aforge","version":1,"objects":[]}"#).is_err(),
-            "no objects at all"
-        );
+        // Even an empty object list is a scene now; the
+        // material library still migrates in.
+        let (_, scene, _) =
+            load_json(r#"{"format":"aforge","version":1,"objects":[]}"#).expect("empty loads");
+        assert!(scene.objects().is_empty());
     }
 
     #[test]
-    fn fixture_parenting_errors() {
+    fn non_mesh_parenting_errors() {
         // Mesh under a fixture.
         assert!(
             load_json(&valid_file(r#",{"id":3,"kind":"Sphere","parent":1}"#)).is_err(),
@@ -960,12 +1567,16 @@ mod tests {
             load_json(&valid_file(r#",{"id":3,"kind":"Sphere","parent":2}"#)).is_err(),
             "mesh under sun"
         );
-        // Fixtures themselves parented.
+        // A camera parented under a mesh is legal (camera
+        // bolted to a moving object).
         let camera_parented = r#"{"format":"aforge","version":1,"objects":[
             {"id":0,"kind":"Cube"},
             {"id":1,"kind":"Camera","parent":0},
             {"id":2,"kind":"SunLight"}]}"#;
-        assert!(load_json(camera_parented).is_err(), "camera parented");
+        assert!(
+            load_json(camera_parented).is_ok(),
+            "camera parented under mesh"
+        );
         // A light parented under a mesh is legal (lamp on an
         // object); a mesh under a light is not.
         let sun_parented = r#"{"format":"aforge","version":1,"objects":[
@@ -1102,7 +1713,7 @@ mod tests {
         scene.get_mut(ObjectId(0)).unwrap().transform.scale = Vec3::ZERO;
         assert!(save_json("Bad", &scene, &camera).is_err(), "zero scale");
 
-        let empty = Scene::from_parts(Vec::new(), Vec::new(), None, 0, 0);
+        let empty = Scene::from_parts(Vec::new(), Vec::new(), Animation::default(), None, 0, 0);
         assert!(
             save_json("Bad", &empty, &camera).is_err(),
             "missing fixtures"
@@ -1142,7 +1753,7 @@ mod tests {
         object.modifiers.push(Modifier::solidify(-0.2));
 
         let text = save_json("Edited", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 3"#), "{text}");
+        assert!(text.contains(r#""version": 5"#), "{text}");
         assert!(text.contains(r#""edited_mesh""#));
         assert!(text.contains(r#""type": "Mirror""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
@@ -1183,9 +1794,9 @@ mod tests {
         let (_, direction) = scene.light_world(ObjectId(2)).expect("sun");
         let toward_sun = Vec3::new(0.45, -0.35, 0.82).normalize();
         assert!((direction + toward_sun).length() < 1e-4, "dir {direction}");
-        // Re-saving upgrades to version 3 and still loads.
+        // Re-saving upgrades to version 4 and still loads.
         let saved = save_json(&name, &scene, &OrbitCamera::starter()).expect("resaves");
-        assert!(saved.contains(r#""version": 3"#));
+        assert!(saved.contains(r#""version": 5"#));
         assert!(load_json(&saved).is_ok());
         // Pristine objects omit the edit-mode fields entirely.
         assert!(!saved.contains("edited_mesh"));
@@ -1268,7 +1879,7 @@ mod tests {
     }
 
     #[test]
-    fn version3_round_trip_materials_lights_texture() {
+    fn version3_content_round_trip_materials_lights_texture() {
         use crate::material::{encode_png, MATERIAL_PRESETS};
         let mut scene = Scene::starter();
         // Gold in slot 1, assigned to two faces; textured slot 0.
@@ -1299,7 +1910,7 @@ mod tests {
         assert!(scene.set_parent(spot, Some(ObjectId(0))));
 
         let text = save_json("V3", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 3"#));
+        assert!(text.contains(r#""version": 5"#));
         assert!(text.contains(r#""face_materials""#));
         assert!(text.contains(r#""kind": "Light""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
@@ -1387,5 +1998,224 @@ mod tests {
             "objects":[{"id":0,"kind":"Cube"},{"id":1,"kind":"Camera"},
                        {"id":2,"kind":"SunLight"}]}"#;
         assert!(load_json(v2).is_err(), "materials in v2");
+    }
+
+    #[test]
+    fn version4_round_trip_animation_and_cameras() {
+        use crate::animation::{Channel, Interpolation};
+        let mut scene = Scene::starter();
+        scene.animation.fps = 30;
+        scene.animation.frame_start = 1;
+        scene.animation.frame_end = 48;
+        let base = scene.get(ObjectId(0)).unwrap().transform;
+        scene
+            .animation
+            .insert_keys(ObjectId(0), 1, &base, &Channel::ALL, Interpolation::EaseOut);
+        let mut lifted = base;
+        lifted.location.z = 4.0;
+        lifted.rotation_deg.z = 90.0;
+        scene.animation.insert_keys(
+            ObjectId(0),
+            24,
+            &lifted,
+            &Channel::ALL,
+            Interpolation::EaseIn,
+        );
+        let second = scene.add_camera();
+        scene.get_mut(second).unwrap().camera = Some(CameraSettings {
+            fov_deg: 35.0,
+            near: 0.05,
+            far: 60.0,
+        });
+        assert!(scene.set_parent(second, Some(ObjectId(0))));
+
+        let text = save_json("Anim", &scene, &OrbitCamera::starter()).expect("saves");
+        assert!(text.contains(r#""version": 5"#));
+        assert!(text.contains(r#""animation""#));
+        let (_, loaded, _) = load_json(&text).expect("loads");
+        assert_eq!(loaded.animation, scene.animation, "animation round trip");
+        assert_eq!(loaded.cameras().count(), 2);
+        assert_eq!(
+            loaded.get(second).unwrap().camera,
+            Some(CameraSettings {
+                fov_deg: 35.0,
+                near: 0.05,
+                far: 60.0
+            })
+        );
+        assert_eq!(loaded.get(second).unwrap().parent, Some(ObjectId(0)));
+        // Evaluated pose survives the file.
+        assert_eq!(loaded.world_location_at(ObjectId(0), Some(24.0)).z, 4.0);
+    }
+
+    #[test]
+    fn version3_file_migrates_camera_and_animation() {
+        // A real v3 shape: materials, one camera fixture with a
+        // meaningless rotation, no animation block.
+        let text = r#"{"format":"aforge","version":3,"name":"Old",
+            "camera":{"target":[0,0,1],"yaw":-0.785,"pitch":0.55,"distance":11},
+            "materials":[{"id":0,"name":"Material"}],
+            "objects":[
+                {"id":0,"name":"Cube","kind":"Cube","location":[0,0,1],
+                 "material_slots":[0]},
+                {"id":1,"name":"Camera","kind":"Camera","location":[7,-7,5]}
+            ]}"#;
+        let (_, scene, _) = load_json(text).expect("v3 loads");
+        assert_eq!(scene.animation, Animation::default());
+        let camera = scene.get(ObjectId(1)).unwrap();
+        assert_eq!(camera.camera, Some(CameraSettings::default()));
+        // Migrated camera aims at the saved viewport target.
+        let forward = camera.transform.rotation_quat() * Vec3::NEG_Z;
+        let to_target = (Vec3::new(0.0, 0.0, 1.0) - camera.transform.location).normalize();
+        assert!((forward - to_target).length() < 1e-4, "aim {forward}");
+        // Re-saving writes v4 and still loads.
+        let saved = save_json("Old", &scene, &OrbitCamera::starter()).expect("resaves");
+        assert!(saved.contains(r#""version": 5"#));
+        assert!(load_json(&saved).is_ok());
+    }
+
+    #[test]
+    fn version4_damage_rejected() {
+        let base = |extra: &str, objects: &str| {
+            format!(
+                r#"{{"format":"aforge","version":4,
+                    "materials":[{{"id":0,"name":"Material"}}],
+                    {extra}
+                    "objects":[
+                        {{"id":0,"kind":"Cube","material_slots":[0]}},
+                        {{"id":1,"kind":"Camera"}}
+                        {objects}]}}"#
+            )
+        };
+        assert!(load_json(&base("", "")).is_ok(), "base loads");
+        // Animation damage: bad fps, reversed range, track for a
+        // missing object, unknown easing, unsorted keys,
+        // non-positive scale key.
+        for animation in [
+            r#""animation":{"fps":60},"#,
+            r#""animation":{"frame_start":10,"frame_end":2},"#,
+            r#""animation":{"tracks":[{"object":9,"location":[{"frame":1,"value":[0,0,0]}]}]},"#,
+            r#""animation":{"tracks":[{"object":0,"location":[{"frame":1,"value":[0,0,0],"interpolation":"Bounce"}]}]},"#,
+            r#""animation":{"tracks":[{"object":0,"location":[{"frame":5,"value":[0,0,0]},{"frame":5,"value":[0,0,1]}]}]},"#,
+            r#""animation":{"tracks":[{"object":0,"scale":[{"frame":1,"value":[0,1,1]}]}]},"#,
+        ] {
+            assert!(load_json(&base(animation, "")).is_err(), "{animation}");
+        }
+        // Camera settings on a mesh, and out-of-range lens.
+        assert!(
+            load_json(&base(
+                "",
+                r#",{"id":2,"kind":"Sphere","material_slots":[0],"camera":{"fov_deg":50}}"#
+            ))
+            .is_err(),
+            "lens on mesh"
+        );
+        let bad_lens = base("", "").replace(
+            r#"{"id":1,"kind":"Camera"}"#,
+            r#"{"id":1,"kind":"Camera","camera":{"fov_deg":200}}"#,
+        );
+        assert!(load_json(&bad_lens).is_err(), "fov out of range");
+        // Animation data in a version 3 file is rejected.
+        let v3 = r#"{"format":"aforge","version":3,
+            "materials":[{"id":0}],
+            "animation":{"fps":24},
+            "objects":[{"id":0,"kind":"Cube","material_slots":[0]},
+                       {"id":1,"kind":"Camera"}]}"#;
+        assert!(load_json(v3).is_err(), "animation in v3");
+    }
+
+    #[test]
+    fn version5_round_trip_rig_and_shape_keys() {
+        let mut scene = Scene::starter();
+        let cube = ObjectId(0);
+        let armature = scene.add_armature();
+        assert!(scene.bind_mesh_to_armature(cube, armature));
+        let bone = scene
+            .get(armature)
+            .unwrap()
+            .armature
+            .as_ref()
+            .unwrap()
+            .bones[0]
+            .id;
+        scene.assign_vertex_weights(cube, bone, "Bone", &[0, 1, 2], 0.75);
+        let key = scene.add_shape_key(cube, "Smile").unwrap();
+        scene.get_mut(cube).unwrap().shape_keys[key].value = 0.5;
+        scene.get_mut(cube).unwrap().shape_keys[key].deltas[0] = Vec3::new(0.0, 0.0, 0.25);
+        scene
+            .get_mut(armature)
+            .unwrap()
+            .armature
+            .as_mut()
+            .unwrap()
+            .bones[0]
+            .pose_rotation_deg = Vec3::new(30.0, 0.0, 0.0);
+        scene.animation.insert_bone_key(
+            armature,
+            bone,
+            1,
+            Vec3::ZERO,
+            crate::animation::Interpolation::Linear,
+        );
+        scene.animation.insert_shape_key(
+            cube,
+            "Smile",
+            1,
+            0.0,
+            crate::animation::Interpolation::Linear,
+        );
+        let text = save_json("Rigged", &scene, &OrbitCamera::starter()).unwrap();
+        assert!(text.contains(r#""version": 5"#));
+        let (_, loaded, _) = load_json(&text).unwrap();
+        let loaded_cube = loaded.get(cube).unwrap();
+        assert_eq!(loaded_cube.shape_keys.len(), 1);
+        assert_eq!(loaded_cube.shape_keys[0].value, 0.5);
+        assert_eq!(loaded_cube.vertex_groups[0].weights[0], 0.75);
+        assert!(loaded_cube.armature_binding.is_some());
+        let loaded_armature = loaded.get(armature).unwrap();
+        assert_eq!(
+            loaded_armature.armature.as_ref().unwrap().bones[0]
+                .pose_rotation_deg
+                .x,
+            30.0
+        );
+        assert_eq!(loaded.animation.bone_tracks.len(), 1);
+        assert_eq!(loaded.animation.shape_tracks.len(), 1);
+        // Deformation survives the round trip identically.
+        assert_eq!(
+            loaded
+                .deformed_mesh_at(cube, None)
+                .unwrap()
+                .unwrap()
+                .vertices,
+            scene
+                .deformed_mesh_at(cube, None)
+                .unwrap()
+                .unwrap()
+                .vertices
+        );
+    }
+
+    #[test]
+    fn version4_file_migrates_without_rig() {
+        let text = r#"{"format":"aforge","version":4,"name":"Old",
+            "materials":[{"id":0,"name":"Material"}],
+            "objects":[
+                {"id":0,"kind":"Cube","material_slots":[0]},
+                {"id":1,"kind":"Camera"},
+                {"id":2,"kind":"Light","light":{"kind":"Sun"}}
+            ],
+            "animation":{"fps":24,"frame_start":1,"frame_end":60,"tracks":[]}}"#;
+        let (_, scene, _) = load_json(text).unwrap();
+        assert!(scene.armatures().next().is_none());
+        assert!(scene.get(ObjectId(0)).unwrap().shape_keys.is_empty());
+        let saved = save_json("Old", &scene, &OrbitCamera::starter()).unwrap();
+        assert!(saved.contains(r#""version": 5"#));
+        // Rig data in a v4 file is rejected, not half-read.
+        let bad = text.replace(
+            r#"{"id":0,"kind":"Cube","material_slots":[0]}"#,
+            r#"{"id":0,"kind":"Cube","material_slots":[0],"shape_keys":[{"name":"K","value":0.5,"deltas":[]}]}"#,
+        );
+        assert!(load_json(&bad).is_err());
     }
 }

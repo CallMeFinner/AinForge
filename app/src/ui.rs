@@ -3,7 +3,8 @@
 //! with object tools (add, gizmo transform, outliner, properties,
 //! modifiers, projects, export); edit mode swaps in mesh tools
 //! (selection, extrude/inset/bevel/loop cut/merge/fill/delete,
-//! vertex gizmo) in the same slots, never a new layout.
+//! vertex gizmo) and sculpt mode swaps in brushes, in the same
+//! slots, never a new layout.
 //!
 //! Theme: black and light gray. Forge orange marks the active tool
 //! and selection only. Flat fills, no blur, cheap on phone GPUs.
@@ -11,6 +12,9 @@
 //! something real; unavailable actions render dimmed instead of
 //! pretending to work.
 
+mod rig_ui;
+
+use rig_ui::{draw_bones, rig_panel};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,8 +24,11 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, Sense, Stroke
 use forge_core::history::History;
 use forge_core::mesh::MeshData;
 use forge_core::{
-    Axis, EditMesh, LightKind, MaterialId, MergeMode, Modifier, ModifierKind, ObjectId, ObjectKind,
-    OrbitCamera, PrimitiveKind, Scene, TextureData, MATERIAL_PRESETS,
+    sculpt_density_hint, sculpt_refusal, weight_color, Axis, BoneId, Channel, EditMesh,
+    Interpolation, LightKind, MaterialId, MergeMode, Modifier, ModifierKind, ObjectId, ObjectKind,
+    OrbitCamera, PrimitiveKind, Scene, SculptBrush, SculptDab, SculptStroke, SculptSymmetry,
+    TextureData, Transform, ViewCamera, ANIMATION_FPS_CHOICES, MATERIAL_PRESETS, MAX_BONES,
+    MAX_DEFORM_VERTICES, MAX_SCULPT_VERTICES, MAX_SHAPE_KEYS,
 };
 use forge_render::{
     DrawObject, DynamicMesh, EditOverlay, FrameScene, RenderLight, RenderMaterial, Shading,
@@ -56,6 +63,10 @@ const ACTIVE_BG: Color32 = Color32::from_rgb(0x33, 0x39, 0x46);
 // or closes, never while switching tools, modes, or panels.
 const TOP_BAR_H: f32 = 62.0;
 const BOTTOM_STRIP_H: f32 = 64.0;
+/// Timeline panel height: two 48-point control rows plus
+/// padding. The bottom slot grows only when the timeline
+/// opens/closes — never while scrubbing or playing.
+const TIMELINE_H: f32 = 132.0;
 const LEFT_RAIL_W: f32 = 92.0;
 const RIGHT_RAIL_W: f32 = 68.0;
 /// Every right panel shares this slot width and padding.
@@ -108,6 +119,7 @@ pub enum RightPanel {
     Props,
     Mods,
     Mat,
+    Rig,
     Files,
     Gallery,
 }
@@ -122,13 +134,76 @@ pub struct RenderRequest {
     pub quality: Quality,
 }
 
-/// Editor mode, switched from the top-bar pill. Edit mode works
-/// on the selected mesh object's base mesh; modifiers preview
-/// in Object mode (the edit cage is what selection indices mean).
+/// Editor mode, switched from the top-bar pill. Edit and
+/// Sculpt both work on the selected mesh object's base mesh
+/// (the cage); modifiers ghost behind the cage in both, and
+/// preview as the real surface in Object mode. Camera and
+/// light objects have no mesh, so Edit/Sculpt explain that
+/// instead of sitting dimmed and dead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Object,
     Edit,
+    Sculpt,
+    /// Rigging (Phase 5): Edit Bones / Pose sub-modes on the
+    /// selected armature, toggled in the bottom strip. Bones
+    /// edits rest head/tail/parent; Pose rotates bones and
+    /// keys them. Weights and shape keys live in the Rig
+    /// panel and work from Edit mode too.
+    Rig,
+}
+
+/// Rig sub-mode: rest-bone editing vs posing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RigSubMode {
+    Bones,
+    Pose,
+}
+
+/// One in-progress sculpt stroke: the finger is down and
+/// dabs are landing. The scene snapshot from stroke start
+/// becomes the single history entry at stroke end, so a whole
+/// stroke undoes in one step however many dabs it took.
+struct SculptDrag {
+    id: ObjectId,
+    brush: SculptBrush,
+    stroke: SculptStroke,
+    start_scene: Scene,
+    /// Last dab center (mesh-local) and the damped finger
+    /// target it chases. Dabs are spaced along the segment
+    /// between them, so fast strokes stay continuous and
+    /// slow strokes do not pile strength in one spot.
+    last_dab: Vec3,
+    damped: Vec3,
+    /// Damped surface normal, so Draw/Flatten direction does
+    /// not jump face-to-face on a faceted mesh mid-stroke.
+    damped_normal: Vec3,
+    /// The finger has touched the surface at least once this
+    /// stroke, so `last_dab`/`damped` are real points.
+    started: bool,
+    /// Any dab actually moved vertices (a stroke over empty
+    /// space or past the cap records no history).
+    changed: bool,
+}
+
+/// Brush cursor for the viewport overlay: screen center plus
+/// projected radius in points, refreshed on hover/press/drag
+/// in sculpt mode. `on_surface` is false when the ray misses
+/// the mesh; the circle then shows where the brush would land
+/// at the orbit-target depth, dimmed.
+#[derive(Clone, Copy)]
+struct SculptCursor {
+    center: Pos2,
+    radius_pt: f32,
+    on_surface: bool,
+    /// Hit point in mesh-local space, for drawing the
+    /// symmetry mirror circles. None on a miss.
+    local_point: Option<Vec3>,
+    /// Cache stamp: recompute only when the finger, the mesh
+    /// (revision), the brush radius, or the camera actually
+    /// changed, so an idle sculpt viewport never raycasts
+    /// per frame but wheel-zoom still rescales the circle.
+    stamp: (Pos2, u64, f32, f32, f32, f32),
 }
 
 /// Persistent edit-mode tools. The mesh operators (extrude,
@@ -277,6 +352,15 @@ struct CachedMesh {
     key: u64,
     data: Arc<MeshData>,
     edges: Arc<Vec<(Vec3, Vec3)>>,
+    /// Edge index pairs plus a hash of the face topology
+    /// they came from. Sculpt dabs and gizmo drags move
+    /// vertices without changing topology, so the next
+    /// rebuild reuses the indices (positions re-read) instead
+    /// of re-running the BTreeSet edge scan per dab; the hash
+    /// keeps a same-count topology change from reusing stale
+    /// indices.
+    edge_indices: Arc<Vec<(u32, u32)>>,
+    topology_hash: u64,
     center: Vec3,
     half: Vec3,
     vertex_count: usize,
@@ -292,6 +376,14 @@ struct CachedMesh {
     /// empty outside edit mode or with no active modifiers.
     ghost_edges: Arc<Vec<(Vec3, Vec3)>>,
     ghost_key: u64,
+    /// Preview frame bits this geometry deformed at; playback
+    /// rebuilds deformed meshes per frame, static ones never.
+    frame_bits: Option<u32>,
+    /// Weight-overlay stamp (active bone + toggle).
+    overlay_stamp: u64,
+    /// Weight-overlay vertex colors, when the overlay is on
+    /// for this object.
+    colors: Option<Arc<Vec<[f32; 3]>>>,
 }
 
 /// Cached edit-mode selection overlay, rebuilt when the scene
@@ -337,6 +429,8 @@ struct GizmoDrag {
     /// Edit-mode vertex selection being dragged; empty in
     /// Object mode, where the whole object transforms.
     edit_vertices: Vec<u32>,
+    /// Bone being dragged in Rig mode (armature is `id`).
+    bone: Option<BoneId>,
 }
 
 /// editor-style redo panel shown after a gizmo drag. Adjusting the
@@ -434,6 +528,55 @@ pub struct Editor {
     /// In-progress box drag corners in egui points.
     box_drag: Option<(Pos2, Pos2)>,
     op_redo: Option<OpRedo>,
+    // -- sculpt mode (Phase 4) -------------------------------------
+    sculpt_brush: SculptBrush,
+    /// Brush radius in mesh-local units (slider 0.05..=2.0).
+    sculpt_radius: f32,
+    /// Brush strength 0..=1 (slider).
+    sculpt_strength: f32,
+    sculpt_symmetry: SculptSymmetry,
+    sculpt_drag: Option<SculptDrag>,
+    sculpt_cursor: Option<SculptCursor>,
+    // -- rigging + shape keys (Phase 5) ----------------------------
+    rig_submode: RigSubMode,
+    rig_tool: Tool,
+    selected_bone: Option<BoneId>,
+    /// Weight slider value for Assign (0..=1).
+    weight_value: f32,
+    weight_overlay: bool,
+    /// Shape key open in the Rig panel (index on selected mesh).
+    active_shape_key: Option<usize>,
+    /// Shape-key edit session: (mesh, key index, basis
+    /// vertices). While set, the edited mesh holds basis+delta
+    /// and exiting Edit/Sculpt commits delta = edited - basis.
+    shape_editing: Option<(ObjectId, usize, Vec<Vec3>)>,
+    bone_name_edit: String,
+    bone_name_for: Option<BoneId>,
+    shape_name_edit: String,
+    shape_name_for: Option<usize>,
+    // -- animation + camera objects (Phase 4) ----------------------
+    /// Timeline panel open (bottom slot). While open in Object
+    /// mode the viewport shows the evaluated pose at
+    /// `current_frame`; closing it returns to the authored
+    /// pose. Pause stays at the frame, like Blender.
+    show_timeline: bool,
+    playing: bool,
+    current_frame: f32,
+    /// Transform edits while the timeline is open also key the
+    /// edited channel at the current frame (Blender autokey).
+    /// On by default so a posed bounce sticks; the toggle in
+    /// the timeline turns it off for pose-then-Insert-Key.
+    autokey: bool,
+    /// Easing for the next inserted key, and for keys at the
+    /// current frame when the toggle is tapped on them.
+    key_interpolation: Interpolation,
+    /// Object posed by a transform edit while autokey was
+    /// off: Insert Key captures its authored pose instead of
+    /// the evaluated one still on screen.
+    posed_unkeyed: Option<ObjectId>,
+    /// Camera object the viewport looks through, if any.
+    /// Orbiting exits look-through (like Blender camera view).
+    look_through: Option<ObjectId>,
     /// Scene revision: bumped by every scene mutation (record,
     /// undo/redo, live gizmo/parameter drags, mode switches).
     /// The evaluated-mesh cache keys on it, so unchanged objects
@@ -633,6 +776,30 @@ impl Editor {
             preview_modifiers_edit: true,
             box_drag: None,
             op_redo: None,
+            sculpt_brush: SculptBrush::Draw,
+            sculpt_radius: 0.55,
+            sculpt_strength: 0.5,
+            sculpt_symmetry: SculptSymmetry::default(),
+            sculpt_drag: None,
+            sculpt_cursor: None,
+            rig_submode: RigSubMode::Bones,
+            rig_tool: Tool::Rotate,
+            selected_bone: None,
+            weight_value: 1.0,
+            weight_overlay: false,
+            active_shape_key: None,
+            shape_editing: None,
+            bone_name_edit: String::new(),
+            bone_name_for: None,
+            shape_name_edit: String::new(),
+            shape_name_for: None,
+            show_timeline: false,
+            playing: false,
+            current_frame: 1.0,
+            autokey: true,
+            key_interpolation: Interpolation::EaseInOut,
+            posed_unkeyed: None,
+            look_through: None,
             revision: 0,
             eval_cache: HashMap::new(),
             overlay_cache: None,
@@ -760,6 +927,18 @@ impl Editor {
     /// here (or `mutate`) so undo, autosave, and the redo panel
     /// stay consistent.
     fn record(&mut self, label: &str, before: Scene) {
+        // Topology edits resize shape deltas / weights to the
+        // new base count (new vertices undeformed).
+        let rig_meshes: Vec<ObjectId> = self
+            .scene
+            .objects()
+            .iter()
+            .filter(|o| o.is_mesh() && (!o.shape_keys.is_empty() || !o.vertex_groups.is_empty()))
+            .map(|o| o.id)
+            .collect();
+        for id in rig_meshes {
+            self.scene.sync_rig_vertex_counts(id);
+        }
         let after = self.scene.clone();
         self.history.record(label, before, after);
         self.redo_panel = None;
@@ -820,14 +999,14 @@ impl Editor {
         // progress instead of dropping or merging it.
         let leaving_editor_panel = matches!(
             self.panel,
-            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat)
+            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat | RightPanel::Rig)
         ) && panel != self.panel;
         if leaving_editor_panel {
             self.commit_pending_edits();
         }
         if matches!(
             panel,
-            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat)
+            Some(RightPanel::Props | RightPanel::Mods | RightPanel::Mat | RightPanel::Rig)
         ) {
             self.op_redo = None;
         }
@@ -845,6 +1024,10 @@ impl Editor {
     }
 
     fn undo(&mut self) {
+        // A stroke still under the finger is abandoned first,
+        // so undo steps over the last finished entry, never a
+        // half-applied stroke.
+        self.sculpt_cancel();
         // An in-progress Props edit becomes an entry first, so
         // this undo steps back over exactly that edit.
         self.commit_pending_edits();
@@ -855,6 +1038,7 @@ impl Editor {
     }
 
     fn redo(&mut self) {
+        self.sculpt_cancel();
         self.commit_pending_edits();
         if let Some(label) = self.history.redo(&mut self.scene) {
             self.status = format!("Redo {label}");
@@ -895,6 +1079,37 @@ impl Editor {
                 }
             }
         }
+        // Undoing past a shape-key session restores the basis
+        // mesh; the session must not then commit delta = 0.
+        if let Some((mesh, _, basis)) = &self.shape_editing {
+            let restored = self
+                .scene
+                .get(*mesh)
+                .and_then(|o| o.edited_mesh.as_ref())
+                .is_some_and(|edited| edited.vertices == *basis);
+            if restored {
+                self.shape_editing = None;
+            }
+        }
+        if self.mode == Mode::Rig && self.selected_armature().is_none() {
+            self.mode = Mode::Object;
+            self.selected_bone = None;
+        }
+        if self.mode == Mode::Sculpt {
+            // Stay in sculpt while the sculpted object is
+            // still selected with its mesh; undoing past its
+            // creation (or to a pristine primitive with no
+            // edited mesh) leaves to Object mode instead of
+            // sculpting a ghost.
+            self.sculpt_cursor = None;
+            let live = self
+                .selected_mesh()
+                .and_then(|id| self.scene.get(id))
+                .is_some_and(|object| object.edited_mesh.is_some());
+            if !live {
+                self.mode = Mode::Object;
+            }
+        }
     }
 
     // -- files -----------------------------------------------------
@@ -918,7 +1133,9 @@ impl Editor {
     /// after a cancel. The dirty flag stays set, so the write
     /// happens on the first frame after release/cancel.
     pub fn tick_autosave(&mut self) {
-        if self.gizmo_drag.is_some() {
+        if self.gizmo_drag.is_some() || self.sculpt_drag.is_some() || self.shape_editing.is_some() {
+            // Shape-key session: the edited mesh holds
+            // basis+delta; autosaving it would double-apply.
             return;
         }
         if let Some(since) = self.dirty_since {
@@ -935,8 +1152,13 @@ impl Editor {
     /// state, never a half-dragged one.
     pub fn flush_autosave(&mut self) {
         self.gizmo_cancel();
+        // A stroke interrupted by suspend/close commits, so
+        // the autosave holds the sculpted mesh, not the
+        // pre-stroke one.
+        self.sculpt_release();
         self.box_cancel();
         self.commit_pending_edits();
+        self.commit_shape_edit();
         if self.dirty_since.is_some() {
             self.write_autosave(false);
         }
@@ -983,6 +1205,7 @@ impl Editor {
     /// the normal Save and goes straight through.
     fn request_save(&mut self, name: String) {
         self.commit_pending_edits();
+        self.commit_shape_edit();
         let file_name = format!("{}.aforge", file_stem(&name));
         let overwrites_other = self.saved_file.as_deref() != Some(file_name.as_str())
             && self
@@ -1027,12 +1250,14 @@ impl Editor {
 
     fn export(&mut self, kind: ExportKind) {
         self.commit_pending_edits();
+        self.commit_shape_edit();
         let stem = file_stem(&self.project_name);
         let (ext, mime, bytes) = match kind {
             ExportKind::Obj => (
                 "obj",
                 "text/plain",
-                forge_core::export::export_obj(&self.scene).into_bytes(),
+                forge_core::export::export_obj_at(&self.scene, Some(self.current_frame))
+                    .into_bytes(),
             ),
             ExportKind::Glb => (
                 "glb",
@@ -1042,7 +1267,12 @@ impl Editor {
             ExportKind::Rbxmx => (
                 "rbxmx",
                 "application/octet-stream",
-                forge_core::export::export_rbxmx(&self.scene, &self.project_name).into_bytes(),
+                forge_core::export::export_rbxmx_at(
+                    &self.scene,
+                    &self.project_name,
+                    Some(self.current_frame),
+                )
+                .into_bytes(),
             ),
         };
         let file_name = self.unique_export_name(&stem, ext);
@@ -2444,6 +2674,16 @@ impl Editor {
         self.scene.get(id).filter(|o| o.is_light()).map(|o| o.id)
     }
 
+    fn selected_armature(&self) -> Option<ObjectId> {
+        let id = self.scene.selected?;
+        self.scene.get(id).filter(|o| o.is_armature()).map(|o| o.id)
+    }
+
+    fn selected_camera(&self) -> Option<ObjectId> {
+        let id = self.scene.selected?;
+        self.scene.get(id).filter(|o| o.is_camera()).map(|o| o.id)
+    }
+
     /// Material open in the Mat panel: the chosen one while it
     /// exists, else the first library material.
     fn active_material_id(&self) -> Option<MaterialId> {
@@ -2464,6 +2704,16 @@ impl Editor {
         self.box_select = false;
         self.box_drag = None;
         self.op_redo = None;
+        self.sculpt_drag = None;
+        self.sculpt_cursor = None;
+        self.selected_bone = None;
+        self.active_shape_key = None;
+        self.shape_editing = None;
+        self.weight_overlay = false;
+        self.playing = false;
+        self.current_frame = self.scene.animation.frame_start as f32;
+        self.posed_unkeyed = None;
+        self.look_through = None;
         self.eval_cache.clear();
         self.overlay_cache = None;
         self.revision += 1;
@@ -2478,19 +2728,22 @@ impl Editor {
         format!("{count} {} selected", self.select_mode.label())
     }
 
-    /// Top-bar mode pill. Edit needs a selected mesh; Camera and
-    /// Sun explain themselves instead of sitting dimmed and dead.
+    /// Top-bar mode pill. Edit and Sculpt need a selected
+    /// mesh; Camera and lights explain themselves instead of
+    /// sitting dimmed and dead.
     fn set_mode(&mut self, mode: Mode) {
         match mode {
             Mode::Edit => self.enter_edit(),
+            Mode::Sculpt => self.enter_sculpt(),
+            Mode::Rig => self.enter_rig(),
             Mode::Object => self.exit_edit(),
         }
     }
 
-    fn enter_edit(&mut self) {
-        if self.mode == Mode::Edit {
-            return;
-        }
+    /// Shared cage-mode entry check: the selected mesh, or a
+    /// status explaining why this object cannot be edited or
+    /// sculpted. Returns the object id and name.
+    fn cage_target(&mut self, verb: &str) -> Option<(ObjectId, String)> {
         self.commit_pending_edits();
         let Some(id) = self.selected_mesh() else {
             let name = self
@@ -2498,14 +2751,29 @@ impl Editor {
                 .selected_object()
                 .map(|o| o.name.clone())
                 .unwrap_or_else(|| "Nothing".to_string());
-            self.status = format!("{name} has no mesh to edit — select a mesh object first");
-            return;
+            self.status = format!("{name} has no mesh to {verb} — select a mesh object first");
+            return None;
         };
         let name = self
             .scene
             .get(id)
             .map(|o| o.name.clone())
             .unwrap_or_default();
+        Some((id, name))
+    }
+
+    fn enter_edit(&mut self) {
+        if self.mode == Mode::Edit {
+            return;
+        }
+        // Coming from Sculpt: the cage is already converted;
+        // commit any stroke under the finger and swap tools.
+        self.gizmo_cancel();
+        self.sculpt_release();
+        self.sculpt_cursor = None;
+        let Some((id, name)) = self.cage_target("edit") else {
+            return;
+        };
         let has_modifiers = self.scene.get(id).is_some_and(|o| o.has_active_modifiers());
         // Converting a pristine primitive is not a history entry
         // (mode switches are not undoable and the shape
@@ -2537,12 +2805,18 @@ impl Editor {
         };
     }
 
+    /// Leave Edit or Sculpt for Object mode. (The name predates
+    /// sculpt; both cage modes exit through here so the
+    /// pristine-restore rule below applies to both.)
     fn exit_edit(&mut self) {
-        if self.mode != Mode::Edit {
+        if self.mode == Mode::Object {
             return;
         }
         self.gizmo_cancel();
+        self.sculpt_release();
+        self.sculpt_cursor = None;
         self.commit_pending_edits();
+        self.commit_shape_edit();
         // An untouched conversion goes back to a pristine
         // primitive (shared buffers, native Roblox Part, smaller
         // project file). A mesh that was edited and undone back
@@ -2567,6 +2841,342 @@ impl Editor {
         self.op_redo = None;
         self.revision += 1;
         self.status = "Object Mode".to_string();
+    }
+
+    // -- sculpt mode (Phase 4) -------------------------------------
+
+    fn enter_sculpt(&mut self) {
+        if self.mode == Mode::Sculpt {
+            return;
+        }
+        self.gizmo_cancel();
+        self.box_select = false;
+        self.box_drag = None;
+        let Some((id, name)) = self.cage_target("sculpt") else {
+            return;
+        };
+        let has_modifiers = self.scene.get(id).is_some_and(|o| o.has_active_modifiers());
+        // Same conversion as edit mode: a pristine primitive
+        // becomes its editable cage, untouched exit restores
+        // it, and a sculpted mesh saves through the existing
+        // edited-mesh path (no .aforge format change).
+        self.scene.ensure_editable(id);
+        self.show_add = false;
+        self.mode = Mode::Sculpt;
+        self.edit_selection.clear();
+        self.touch_selection();
+        self.redo_panel = None;
+        self.op_redo = None;
+        self.sculpt_cursor = None;
+        self.revision += 1;
+        let count = self.sculpt_vertex_count().unwrap_or(0);
+        self.status = if let Some(hint) = sculpt_density_hint(count) {
+            hint
+        } else if has_modifiers {
+            format!(
+                "Sculpt {name} — base mesh shown, modifiers ghost in teal. \
+                 Drag on the mesh; two fingers orbit and pinch"
+            )
+        } else {
+            format!("Sculpt {name} — drag on the mesh; two fingers orbit and pinch")
+        };
+    }
+
+    /// Base-cage vertex count of the sculpt target, for the
+    /// bottom strip and the cap check.
+    fn sculpt_vertex_count(&self) -> Option<usize> {
+        let id = self.selected_mesh()?;
+        let object = self.scene.get(id)?;
+        Some(match &object.edited_mesh {
+            Some(mesh) => mesh.vertices.len(),
+            None => object.base_mesh()?.vertices.len(),
+        })
+    }
+
+    /// Local-space ray through a viewport point for object
+    /// `id`, plus its world matrix. The direction is not
+    /// normalized (it carries the object scale), which the
+    /// core raycast accepts.
+    fn sculpt_ray(&self, id: ObjectId, pos: Pos2) -> Option<(Vec3, Vec3, glam::Mat4)> {
+        let rect = self.viewport_rect;
+        if rect.width() < 1.0 || rect.height() < 1.0 {
+            return None;
+        }
+        let model = self.scene.world_matrix(id);
+        let ndc_x = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
+        let ndc_y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
+        let ray = self
+            .view_camera()
+            .ray(ndc_x, ndc_y, rect.width() / rect.height());
+        let inverse = model.inverse();
+        Some((
+            inverse.transform_point3(ray.origin),
+            inverse.transform_vector3(ray.dir),
+            model,
+        ))
+    }
+
+    /// Surface hit under a viewport point on the sculpt cage,
+    /// or None when the ray misses (or the cage is not
+    /// converted, which sculpt entry guarantees against).
+    fn sculpt_hit_at(&self, id: ObjectId, pos: Pos2) -> Option<forge_core::SculptHit> {
+        let (origin, dir, _) = self.sculpt_ray(id, pos)?;
+        let mesh = self.scene.get(id)?.edited_mesh.as_ref()?;
+        forge_core::raycast_mesh(mesh, origin, dir)
+    }
+
+    /// One-finger press in sculpt mode. Always owns the press
+    /// (returns true) while sculpt mode is live, even on a
+    /// miss or past the vertex cap: the drag must never turn
+    /// into an accidental orbit mid-stroke. Orbit/pan/pinch
+    /// are the two-finger gesture here. A stroke that starts
+    /// off the mesh starts dabbing when the finger reaches
+    /// the surface.
+    pub fn sculpt_press(&mut self, pos: Pos2) -> bool {
+        if self.mode != Mode::Sculpt {
+            return false;
+        }
+        let Some(id) = self.selected_mesh() else {
+            return false;
+        };
+        if !self.scene.effectively_visible(id) {
+            self.status = "Object is hidden — show it to sculpt its mesh".to_string();
+            return true;
+        }
+        self.commit_pending_edits();
+        let count = self.sculpt_vertex_count().unwrap_or(0);
+        if let Some(refusal) = sculpt_refusal(count) {
+            self.status = refusal;
+            return true;
+        }
+        self.scene.ensure_editable(id);
+        let stroke = match self
+            .scene
+            .get(id)
+            .and_then(|o| o.edited_mesh.as_ref())
+            .map(|mesh| SculptStroke::new(mesh, self.sculpt_radius))
+        {
+            Some(Ok(stroke)) => stroke,
+            Some(Err(error)) => {
+                self.status = error.to_string();
+                return true;
+            }
+            None => return true,
+        };
+        let hit = self.sculpt_hit_at(id, pos);
+        let mut drag = SculptDrag {
+            id,
+            brush: self.sculpt_brush,
+            stroke,
+            start_scene: self.scene.clone(),
+            last_dab: Vec3::ZERO,
+            damped: Vec3::ZERO,
+            damped_normal: Vec3::Z,
+            started: false,
+            changed: false,
+        };
+        if let Some(hit) = hit {
+            drag.last_dab = hit.point;
+            drag.damped = hit.point;
+            drag.damped_normal = hit.normal;
+            drag.started = true;
+            self.sculpt_drag = Some(drag);
+            self.sculpt_dab(hit.point, hit.normal);
+        } else {
+            self.sculpt_drag = Some(drag);
+        }
+        true
+    }
+
+    /// Apply one dab of the live stroke at a local point.
+    /// Bumps the revision (dynamic buffer rebuild) only when
+    /// vertices actually moved.
+    fn sculpt_dab(&mut self, center: Vec3, normal: Vec3) {
+        let Some(mut drag) = self.sculpt_drag.take() else {
+            return;
+        };
+        let (radius, strength, symmetry) = (
+            self.sculpt_radius,
+            self.sculpt_strength,
+            self.sculpt_symmetry,
+        );
+        let result = match self.scene.ensure_editable(drag.id) {
+            Some(mesh) => drag.stroke.dab(
+                mesh,
+                SculptDab {
+                    brush: drag.brush,
+                    center,
+                    normal,
+                    radius,
+                    strength,
+                    symmetry,
+                },
+            ),
+            None => Ok(0),
+        };
+        match result {
+            Ok(moved) if moved > 0 => {
+                drag.changed = true;
+                self.revision += 1;
+            }
+            Ok(_) => {}
+            Err(error) => self.status = error.to_string(),
+        }
+        self.sculpt_drag = Some(drag);
+    }
+
+    /// Finger move during a stroke. The dab center chases the
+    /// ray hit with damping (the brush lags the finger a
+    /// little, which smooths hand jitter), and dabs are laid
+    /// every quarter-radius along the chased path, so stroke
+    /// strength depends on distance travelled, not on how
+    /// many touch events the phone sent.
+    pub fn sculpt_drag_to(&mut self, pos: Pos2) {
+        let Some(id) = self.sculpt_drag.as_ref().map(|drag| drag.id) else {
+            return;
+        };
+        let Some(hit) = self.sculpt_hit_at(id, pos) else {
+            // Off the surface: keep the stroke, dab nothing,
+            // and re-anchor on re-entry so the brush does not
+            // streak across the gap.
+            if let Some(drag) = &mut self.sculpt_drag {
+                drag.started = false;
+            }
+            return;
+        };
+        let spacing = (self.sculpt_radius * 0.25).max(0.01);
+        let (centers, normal) = {
+            let Some(drag) = &mut self.sculpt_drag else {
+                return;
+            };
+            if !drag.started {
+                drag.last_dab = hit.point;
+                drag.damped = hit.point;
+                drag.damped_normal = hit.normal;
+                drag.started = true;
+                (vec![hit.point], hit.normal)
+            } else {
+                drag.damped += (hit.point - drag.damped) * 0.45;
+                let blended = drag.damped_normal + (hit.normal - drag.damped_normal) * 0.45;
+                if blended.length() > 1e-4 {
+                    drag.damped_normal = blended.normalize();
+                }
+                let segment = drag.damped - drag.last_dab;
+                // Cap dabs per move event; past the cap the
+                // spacing grows instead of leaving a gap.
+                let steps = ((segment.length() / spacing).floor() as usize).min(64);
+                let mut centers = Vec::new();
+                for step in 1..=steps {
+                    centers.push(drag.last_dab + segment * (step as f32 / steps as f32));
+                }
+                if steps > 0 {
+                    drag.last_dab = drag.damped;
+                }
+                (centers, drag.damped_normal)
+            }
+        };
+        for center in centers {
+            self.sculpt_dab(center, normal);
+        }
+    }
+
+    /// Finger lift (or a second finger joining to orbit, or a
+    /// mode switch): the whole stroke becomes one history
+    /// entry. A stroke that moved nothing records nothing.
+    pub fn sculpt_release(&mut self) {
+        let Some(drag) = self.sculpt_drag.take() else {
+            return;
+        };
+        if !drag.changed {
+            return;
+        }
+        let label = format!("Sculpt {}", drag.brush.label());
+        self.record(&label, drag.start_scene);
+        let count = self.sculpt_vertex_count().unwrap_or(0);
+        self.status = match sculpt_density_hint(count) {
+            Some(hint) => hint,
+            None => format!("{label} · {count} verts"),
+        };
+    }
+
+    /// Abandon the live stroke and restore the exact
+    /// pre-stroke scene (cancelled touch, undo mid-stroke).
+    pub fn sculpt_cancel(&mut self) {
+        if let Some(drag) = self.sculpt_drag.take() {
+            if drag.changed {
+                self.scene = drag.start_scene;
+                self.revision += 1;
+            }
+        }
+    }
+
+    /// Refresh the brush cursor for a viewport point. Called
+    /// from the viewport draw with the pointer position; the
+    /// stamp cache keeps idle frames raycast-free.
+    fn update_sculpt_cursor(&mut self, pos: Pos2) {
+        if self.mode != Mode::Sculpt {
+            self.sculpt_cursor = None;
+            return;
+        }
+        let stamp = (
+            pos,
+            self.revision,
+            self.sculpt_radius,
+            self.camera.yaw,
+            self.camera.pitch,
+            self.camera.distance,
+        );
+        if self.sculpt_cursor.is_some_and(|cursor| {
+            cursor.stamp.1 == stamp.1
+                && cursor.stamp.2 == stamp.2
+                && cursor.stamp.3 == stamp.3
+                && cursor.stamp.4 == stamp.4
+                && cursor.stamp.5 == stamp.5
+                && (cursor.stamp.0 - stamp.0).length() < 0.5
+        }) {
+            return;
+        }
+        let Some(id) = self.selected_mesh() else {
+            self.sculpt_cursor = None;
+            return;
+        };
+        let model = self.scene.world_matrix(id);
+        // Mean world scale of the cage: the projected circle
+        // is exact for uniform scale and a close average for
+        // non-uniform (the brush itself is a local sphere).
+        let mean_scale = (model.x_axis.truncate().length()
+            + model.y_axis.truncate().length()
+            + model.z_axis.truncate().length())
+            / 3.0;
+        let world_radius = self.sculpt_radius * mean_scale.max(1e-4);
+        let (right, _, _) = self.view_camera().basis();
+        let hit = self.sculpt_hit_at(id, pos);
+        let (center, anchor_world, on_surface, local_point) = match hit {
+            Some(hit) => (
+                pos,
+                model.transform_point3(hit.point),
+                true,
+                Some(hit.point),
+            ),
+            None => (pos, self.camera.target, false, None), // orbit target depth
+        };
+        // Projected radius: screen distance from the anchor
+        // to a point one world-radius to the camera's right
+        // of it, at the anchor's depth.
+        let radius_pt = match (
+            self.project_to_screen(anchor_world),
+            self.project_to_screen(anchor_world + right * world_radius),
+        ) {
+            (Some(a), Some(b)) => (b - a).length().max(6.0),
+            _ => 24.0,
+        };
+        self.sculpt_cursor = Some(SculptCursor {
+            center,
+            radius_pt,
+            on_surface,
+            local_point,
+            stamp,
+        });
     }
 
     /// The base mesh of the object being edited, if edit mode is
@@ -2625,6 +3235,7 @@ impl Editor {
     /// True when a clean viewport tap should pick: object tools
     /// that select, and every edit tool (operators are rail
     /// actions, so a tap always means selection in edit mode).
+    /// Sculpt taps are dabs, never picks.
     pub fn tap_picks(&self) -> bool {
         match self.mode {
             Mode::Object => matches!(
@@ -2632,6 +3243,8 @@ impl Editor {
                 Tool::Select | Tool::Move | Tool::Rotate | Tool::Scale
             ),
             Mode::Edit => true,
+            Mode::Sculpt => false,
+            Mode::Rig => true,
         }
     }
 
@@ -2657,16 +3270,18 @@ impl Editor {
         let model = self.scene.world_matrix(id);
         let ndc_x = (pos.x - rect.left()) / rect.width() * 2.0 - 1.0;
         let ndc_y = 1.0 - (pos.y - rect.top()) / rect.height() * 2.0;
-        let ray = self.camera.ray(ndc_x, ndc_y, rect.width() / rect.height());
+        let ray = self
+            .view_camera()
+            .ray(ndc_x, ndc_y, rect.width() / rect.height());
         let inverse = model.inverse();
         let local_origin = inverse.transform_point3(ray.origin);
         let local_dir = inverse.transform_vector3(ray.dir);
         let face_hit = pick_face(&mesh, local_origin, local_dir);
         // Eye distance of the surface under the tap, for
         // occluding vertex/edge candidates behind it.
+        let eye = self.view_camera().eye;
         let hit_eye_distance =
-            face_hit.map(|(_, point)| (model.transform_point3(point) - self.camera.eye()).length());
-        let eye = self.camera.eye();
+            face_hit.map(|(_, point)| (model.transform_point3(point) - eye).length());
         let occluded = |world: Vec3, belongs_to_hit: bool| -> bool {
             match hit_eye_distance {
                 Some(hit) => !belongs_to_hit && (world - eye).length() > hit + 0.05,
@@ -3122,6 +3737,15 @@ impl Editor {
                     self.touch_selection();
                 }
                 self.status = "Modifiers applied — baked into the mesh".to_string();
+                if self.mode == Mode::Sculpt {
+                    // The baked mesh is what sculpting touches
+                    // now; its density may have crossed the
+                    // coarse hint or the cap either way.
+                    if let Some(hint) = sculpt_density_hint(self.sculpt_vertex_count().unwrap_or(0))
+                    {
+                        self.status = hint;
+                    }
+                }
             }
             Ok(false) => self.status = "No modifiers to apply".to_string(),
             Err(error) => {
@@ -3144,12 +3768,21 @@ impl Editor {
     /// cage for the object being edited, with its selection
     /// overlay). Unchanged objects are never re-evaluated.
     pub fn frame_scene(&mut self) -> FrameScene {
-        let edit_id = if self.mode == Mode::Edit {
+        self.frame_scene_at(self.preview_frame())
+    }
+
+    fn frame_scene_at(&mut self, frame: Option<f32>) -> FrameScene {
+        // Edit and Sculpt both draw the base cage (what the
+        // tools touch) with the modifier result ghosting
+        // behind it; only Edit adds the selection overlay.
+        // Object mode with the timeline open draws the
+        // evaluated pose at the current frame.
+        let edit_id = if matches!(self.mode, Mode::Edit | Mode::Sculpt) {
             self.selected_mesh()
         } else {
             None
         };
-        let visible = self.scene.visible_mesh_world_matrices();
+        let visible = self.scene.visible_mesh_world_matrices_at(frame);
         let live: BTreeSet<ObjectId> = self.scene.objects().iter().map(|o| o.id).collect();
         self.eval_cache.retain(|id, _| live.contains(id));
         let mut objects = Vec::with_capacity(visible.len());
@@ -3159,7 +3792,27 @@ impl Editor {
             };
             let cage = edit_id == Some(id);
             let material_slots = object.material_slots.clone();
-            let needs_dynamic = cage || object.is_edited() || object.has_active_modifiers();
+            let overlay_stamp = if self.weight_overlay
+                && self.scene.selected == Some(id)
+                && self.selected_bone.is_some()
+                && !object.has_active_modifiers()
+            {
+                self.selected_bone
+                    .map(|bone| bone.0 as u64 + 1)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let frame_bits = if !cage && object.has_deformation() {
+                frame.map(|frame| frame.to_bits())
+            } else {
+                None
+            };
+            let needs_dynamic = cage
+                || object.is_edited()
+                || object.has_active_modifiers()
+                || object.has_deformation()
+                || overlay_stamp != 0;
             if !needs_dynamic {
                 objects.push(DrawObject {
                     kind,
@@ -3174,12 +3827,14 @@ impl Editor {
                 });
                 continue;
             }
-            let stale = self
-                .eval_cache
-                .get(&id)
-                .is_none_or(|cached| cached.revision != self.revision || cached.edit_cage != cage);
+            let stale = self.eval_cache.get(&id).is_none_or(|cached| {
+                cached.revision != self.revision
+                    || cached.edit_cage != cage
+                    || cached.frame_bits != frame_bits
+                    || cached.overlay_stamp != overlay_stamp
+            });
             if stale {
-                let entry = self.build_cached_mesh(id, kind, cage);
+                let entry = self.build_cached_mesh(id, kind, cage, frame, overlay_stamp);
                 self.eval_cache.insert(id, entry);
             }
             let cached = self.eval_cache.get(&id).expect("just built");
@@ -3188,13 +3843,14 @@ impl Editor {
                     key: cached.key,
                     data: cached.data.clone(),
                     edges: cached.edges.clone(),
+                    colors: cached.colors.clone(),
                 })
             } else {
                 None
             };
             let (local_center, half_extents) = (cached.center, cached.half);
             let ghost_data = (cached.ghost_key, cached.ghost_edges.clone());
-            let overlay = if cage {
+            let overlay = if cage && self.mode == Mode::Edit {
                 Some(self.edit_overlay(id))
             } else {
                 None
@@ -3204,6 +3860,7 @@ impl Editor {
                     key: ghost_data.0,
                     data: Arc::new(MeshData::default()),
                     edges: ghost_data.1,
+                    colors: None,
                 })
             } else {
                 None
@@ -3228,17 +3885,18 @@ impl Editor {
                 .iter()
                 .map(RenderMaterial::from)
                 .collect(),
-            lights: self.render_lights(),
+            lights: self.render_lights_at(frame),
             shading: self.shading,
             shadow_map_size: self.quality.shadow_map_size(),
             show_grid: true,
+            interaction_drag: self.gizmo_drag.is_some() || self.sculpt_drag.is_some(),
         }
     }
 
     /// Effectively-visible lights in scene order, world space.
     /// The renderer shades with the first MAX_LIGHTS and gives
     /// shadow maps to the first MAX_SHADOW_LIGHTS casters.
-    fn render_lights(&self) -> Vec<RenderLight> {
+    fn render_lights_at(&self, frame: Option<f32>) -> Vec<RenderLight> {
         let mut lights = Vec::new();
         for object in self.scene.objects() {
             let (Some(kind), Some(light)) = (object.light_kind(), object.light) else {
@@ -3247,7 +3905,7 @@ impl Editor {
             if !self.scene.effectively_visible(object.id) {
                 continue;
             }
-            let Some((position, direction)) = self.scene.light_world(object.id) else {
+            let Some((position, direction)) = self.scene.light_world_at(object.id, frame) else {
                 continue;
             };
             lights.push(RenderLight {
@@ -3266,10 +3924,17 @@ impl Editor {
 
     /// Scene for a Render PNG / thumbnail: same materials and
     /// lights, solid shading, no grid, selection, overlay or
-    /// ghost. Uses the viewport camera (camera-object render
-    /// is Phase 4, and the dialog says so).
+    /// ghost, posed at the current timeline frame. The camera
+    /// is `render_view_camera` (selected/first camera object,
+    /// else viewport); the app loop pairs the two.
     pub fn render_frame_scene(&mut self, quality: Quality) -> FrameScene {
-        let mut scene = self.frame_scene();
+        let frame = if matches!(self.mode, Mode::Object | Mode::Rig) {
+            Some(self.current_frame)
+        } else {
+            None
+        };
+        let mut scene = self.frame_scene_at(frame);
+        scene.interaction_drag = false;
         scene.shading = Shading::Solid;
         scene.show_grid = false;
         scene.shadow_map_size = quality.shadow_map_size();
@@ -3305,7 +3970,16 @@ impl Editor {
         }
     }
 
-    fn build_cached_mesh(&mut self, id: ObjectId, kind: PrimitiveKind, cage: bool) -> CachedMesh {
+    fn build_cached_mesh(
+        &mut self,
+        id: ObjectId,
+        kind: PrimitiveKind,
+        cage: bool,
+        frame: Option<f32>,
+        overlay_stamp: u64,
+    ) -> CachedMesh {
+        let buffer_key = self.fresh_buffer_key();
+        let ghost_buffer_key = self.fresh_buffer_key();
         let object = self.scene.get(id).expect("visible mesh exists");
         let (mesh, error, dynamic) = if cage {
             // Edit mode draws the base cage selection indices
@@ -3318,7 +3992,15 @@ impl Editor {
                 true,
             )
         } else {
-            match object.evaluated_mesh() {
+            // Deformation order (core): shape keys, skinning,
+            // then modifiers. Non-deformed meshes keep the
+            // plain evaluated path.
+            let evaluated = if object.has_deformation() {
+                self.scene.deformed_mesh_at(id, frame)
+            } else {
+                object.evaluated_mesh()
+            };
+            match evaluated {
                 Some(Ok(mesh)) => (mesh, None, true),
                 Some(Err(error)) => {
                     if object.is_edited() {
@@ -3340,37 +4022,49 @@ impl Editor {
             .center_half_extents()
             .map(|(center, half)| (center, half.max(Vec3::splat(0.01))))
             .unwrap_or((Vec3::ZERO, kind.half_extents()));
-        let edges: Vec<(Vec3, Vec3)> = mesh
-            .edges()
+        let topology_hash = topology_hash(&mesh);
+        let edge_indices: Arc<Vec<(u32, u32)>> = match self.eval_cache.get(&id) {
+            Some(previous)
+                if previous.edit_cage == cage && previous.topology_hash == topology_hash =>
+            {
+                previous.edge_indices.clone()
+            }
+            _ => Arc::new(mesh.edges()),
+        };
+        let edges: Vec<(Vec3, Vec3)> = edge_indices
             .iter()
             .map(|&(a, b)| (mesh.vertices[a as usize], mesh.vertices[b as usize]))
             .collect();
         // Ghost preview: evaluated edges behind the cage, built
         // once per revision with the cage, never per frame.
-        let ghost_edges: Vec<(Vec3, Vec3)> =
-            if cage && self.preview_modifiers_edit && object.has_active_modifiers() {
-                match object.evaluated_mesh() {
-                    Some(Ok(evaluated)) => evaluated
-                        .edges()
-                        .iter()
-                        .map(|&(a, b)| {
-                            (
-                                evaluated.vertices[a as usize],
-                                evaluated.vertices[b as usize],
-                            )
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                }
-            } else {
-                Vec::new()
-            };
+        let ghost_edges: Vec<(Vec3, Vec3)> = if cage
+            && self.preview_modifiers_edit
+            && (object.has_active_modifiers() || object.has_deformation())
+        {
+            match self.scene.deformed_mesh_at(id, None) {
+                Some(Ok(evaluated)) => evaluated
+                    .edges()
+                    .iter()
+                    .map(|&(a, b)| {
+                        (
+                            evaluated.vertices[a as usize],
+                            evaluated.vertices[b as usize],
+                        )
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
         CachedMesh {
             revision: self.revision,
             edit_cage: cage,
-            key: self.fresh_buffer_key(),
+            key: buffer_key,
             data: Arc::new(mesh.to_mesh_data()),
             edges: Arc::new(edges),
+            edge_indices,
+            topology_hash,
             center,
             half,
             vertex_count: mesh.vertices.len(),
@@ -3378,8 +4072,43 @@ impl Editor {
             error,
             dynamic,
             ghost_edges: Arc::new(ghost_edges),
-            ghost_key: self.fresh_buffer_key(),
+            ghost_key: ghost_buffer_key,
+            frame_bits: if !cage && object.has_deformation() {
+                frame.map(|frame| frame.to_bits())
+            } else {
+                None
+            },
+            overlay_stamp,
+            colors: self.weight_overlay_colors(id, &mesh, overlay_stamp),
         }
+    }
+
+    /// Per-corner weight colors for the overlay, in the same
+    /// face-corner order `to_mesh_data` emits. Only for the
+    /// base topology (no active modifiers); the panel says so.
+    fn weight_overlay_colors(
+        &self,
+        id: ObjectId,
+        mesh: &EditMesh,
+        overlay_stamp: u64,
+    ) -> Option<Arc<Vec<[f32; 3]>>> {
+        if overlay_stamp == 0 {
+            return None;
+        }
+        let bone = self.selected_bone?;
+        let object = self.scene.get(id)?;
+        let group = object
+            .vertex_groups
+            .iter()
+            .find(|group| group.bone == Some(bone))?;
+        let mut colors = Vec::new();
+        for face in &mesh.faces {
+            for &vertex in face {
+                let weight = group.weights.get(vertex as usize).copied().unwrap_or(0.0);
+                colors.push(weight_color(weight));
+            }
+        }
+        Some(Arc::new(colors))
     }
 
     /// Selection overlay for the edited object, cached by
@@ -3469,7 +4198,10 @@ impl Editor {
     fn commit_pending_when_idle(&mut self, interacting: bool) {
         if !interacting
             && self.pending_edit.is_some()
-            && matches!(self.pending_label.as_str(), "Edit material" | "Edit light")
+            && matches!(
+                self.pending_label.as_str(),
+                "Edit material" | "Edit light" | "Edit bone" | "Pose bone" | "Shape value"
+            )
         {
             self.commit_pending_edits();
         }
@@ -3793,12 +4525,15 @@ impl Editor {
         if self.mode != Mode::Object {
             return None;
         }
+        let frame = self.preview_frame();
         let mut best: Option<(ObjectId, f32)> = None;
         for object in self.scene.objects() {
             if !object.is_light() || !self.scene.effectively_visible(object.id) {
                 continue;
             }
-            let Some(screen) = self.project_to_screen(self.scene.world_location(object.id)) else {
+            let Some(screen) =
+                self.project_to_screen(self.scene.world_location_at(object.id, frame))
+            else {
                 continue;
             };
             if !self.viewport_rect.contains(screen) {
@@ -3827,9 +4562,10 @@ impl Editor {
     }
 
     fn add_primitive(&mut self, kind: PrimitiveKind) {
-        // Object actions leave edit mode first: the selection
-        // indices belong to the object being edited.
-        if self.mode == Mode::Edit {
+        // Object actions leave edit/sculpt mode first: the
+        // selection indices and brush belong to the object
+        // being edited.
+        if self.mode != Mode::Object {
             self.exit_edit();
         }
         self.commit_pending_edits();
@@ -3860,7 +4596,7 @@ impl Editor {
     }
 
     fn add_light(&mut self, kind: LightKind) {
-        if self.mode == Mode::Edit {
+        if self.mode != Mode::Object {
             self.exit_edit();
         }
         self.commit_pending_edits();
@@ -3880,14 +4616,374 @@ impl Editor {
         };
     }
 
-    fn duplicate_selected(&mut self) {
-        // Object actions leave edit mode first: the selection
-        // indices belong to the object being edited.
-        if self.mode == Mode::Edit {
+    /// Frame the viewport evaluates at, or `None` for the
+    /// authored pose. Only Object mode with the timeline open
+    /// previews animation; Edit and Sculpt always work on the
+    /// base transform, so a keyed object edits where it was
+    /// authored, not where playback left it.
+    pub fn preview_frame(&self) -> Option<f32> {
+        if matches!(self.mode, Mode::Object | Mode::Rig) && self.show_timeline {
+            Some(self.current_frame)
+        } else {
+            None
+        }
+    }
+
+    /// Current frame as the integer key operations use.
+    fn key_frame(&self) -> i32 {
+        self.current_frame.round() as i32
+    }
+
+    /// Advance playback by `dt` seconds, looping the range.
+    /// Called from the UI pass so the egui clock drives it and
+    /// a repaint is requested only while playing.
+    fn tick_animation(&mut self, dt: f32) {
+        if !self.playing {
+            return;
+        }
+        let animation = &self.scene.animation;
+        let (start, end) = (animation.frame_start as f32, animation.frame_end as f32);
+        if end <= start {
+            self.current_frame = start;
+            return;
+        }
+        self.current_frame += dt.max(0.0) * animation.fps as f32;
+        if self.current_frame > end {
+            // Loop: frame end+1 is frame start again.
+            let span = end - start + 1.0;
+            self.current_frame = start + (self.current_frame - start) % span;
+        }
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        self.playing = playing;
+        if playing {
+            // Restart from the range start when parked at the
+            // end, so Play always plays something.
+            let animation = &self.scene.animation;
+            if self.current_frame >= animation.frame_end as f32 {
+                self.current_frame = animation.frame_start as f32;
+            }
+            self.status = format!(
+                "Playing {}–{} at {} fps (loops)",
+                animation.frame_start, animation.frame_end, animation.fps
+            );
+        } else {
+            self.status = format!("Paused at frame {}", self.key_frame());
+        }
+    }
+
+    /// Insert Key: keys the whole pose (location, rotation,
+    /// scale) of the selected object at the current frame —
+    /// one tap, no channel menu on a thumb UI. The pose keyed
+    /// is the one on screen (evaluated), and it becomes the
+    /// authored transform too, so base and pose agree at the
+    /// key. One undo entry.
+    fn insert_key(&mut self) {
+        self.commit_pending_edits();
+        let Some(id) = self
+            .scene
+            .selected
+            .filter(|id| self.scene.get(*id).is_some())
+        else {
+            self.status = "Select an object to key".to_string();
+            return;
+        };
+        let frame = self.key_frame();
+        let interpolation = self.key_interpolation;
+        let name = self
+            .scene
+            .get(id)
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        let posed = self.posed_unkeyed == Some(id);
+        self.posed_unkeyed = None;
+        self.mutate(&format!("Insert key {name}"), |scene| {
+            let pose = if posed {
+                scene.get(id).expect("selected exists").transform
+            } else {
+                scene
+                    .transform_at(id, Some(frame as f32))
+                    .expect("selected exists")
+            };
+            if let Some(object) = scene.get_mut(id) {
+                object.transform = pose;
+            }
+            scene
+                .animation
+                .insert_keys(id, frame, &pose, &Channel::ALL, interpolation);
+            // Shape values key with the object pose; an
+            // armature keys every bone's authored pose.
+            let shape_keys: Vec<(String, f32)> = scene
+                .get(id)
+                .map(|o| {
+                    o.shape_keys
+                        .iter()
+                        .map(|key| (key.name.clone(), key.value))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (name, value) in shape_keys {
+                scene
+                    .animation
+                    .insert_shape_key(id, &name, frame, value, interpolation);
+            }
+            let bones: Vec<(BoneId, Vec3)> = scene
+                .get(id)
+                .and_then(|o| o.armature.as_ref())
+                .map(|armature| {
+                    armature
+                        .bones
+                        .iter()
+                        .map(|bone| (bone.id, bone.pose_rotation_deg))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (bone, rotation) in bones {
+                scene
+                    .animation
+                    .insert_bone_key(id, bone, frame, rotation, interpolation);
+            }
+        });
+        self.status = format!("Keyed {name} at frame {frame} ({})", interpolation.label());
+    }
+
+    fn delete_key(&mut self) {
+        self.commit_pending_edits();
+        let Some(id) = self
+            .scene
+            .selected
+            .filter(|id| self.scene.get(*id).is_some())
+        else {
+            self.status = "Select an object first".to_string();
+            return;
+        };
+        let frame = self.key_frame();
+        let name = self
+            .scene
+            .get(id)
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        let mut removed = 0;
+        self.mutate(&format!("Delete key {name}"), |scene| {
+            removed = scene.animation.delete_keys_at(id, frame)
+                + scene.animation.delete_bone_keys_at(id, frame)
+                + scene.animation.delete_shape_keys_at(id, frame);
+        });
+        self.status = if removed > 0 {
+            format!("Deleted {name} key at frame {frame}")
+        } else {
+            format!("{name} has no key at frame {frame}")
+        };
+    }
+
+    /// Easing toggle: sets the easing for the next insert, and
+    /// rewrites keys at the current frame in the same tap
+    /// (undoable) when the selected object has any there.
+    fn set_key_interpolation(&mut self, interpolation: Interpolation) {
+        self.key_interpolation = interpolation;
+        let Some(id) = self.scene.selected else {
+            return;
+        };
+        let frame = self.key_frame();
+        if self
+            .scene
+            .animation
+            .track(id)
+            .is_some_and(|track| track.has_key_at(frame))
+            || self.scene.animation.rig_key_frames(id).contains(&frame)
+        {
+            self.commit_pending_edits();
+            self.mutate("Key easing", |scene| {
+                scene
+                    .animation
+                    .set_interpolation_at(id, frame, interpolation);
+                for track in &mut scene.animation.bone_tracks {
+                    if track.armature == id {
+                        for key in &mut track.rotation {
+                            if key.frame == frame {
+                                key.interpolation = interpolation;
+                            }
+                        }
+                    }
+                }
+                for track in &mut scene.animation.shape_tracks {
+                    if track.object == id {
+                        for key in &mut track.values {
+                            if key.frame == frame {
+                                key.interpolation = interpolation;
+                            }
+                        }
+                    }
+                }
+            });
+            self.status = format!("Frame {frame} easing: {}", interpolation.label());
+        }
+    }
+
+    /// Timeline range/fps edits are scene data: undoable and
+    /// saved in the project, like keys.
+    fn set_animation_fps(&mut self, fps: u32) {
+        if self.scene.animation.fps == fps {
+            return;
+        }
+        self.commit_pending_edits();
+        self.mutate("Animation fps", |scene| {
+            scene.animation.fps = fps;
+        });
+        self.status = format!("Timeline {fps} fps");
+    }
+
+    fn set_frame_range(&mut self, start: i32, end: i32) {
+        let animation = &self.scene.animation;
+        if animation.frame_start == start && animation.frame_end == end {
+            return;
+        }
+        self.commit_pending_edits();
+        self.mutate("Frame range", |scene| {
+            scene.animation.frame_start = start;
+            scene.animation.frame_end = end;
+        });
+        self.current_frame = self.current_frame.clamp(start as f32, end as f32);
+    }
+
+    /// Autokey after a transform edit: key the edited channel
+    /// at the current frame from the object's (just posed)
+    /// authored transform. Called inside the edit's own
+    /// history entry, never as a separate one.
+    fn autokey_channel(&mut self, id: ObjectId, channel: Channel) {
+        if !(self.show_timeline && self.autokey && self.mode == Mode::Object) {
+            return;
+        }
+        let frame = self.key_frame();
+        let interpolation = self.key_interpolation;
+        if let Some(object) = self.scene.get(id) {
+            let pose = object.transform;
+            self.scene
+                .animation
+                .insert_keys(id, frame, &pose, &[channel], interpolation);
+        }
+    }
+
+    fn add_camera(&mut self) {
+        if self.mode != Mode::Object {
             self.exit_edit();
         }
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh().or_else(|| self.selected_light()) else {
+        if self.scene.cameras().count() >= 64 {
+            self.status = "Camera limit reached (64) — delete a camera first".to_string();
+            return;
+        }
+        self.mutate("Add Camera", |scene| {
+            let id = scene.add_camera();
+            scene.selected = Some(id);
+        });
+        self.show_add = false;
+        self.status = "Camera added — Props sets lens and look-through; Render uses it".to_string();
+    }
+
+    /// The frame camera for the viewport: the look-through
+    /// camera object when one is active (evaluated at the
+    /// timeline frame while the timeline is open), else the
+    /// orbit camera.
+    pub fn view_camera(&self) -> ViewCamera {
+        if let Some(id) = self.look_through {
+            if let Some(object) = self.scene.get(id) {
+                if let Some(settings) = object.camera {
+                    let frame = if self.show_timeline {
+                        Some(self.current_frame)
+                    } else {
+                        None
+                    };
+                    return settings.view_camera(self.scene.world_matrix_at(id, frame));
+                }
+            }
+        }
+        self.camera.view_camera()
+    }
+
+    /// Camera for Render PNG / gallery thumbnail: the selected
+    /// camera, else the first visible camera, else the
+    /// viewport camera — evaluated at the current frame so a
+    /// keyed camera renders where the timeline left it.
+    /// Returns the camera and the object name for the dialog.
+    pub fn render_view_camera(&self) -> (ViewCamera, Option<String>) {
+        if let Some(id) = self.scene.render_camera() {
+            if let Some(object) = self.scene.get(id) {
+                if let Some(settings) = object.camera {
+                    let view = settings
+                        .view_camera(self.scene.world_matrix_at(id, Some(self.current_frame)));
+                    return (view, Some(object.name.clone()));
+                }
+            }
+        }
+        (self.camera.view_camera(), None)
+    }
+
+    fn toggle_look_through(&mut self, id: ObjectId) {
+        if self.look_through == Some(id) {
+            self.look_through = None;
+            self.status = "Viewport camera".to_string();
+        } else {
+            self.look_through = Some(id);
+            let name = self
+                .scene
+                .get(id)
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            self.status = format!("Looking through {name} — orbit to exit");
+        }
+    }
+
+    /// Orbit/pan/zoom gestures exit look-through instead of
+    /// fighting the camera object (Blender camera-view rule).
+    pub fn exit_look_through(&mut self) {
+        if self.look_through.take().is_some() {
+            self.status = "Viewport camera".to_string();
+        }
+    }
+
+    /// Tap pick for camera frustum icons, like light icons.
+    pub fn pick_camera_icon(&self, pos: Pos2) -> Option<ObjectId> {
+        if self.mode != Mode::Object {
+            return None;
+        }
+        let frame = self.preview_frame();
+        let mut best: Option<(ObjectId, f32)> = None;
+        for object in self.scene.cameras() {
+            if !self.scene.effectively_visible(object.id) || self.look_through == Some(object.id) {
+                continue;
+            }
+            let Some(screen) =
+                self.project_to_screen(self.scene.world_location_at(object.id, frame))
+            else {
+                continue;
+            };
+            if !self.viewport_rect.contains(screen) {
+                continue;
+            }
+            let distance = (screen - pos).length();
+            if distance <= 36.0 && best.is_none_or(|(_, d)| distance < d) {
+                best = Some((object.id, distance));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    fn duplicate_selected(&mut self) {
+        // Object actions leave edit/sculpt mode first: the
+        // selection indices and brush belong to the object
+        // being edited.
+        if self.mode != Mode::Object {
+            self.exit_edit();
+        }
+        self.commit_pending_edits();
+        let Some(id) = self
+            .selected_mesh()
+            .or_else(|| self.selected_light())
+            .or_else(|| self.selected_camera())
+            .or_else(|| self.selected_armature())
+        else {
             return;
         };
         let subtree_meshes = self
@@ -3925,13 +5021,19 @@ impl Editor {
     }
 
     fn delete_selected(&mut self) {
-        // Object actions leave edit mode first: the selection
-        // indices belong to the object being edited.
-        if self.mode == Mode::Edit {
+        // Object actions leave edit/sculpt mode first: the
+        // selection indices and brush belong to the object
+        // being edited.
+        if self.mode != Mode::Object {
             self.exit_edit();
         }
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh().or_else(|| self.selected_light()) else {
+        let Some(id) = self
+            .selected_mesh()
+            .or_else(|| self.selected_light())
+            .or_else(|| self.selected_camera())
+            .or_else(|| self.selected_armature())
+        else {
             return;
         };
         let name = self
@@ -3942,6 +5044,9 @@ impl Editor {
         self.mutate(&format!("Delete {name}"), |scene| {
             scene.delete(id);
         });
+        if self.look_through == Some(id) {
+            self.look_through = None;
+        }
         // Selection must never point at a deleted object.
         if let Some(selected) = self.scene.selected {
             if self.scene.get(selected).is_none() {
@@ -4319,6 +5424,27 @@ fn nearest_edge_candidate(
         .map(|(edge, _)| edge)
 }
 
+/// FNV-1a hash of a mesh's face topology (face lengths and
+/// corner indices, not positions). Two meshes with the same
+/// hash share edge indices; sculpting and vertex drags keep
+/// the hash, operators change it.
+fn topology_hash(mesh: &EditMesh) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: u64| {
+        hash ^= value;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(mesh.vertices.len() as u64);
+    mix(mesh.faces.len() as u64);
+    for face in &mesh.faces {
+        mix(face.len() as u64);
+        for &corner in face {
+            mix(corner as u64);
+        }
+    }
+    hash
+}
+
 /// Ray-triangle intersection (Möller–Trumbore, double-sided so
 /// a plane picks from behind too). Returns the distance along
 /// `dir`, which need not be normalized.
@@ -4433,7 +5559,9 @@ impl Editor {
         if rect.width() < 1.0 || rect.height() < 1.0 {
             return None;
         }
-        let (ndc_x, ndc_y, _) = self.camera.project(point, rect.width() / rect.height())?;
+        let (ndc_x, ndc_y, _) = self
+            .view_camera()
+            .project(point, rect.width() / rect.height())?;
         Some(pos2(
             rect.left() + (ndc_x + 1.0) * 0.5 * rect.width(),
             rect.top() + (1.0 - ndc_y) * 0.5 * rect.height(),
@@ -4445,6 +5573,9 @@ impl Editor {
         match self.mode {
             Mode::Object => self.tool,
             Mode::Edit => self.edit_tool.to_tool(),
+            // No gizmo in sculpt mode; the brush owns drags.
+            Mode::Sculpt => Tool::Select,
+            Mode::Rig => self.rig_tool,
         }
     }
 
@@ -4455,10 +5586,15 @@ impl Editor {
     /// vertices around a local axis; Move stays world-aligned
     /// and converts the delta back to local space on drag.
     fn gizmo_axis_world(&self, id: ObjectId) -> [Vec3; 3] {
+        if self.mode == Mode::Rig {
+            if let Some(bone) = self.selected_bone {
+                return self.bone_gizmo_axes(id, bone);
+            }
+        }
         let unit = [Vec3::X, Vec3::Y, Vec3::Z];
         match self.active_tool() {
             Tool::Scale => {
-                let world = self.scene.world_matrix(id);
+                let world = self.scene.world_matrix_at(id, self.preview_frame());
                 unit.map(|axis| {
                     let dir = world.transform_vector3(axis);
                     if dir.length() > 1e-6 {
@@ -4488,7 +5624,15 @@ impl Editor {
                 while let Some(current_id) = current {
                     match self.scene.get(current_id) {
                         Some(object) => {
-                            chain.push(object.transform.rotation_quat());
+                            let pose = match self.preview_frame() {
+                                Some(frame) => self.scene.animation.evaluate(
+                                    current_id,
+                                    frame,
+                                    object.transform,
+                                ),
+                                None => object.transform,
+                            };
+                            chain.push(pose.rotation_quat());
                             current = object.parent;
                         }
                         None => break,
@@ -4513,14 +5657,22 @@ impl Editor {
         if !self.active_tool().is_transform() {
             return None;
         }
-        // Object mode gizmos serve meshes and lights (move /
-        // rotate aim a sun or spot). Scale does nothing to a
-        // light, so it gets no gizmo; the rail tap explains.
-        let id = if self.mode == Mode::Edit {
+        // Object mode gizmos serve meshes, lights, and cameras
+        // (move/rotate aim them). Scale does nothing to a light
+        // or camera, so it gets no gizmo; the rail tap explains.
+        let id = if self.mode == Mode::Rig {
+            if self.rig_tool == Tool::Scale {
+                return None;
+            }
+            self.selected_armature()?
+        } else if self.mode == Mode::Edit {
             self.selected_mesh()?
         } else {
-            let id = self.selected_mesh().or_else(|| self.selected_light())?;
-            if self.active_tool() == Tool::Scale && self.selected_light() == Some(id) {
+            let id = self
+                .selected_mesh()
+                .or_else(|| self.selected_light())
+                .or_else(|| self.selected_camera())?;
+            if self.active_tool() == Tool::Scale && self.selected_mesh() != Some(id) {
                 return None;
             }
             id
@@ -4531,7 +5683,9 @@ impl Editor {
         // Object mode: the object origin. Edit mode: the
         // selection centroid, and no gizmo without a selection
         // (dragging nothing is never what the user meant).
-        let origin = if self.mode == Mode::Edit {
+        let origin = if self.mode == Mode::Rig {
+            self.bone_gizmo_origin(id, self.selected_bone?)?
+        } else if self.mode == Mode::Edit {
             let (_, mesh) = self.edit_mesh()?;
             let vertices = derived_vertices(&mesh, &self.edit_selection, self.select_mode);
             if vertices.is_empty() {
@@ -4545,14 +5699,14 @@ impl Editor {
                 / vertices.len() as f32;
             self.scene.world_matrix(id).transform_point3(centroid)
         } else {
-            self.scene.world_location(id)
+            self.scene.world_location_at(id, self.preview_frame())
         };
         let center = self.project_to_screen(origin)?;
         // Points per world unit at this depth, measured along the
         // camera-right direction (perpendicular to the view, so it
         // never foreshortens). Axis length follows from it, which
         // keeps the gizmo a constant screen size at any zoom.
-        let (right, _, _) = self.camera.basis();
+        let (right, _, _) = self.view_camera().basis();
         let right_end = self.project_to_screen(origin + right)?;
         let pts_per_unit = (right_end - center).length();
         if pts_per_unit < 0.01 {
@@ -4569,7 +5723,7 @@ impl Editor {
         let mut rings: [Vec<Pos2>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         let mut ring_front: [Vec<bool>; 3] = [Vec::new(), Vec::new(), Vec::new()];
         if self.active_tool() == Tool::Rotate {
-            let (_, _, forward) = self.camera.basis();
+            let (_, _, forward) = self.view_camera().basis();
             for axis in 0..3 {
                 let a = axis_world[axis];
                 let helper = if a.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
@@ -4634,7 +5788,7 @@ impl Editor {
         } else {
             vec2(1.0, 0.0)
         };
-        let (_, _, forward) = self.camera.basis();
+        let (_, _, forward) = self.view_camera().basis();
         let edit_vertices = if self.mode == Mode::Edit {
             match self.edit_mesh() {
                 Some((_, mesh)) => derived_vertices(&mesh, &self.edit_selection, self.select_mode)
@@ -4669,12 +5823,17 @@ impl Editor {
                 1.0
             } else {
                 self.scene
-                    .get(geom.id)
-                    .map(|o| o.transform.scale[axis])
+                    .transform_at(geom.id, self.preview_frame())
+                    .map(|pose| pose.scale[axis])
                     .unwrap_or(1.0)
             },
             axis_world: geom.axis_world[axis],
             edit_vertices,
+            bone: if self.mode == Mode::Rig {
+                self.selected_bone
+            } else {
+                None
+            },
         });
         // A new drag replaces any stale redo panel.
         self.redo_panel = None;
@@ -4721,10 +5880,54 @@ impl Editor {
         };
         let axis_world = drag.axis_world;
         let edit_vertices = drag.edit_vertices.clone();
-        let base = drag.start_scene.clone();
-        self.scene = base.clone();
-        if edit_vertices.is_empty() {
-            apply_gizmo_value(&mut self.scene, &base, id, tool, axis, value);
+        let bone = drag.bone;
+        // Pre-read start values from the snapshot, then one
+        // scene clone per drag frame (was two).
+        let frame = if matches!(self.mode, Mode::Object | Mode::Rig) && self.show_timeline {
+            Some(self.current_frame)
+        } else {
+            None
+        };
+        let start_location = drag.start_scene.world_location_at(id, frame);
+        let start_transform = drag.start_scene.transform_at(id, frame);
+        let start_bone = bone.and_then(|bone| {
+            drag.start_scene
+                .get(id)
+                .and_then(|o| o.armature.as_ref())
+                .and_then(|armature| armature.bone(bone))
+                .cloned()
+        });
+        let start_pose = bone
+            .map(|bone| drag.start_scene.bone_pose_deg(id, bone, frame))
+            .unwrap_or(Vec3::ZERO);
+        let edit_restore = if edit_vertices.is_empty() {
+            None
+        } else {
+            Some(drag.start_scene.clone())
+        };
+        self.scene = drag.start_scene.clone();
+        if let (Some(bone), Some(start_bone)) = (bone, start_bone) {
+            rig_ui::apply_bone_drag(self, (&start_bone, start_pose), id, bone, tool, axis, value);
+        } else if edit_vertices.is_empty() {
+            apply_gizmo_value_from(
+                &mut self.scene,
+                id,
+                tool,
+                axis,
+                value,
+                frame,
+                (start_location, start_transform),
+            );
+            // Deformed meshes depend on mesh/armature world
+            // matrices, so an object drag must re-evaluate them.
+            if self.scene.objects().iter().any(|o| o.has_deformation()) {
+                self.revision += 1;
+            }
+            // Live autokey: the evaluated pose at this frame
+            // follows the finger instead of snapping back.
+            if let Some(channel) = tool_channel(tool) {
+                self.autokey_channel(id, channel);
+            }
         } else {
             // Edit mode: the same drag value drives the core
             // vertex operators on the base mesh, recomputed from
@@ -4754,7 +5957,9 @@ impl Editor {
                 result.ok()
             })();
             if applied.is_none() {
-                self.scene = base;
+                if let Some(restore) = edit_restore {
+                    self.scene = restore;
+                }
             }
             // Live vertex movement rebuilds the dynamic buffer
             // each drag frame; unchanged frames never do.
@@ -4788,7 +5993,39 @@ impl Editor {
             Tool::Scale => "Scale",
             _ => "Transform",
         };
-        if drag.edit_vertices.is_empty() {
+        if drag.bone.is_some() {
+            let bone_name = drag
+                .bone
+                .map(|bone| {
+                    self.scene
+                        .get(drag.id)
+                        .and_then(|o| o.armature.as_ref())
+                        .and_then(|armature| armature.bone(bone))
+                        .map(|bone| bone.name.clone())
+                        .unwrap_or_else(|| "Bone".to_string())
+                })
+                .unwrap_or_default();
+            self.record(&format!("{verb} bone {bone_name}"), drag.start_scene);
+            self.status =
+                if self.rig_submode == RigSubMode::Pose && self.show_timeline && !self.autokey {
+                    format!(
+                        "Posed {bone_name} — Insert Key keeps it at frame {}",
+                        self.key_frame()
+                    )
+                } else {
+                    format!("{verb} bone {bone_name} done")
+                };
+        } else if drag.edit_vertices.is_empty() {
+            if let Some(channel) = tool_channel(drag.tool) {
+                self.autokey_channel(drag.id, channel);
+                if self.show_timeline && !self.autokey {
+                    self.posed_unkeyed = Some(drag.id);
+                    self.status = format!(
+                        "{verb} {name} — Insert Key keeps this pose at frame {}",
+                        self.key_frame()
+                    );
+                }
+            }
             self.record(&format!("{verb} {name}"), drag.start_scene.clone());
             // record() clears the redo panel; set this drag's after it.
             self.redo_panel = Some(RedoPanel {
@@ -4833,6 +6070,7 @@ impl Editor {
         };
         let (id, tool, axis, value) = (panel.id, panel.tool, panel.axis, panel.value);
         let base = panel.base_scene.clone();
+        let frame = self.preview_frame();
         if self.pending_edit_changed {
             // A Properties edit is in progress on top of the
             // drag. Resetting to the pre-drag snapshot would
@@ -4843,7 +6081,7 @@ impl Editor {
             // the snapshot; every other Props change stays)
             // and fold the pending edit into the amended
             // entry: one undo steps over drag + Props edit.
-            apply_gizmo_value(&mut self.scene, &base, id, tool, axis, value);
+            apply_gizmo_value(&mut self.scene, &base, id, tool, axis, value, frame);
             self.pending_edit = None;
             self.pending_edit_changed = false;
             self.pending_edit_for = None;
@@ -4851,7 +6089,10 @@ impl Editor {
             self.pending_edit = None;
             self.pending_edit_for = None;
             self.scene = base.clone();
-            apply_gizmo_value(&mut self.scene, &base, id, tool, axis, value);
+            apply_gizmo_value(&mut self.scene, &base, id, tool, axis, value, frame);
+        }
+        if let Some(channel) = tool_channel(tool) {
+            self.autokey_channel(id, channel);
         }
         let after = self.scene.clone();
         self.history.amend_last_after(after);
@@ -4861,9 +6102,19 @@ impl Editor {
     }
 }
 
-/// Applies one gizmo value to `scene`, reading start values from
-/// `base` (the pre-drag snapshot). Shared by live dragging and the
-/// redo panel so both compute the identical transform.
+fn tool_channel(tool: Tool) -> Option<Channel> {
+    match tool {
+        Tool::Move => Some(Channel::Location),
+        Tool::Rotate => Some(Channel::Rotation),
+        Tool::Scale => Some(Channel::Scale),
+        _ => None,
+    }
+}
+
+/// Applies one gizmo value to `scene`, reading start values
+/// from `base` (the pre-drag snapshot) evaluated at `frame`
+/// when the timeline preview is on, so posing starts from the
+/// pose on screen. Shared by live dragging and the redo panel.
 fn apply_gizmo_value(
     scene: &mut Scene,
     base: &Scene,
@@ -4871,32 +6122,50 @@ fn apply_gizmo_value(
     tool: Tool,
     axis: usize,
     value: f32,
+    frame: Option<f32>,
+) {
+    apply_gizmo_value_from(
+        scene,
+        id,
+        tool,
+        axis,
+        value,
+        frame,
+        (
+            base.world_location_at(id, frame),
+            base.transform_at(id, frame),
+        ),
+    );
+}
+
+/// Same, with start values pre-read from the drag snapshot so
+/// a live drag needs only one scene clone per frame.
+fn apply_gizmo_value_from(
+    scene: &mut Scene,
+    id: ObjectId,
+    tool: Tool,
+    axis: usize,
+    value: f32,
+    frame: Option<f32>,
+    (start_location, start_transform): (Vec3, Option<Transform>),
 ) {
     match tool {
         Tool::Move => {
-            let start = base.world_location(id);
             let axis_world = [Vec3::X, Vec3::Y, Vec3::Z][axis];
-            scene.set_world_location(id, start + axis_world * value);
+            scene.set_world_location_at(id, start_location + axis_world * value, frame);
         }
         Tool::Rotate => {
-            // Rotate about the object's local axis: post-multiply
-            // the local quaternion by the axis rotation, then
-            // store back as Euler degrees. Recomputed from the
-            // snapshot every time, so no drift accumulates; the
-            // Euler triple may change shape (equivalent
-            // orientation) when the axis is not an Euler axis.
-            if let (Some(start), Some(object)) = (base.get(id), scene.get_mut(id)) {
+            if let (Some(start), Some(object)) = (start_transform, scene.get_mut(id)) {
                 let unit = [Vec3::X, Vec3::Y, Vec3::Z][axis];
-                let rotated = start.transform.rotation_quat()
-                    * glam::Quat::from_axis_angle(unit, value.to_radians());
+                let rotated =
+                    start.rotation_quat() * glam::Quat::from_axis_angle(unit, value.to_radians());
                 let (x, y, z) = rotated.to_euler(EulerRot::XYZ);
                 object.transform.rotation_deg = Vec3::new(x, y, z) * (180.0 / std::f32::consts::PI);
             }
         }
         Tool::Scale => {
-            if let (Some(start), Some(object)) = (base.get(id), scene.get_mut(id)) {
-                object.transform.scale[axis] =
-                    (start.transform.scale[axis] * value).clamp(0.05, 20.0);
+            if let (Some(start), Some(object)) = (start_transform, scene.get_mut(id)) {
+                object.transform.scale[axis] = (start.scale[axis] * value).clamp(0.05, 20.0);
             }
         }
         _ => {}
@@ -5048,6 +6317,13 @@ fn apply_theme(ctx: &egui::Context) {
 
 pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     apply_theme(ctx);
+    // Playback advances on the egui clock; repaint only while
+    // playing so an idle editor still sleeps between frames.
+    if editor.playing {
+        let dt = ctx.input(|input| input.stable_dt);
+        editor.tick_animation(dt);
+        ctx.request_repaint();
+    }
     // Finished background cloud work lands before layout, so
     // panels never draw one frame of stale account state.
     editor.poll_cloud(ctx);
@@ -5064,6 +6340,7 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
                 RightPanel::Props => props_panel(ui, editor),
                 RightPanel::Mods => mods_panel(ui, editor),
                 RightPanel::Mat => mat_panel(ui, editor),
+                RightPanel::Rig => rig_panel(ui, editor),
                 RightPanel::Files => files_panel(ui, editor),
                 RightPanel::Gallery => gallery_panel(ui, editor),
             }
@@ -5123,11 +6400,11 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                         .color(TEXT),
                 );
                 ui.add_space(10.0);
-                // Mode pill: Object / Edit segmented toggle,
-                // same fixed slot the Phase 1 label held. Edit
-                // dims when no mesh is selected (Camera/Sun) but
-                // still answers with why, never a dead button.
-                let (mode_rect, _) = ui.allocate_exact_size(vec2(204.0, 54.0), Sense::hover());
+                // Mode pill: Object / Edit / Sculpt segmented
+                // toggle in one fixed slot. Edit and Sculpt dim
+                // when no mesh is selected (Camera/light) but
+                // still answer with why, never a dead button.
+                let (mode_rect, _) = ui.allocate_exact_size(vec2(330.0, 54.0), Sense::hover());
                 ui.painter().rect_filled(
                     mode_rect,
                     egui::CornerRadius::same(RADIUS_CONTROL),
@@ -5140,20 +6417,26 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     StrokeKind::Inside,
                 );
                 let mesh_selected = editor.selected_mesh().is_some();
-                for (i, (label, mode)) in [("Object", Mode::Object), ("Edit", Mode::Edit)]
-                    .into_iter()
-                    .enumerate()
+                for (i, (label, mode)) in [
+                    ("Object", Mode::Object),
+                    ("Edit", Mode::Edit),
+                    ("Sculpt", Mode::Sculpt),
+                    ("Rig", Mode::Rig),
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     let half = Rect::from_min_size(
                         pos2(
-                            mode_rect.left() + 3.0 + i as f32 * 100.0,
+                            mode_rect.left() + 3.0 + i as f32 * 81.0,
                             mode_rect.top() + 3.0,
                         ),
-                        vec2(98.0, 48.0),
+                        vec2(79.0, 48.0),
                     );
                     let response = ui.interact(half, ui.scope_id().with(label), Sense::click());
                     let active = editor.mode == mode;
-                    let enabled = mode == Mode::Object || mesh_selected || active;
+                    let enabled =
+                        mode == Mode::Object || mode == Mode::Rig || mesh_selected || active;
                     if active {
                         ui.painter()
                             .rect_filled(half, egui::CornerRadius::same(8), ORANGE);
@@ -5193,6 +6476,27 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     editor.show_menu = false;
                     editor.show_add = false;
                     editor.render_quality = editor.quality;
+                }
+                ui.add_space(8.0);
+                if button(ui, "Anim", 84.0, true, editor.show_timeline).clicked() {
+                    editor.show_timeline = !editor.show_timeline;
+                    if editor.show_timeline {
+                        editor.show_add = false;
+                        editor.show_render = false;
+                        if !matches!(editor.mode, Mode::Object | Mode::Rig) {
+                            editor.set_mode(Mode::Object);
+                        }
+                        editor.status = format!(
+                            "Timeline — frame {} of {}–{} at {} fps",
+                            editor.key_frame(),
+                            editor.scene.animation.frame_start,
+                            editor.scene.animation.frame_end,
+                            editor.scene.animation.fps
+                        );
+                    } else {
+                        editor.playing = false;
+                        editor.status = "Authored pose".to_string();
+                    }
                 }
 
                 // Right side: account, shading toggle, FPS.
@@ -5372,9 +6676,203 @@ fn shading_toggle(ui: &mut egui::Ui, rect: Rect, editor: &mut Editor) {
     }
 }
 
+/// Timeline panel in the bottom slot (Object mode): transport,
+/// scrub slider, frame range, fps, insert/delete key, easing,
+/// autokey, and the dope-sheet-lite key list for the selected
+/// object (tap a key chip to jump to that frame). Insert Key
+/// keys the whole pose; autokey keys the channel you drag.
+fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
+    let animation = editor.scene.animation.clone();
+    let (start, end) = (animation.frame_start, animation.frame_end);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+        // Row 1: transport + scrub + range + fps.
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            let play_label = if editor.playing { "Pause" } else { "Play" };
+            if button(ui, play_label, 96.0, true, editor.playing).clicked() {
+                let playing = !editor.playing;
+                editor.set_playing(playing);
+            }
+            let mut frame_value = editor.key_frame();
+            let frame_response = ui.add_sized(
+                [84.0, 48.0],
+                egui::DragValue::new(&mut frame_value)
+                    .speed(0.25)
+                    .range(start..=end)
+                    .prefix("F "),
+            );
+            if frame_response.changed() {
+                editor.playing = false;
+                editor.posed_unkeyed = None;
+                editor.current_frame = frame_value as f32;
+            }
+            // Scrub slider takes the flexible middle.
+            let slider_w = (ui.available_width() - 430.0).max(160.0);
+            let mut scrub = editor.current_frame;
+            let scrub_response = ui.add_sized(
+                [slider_w, 48.0],
+                egui::Slider::new(&mut scrub, start as f32..=end as f32).show_value(false),
+            );
+            if scrub_response.changed() {
+                editor.playing = false;
+                editor.posed_unkeyed = None;
+                editor.current_frame = scrub;
+            }
+            let (mut new_start, mut new_end) = (start, end);
+            let start_response = ui.add_sized(
+                [76.0, 48.0],
+                egui::DragValue::new(&mut new_start)
+                    .speed(0.25)
+                    .range(-3600..=3600)
+                    .prefix("S "),
+            );
+            let end_response = ui.add_sized(
+                [76.0, 48.0],
+                egui::DragValue::new(&mut new_end)
+                    .speed(0.25)
+                    .range(-3600..=3600)
+                    .prefix("E "),
+            );
+            if start_response.drag_stopped()
+                || start_response.lost_focus()
+                || end_response.drag_stopped()
+                || end_response.lost_focus()
+            {
+                // Range stays ordered and within the format cap.
+                let clamped_start = new_start.min(new_end);
+                let clamped_end = new_end
+                    .max(clamped_start)
+                    .min(clamped_start + forge_core::animation::MAX_ANIMATION_FRAMES);
+                editor.set_frame_range(clamped_start, clamped_end);
+            }
+            for fps in ANIMATION_FPS_CHOICES {
+                if button(ui, &format!("{fps}"), 56.0, true, animation.fps == fps).clicked() {
+                    editor.set_animation_fps(fps);
+                }
+            }
+            ui.label(egui::RichText::new("fps").size(13.0).color(MUTED));
+        });
+        // Row 2: key actions + easing + autokey + key list.
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            let selected = editor.scene.selected;
+            let has_selection = selected.is_some_and(|id| editor.scene.get(id).is_some());
+            if button(ui, "Insert Key", 118.0, has_selection, false).clicked() && has_selection {
+                editor.insert_key();
+            }
+            let frame = editor.key_frame();
+            let has_key = selected.is_some_and(|id| {
+                editor
+                    .scene
+                    .animation
+                    .track(id)
+                    .is_some_and(|track| track.has_key_at(frame))
+                    || editor.scene.animation.rig_key_frames(id).contains(&frame)
+            });
+            if button(ui, "Delete Key", 118.0, has_key, false).clicked() && has_key {
+                editor.delete_key();
+            }
+            let active_easing = selected
+                .and_then(|id| editor.scene.animation.interpolation_at(id, frame))
+                .unwrap_or(editor.key_interpolation);
+            for interpolation in Interpolation::ALL {
+                if button(
+                    ui,
+                    interpolation.short_label(),
+                    92.0,
+                    true,
+                    active_easing == interpolation,
+                )
+                .clicked()
+                {
+                    editor.set_key_interpolation(interpolation);
+                }
+            }
+            if button(ui, "Auto Key", 108.0, true, editor.autokey).clicked() {
+                editor.autokey = !editor.autokey;
+                editor.status = if editor.autokey {
+                    "Auto Key on — dragging keys the channel at this frame".to_string()
+                } else {
+                    "Auto Key off — pose, then Insert Key".to_string()
+                };
+            }
+            // Dope-sheet-lite: the selected object's key frames
+            // as tappable chips, orange at the current frame.
+            let key_frames: Vec<i32> = selected
+                .map(|id| {
+                    let mut frames = editor
+                        .scene
+                        .animation
+                        .track(id)
+                        .map(|track| track.key_frames())
+                        .unwrap_or_default();
+                    frames.extend(editor.scene.animation.rig_key_frames(id));
+                    frames.sort_unstable();
+                    frames.dedup();
+                    frames
+                })
+                .unwrap_or_default();
+            // Status stays visible with the timeline open: it
+            // gets the right end of row 2, chips scroll in the
+            // space left of it.
+            let remaining = ui.available_width();
+            let status_w = if remaining > 560.0 { 360.0 } else { 0.0 };
+            if key_frames.is_empty() {
+                ui.label(
+                    egui::RichText::new("No keys yet — pose, Insert Key, scrub, pose again")
+                        .size(13.5)
+                        .color(MUTED),
+                );
+            } else {
+                egui::ScrollArea::horizontal()
+                    .id_salt("ainforge_timeline_keys")
+                    .max_width((remaining - status_w - 8.0).max(80.0))
+                    .auto_shrink([false, false])
+                    .scroll_source(egui::scroll_area::ScrollSource::ALL)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for key_frame in key_frames {
+                                if button(
+                                    ui,
+                                    &format!("◆ {key_frame}"),
+                                    72.0,
+                                    true,
+                                    key_frame == frame,
+                                )
+                                .clicked()
+                                {
+                                    editor.playing = false;
+                                    editor.posed_unkeyed = None;
+                                    editor.current_frame = key_frame as f32;
+                                }
+                            }
+                        });
+                    });
+            }
+            if status_w > 0.0 {
+                ui.add_sized(
+                    [status_w, 48.0],
+                    egui::Label::new(
+                        egui::RichText::new(truncate(&editor.status, 52))
+                            .size(13.5)
+                            .color(TEXT),
+                    )
+                    .truncate(),
+                );
+            }
+        });
+    });
+}
+
 fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
+    let timeline_open = editor.show_timeline && matches!(editor.mode, Mode::Object | Mode::Rig);
     egui::Panel::bottom("ainforge_bottom")
-        .exact_size(BOTTOM_STRIP_H)
+        .exact_size(if timeline_open {
+            TIMELINE_H
+        } else {
+            BOTTOM_STRIP_H
+        })
         .resizable(false)
         .frame(Frame::new().fill(BG))
         .show(ui, |ui| {
@@ -5382,8 +6880,139 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             ui.painter()
                 .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
             let mesh_selected = editor.selected_mesh().is_some();
+            if timeline_open {
+                timeline_strip(ui, editor);
+                return;
+            }
             ui.horizontal_centered(|ui| {
                 ui.add_space(12.0);
+                if editor.mode == Mode::Rig {
+                    for (label, submode) in
+                        [("Bones", RigSubMode::Bones), ("Pose", RigSubMode::Pose)]
+                    {
+                        if button(ui, label, 88.0, true, editor.rig_submode == submode).clicked() {
+                            editor.rig_submode = submode;
+                            editor.rig_tool = match submode {
+                                RigSubMode::Bones => Tool::Move,
+                                RigSubMode::Pose => Tool::Rotate,
+                            };
+                        }
+                        ui.add_space(2.0);
+                    }
+                    if button(
+                        ui,
+                        "Insert Key",
+                        118.0,
+                        editor.rig_submode == RigSubMode::Pose,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        if editor.rig_submode == RigSubMode::Pose {
+                            editor.key_bone_action(false);
+                        } else {
+                            editor.status = "Switch to Pose to key bones".to_string();
+                        }
+                    }
+                    ui.add_space(2.0);
+                    if button(ui, "Reset Pose", 118.0, true, false).clicked() {
+                        editor.reset_pose_action();
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    let bone_name = editor
+                        .selected_armature()
+                        .zip(editor.selected_bone)
+                        .and_then(|(armature, bone)| {
+                            editor
+                                .scene
+                                .get(armature)
+                                .and_then(|o| o.armature.as_ref())
+                                .and_then(|a| a.bone(bone))
+                                .map(|bone| bone.name.clone())
+                        })
+                        .unwrap_or_else(|| "No bone".to_string());
+                    ui.label(
+                        egui::RichText::new(truncate(&bone_name, 18))
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    return;
+                }
+                if editor.mode == Mode::Sculpt {
+                    // Sculpt context strip, same fixed slot:
+                    // brush size/strength sliders, symmetry
+                    // toggles, and the live vertex count against
+                    // the cap. Sliders are 48 tall like every
+                    // other target in the strip.
+                    ui.label(
+                        egui::RichText::new(editor.sculpt_brush.label())
+                            .size(14.5)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("Size").size(13.5).color(MUTED));
+                    ui.add_sized(
+                        [150.0, 48.0],
+                        egui::Slider::new(&mut editor.sculpt_radius, 0.05..=2.0).show_value(false),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{:.2}", editor.sculpt_radius))
+                            .size(13.5)
+                            .color(TEXT),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Strength").size(13.5).color(MUTED));
+                    ui.add_sized(
+                        [150.0, 48.0],
+                        egui::Slider::new(&mut editor.sculpt_strength, 0.0..=1.0).show_value(false),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{:.2}", editor.sculpt_strength))
+                            .size(13.5)
+                            .color(TEXT),
+                    );
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Sym").size(13.5).color(MUTED));
+                    ui.add_space(4.0);
+                    for (axis, label) in ["X", "Y", "Z"].into_iter().enumerate() {
+                        let active = [
+                            editor.sculpt_symmetry.x,
+                            editor.sculpt_symmetry.y,
+                            editor.sculpt_symmetry.z,
+                        ][axis];
+                        if button(ui, label, 52.0, true, active).clicked() {
+                            match axis {
+                                0 => editor.sculpt_symmetry.x = !active,
+                                1 => editor.sculpt_symmetry.y = !active,
+                                _ => editor.sculpt_symmetry.z = !active,
+                            }
+                            editor.status = if editor.sculpt_symmetry.any() {
+                                "Symmetry on — dabs mirror across the object origin".to_string()
+                            } else {
+                                "Symmetry off".to_string()
+                            };
+                        }
+                        ui.add_space(2.0);
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    let count = editor.sculpt_vertex_count().unwrap_or(0);
+                    let near_cap = count >= forge_core::SCULPT_WARN_VERTICES;
+                    ui.label(
+                        egui::RichText::new(format!("{count} / {MAX_SCULPT_VERTICES} verts"))
+                            .size(14.5)
+                            .strong()
+                            .color(if near_cap { ORANGE } else { TEXT }),
+                    );
+                    return;
+                }
                 if editor.mode == Mode::Edit {
                     // Edit context strip, same fixed slot:
                     // element kind, select all/none, box toggle.
@@ -5440,14 +7069,15 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     editor.show_menu = false;
                 }
                 ui.add_space(2.0);
-                let duplicatable = mesh_selected || editor.selected_light().is_some();
+                let duplicatable = mesh_selected
+                    || editor.selected_light().is_some()
+                    || editor.selected_camera().is_some()
+                    || editor.selected_armature().is_some();
                 if button(ui, "Duplicate", 132.0, duplicatable, false).clicked() {
                     if duplicatable {
                         editor.duplicate_selected();
                     } else {
-                        editor.status =
-                            "Select a mesh or light to duplicate (the camera is single)"
-                                .to_string();
+                        editor.status = "Select an object to duplicate".to_string();
                     }
                 }
                 ui.add_space(2.0);
@@ -5455,8 +7085,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     if duplicatable {
                         editor.delete_selected();
                     } else {
-                        editor.status =
-                            "Select a mesh or light to delete (the camera stays)".to_string();
+                        editor.status = "Select an object to delete".to_string();
                     }
                 }
                 ui.add_space(2.0);
@@ -5483,7 +7112,15 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             // Status wraps to two right-aligned lines instead of
             // truncating mid-word at the edge; it stays until the
             // next action replaces it.
-            let available = (rect.width() - 720.0).max(120.0);
+            // Sculpt's strip is wider (sliders + symmetry +
+            // vertex count), so the status gets less room
+            // there instead of painting over the controls.
+            let reserve = if editor.mode == Mode::Sculpt {
+                1010.0
+            } else {
+                720.0
+            };
+            let available = (rect.width() - reserve).max(120.0);
             let max_chars = ((available / 7.5) as usize).max(16);
             let lines = wrap_status(&editor.status, max_chars);
             let line_height = 17.0;
@@ -5522,6 +7159,8 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                 .id_salt(match editor.mode {
                     Mode::Object => "ainforge_tools_object",
                     Mode::Edit => "ainforge_tools_edit",
+                    Mode::Sculpt => "ainforge_tools_sculpt",
+                    Mode::Rig => "ainforge_tools_rig",
                 })
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -5530,8 +7169,93 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.set_width(LEFT_RAIL_W);
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.add_space(12.0);
+                    if editor.mode == Mode::Sculpt {
+                        // Brushes in the same 76x64 tiles; size,
+                        // strength, and symmetry live in the
+                        // bottom strip. No remesh tile: remesh
+                        // is not built, and a dead button would
+                        // pretend otherwise (see ROADMAP).
+                        rail_section(ui, "Brushes");
+                        ui.add_space(8.0);
+                        for (brush, icon) in [
+                            (SculptBrush::Draw, Icon::BrushDraw),
+                            (SculptBrush::Smooth, Icon::BrushSmooth),
+                            (SculptBrush::Inflate, Icon::BrushInflate),
+                            (SculptBrush::Flatten, Icon::BrushFlatten),
+                            (SculptBrush::Pinch, Icon::BrushPinch),
+                        ] {
+                            if rail_tile_row(ui, brush.label(), icon, editor.sculpt_brush == brush)
+                                .clicked()
+                            {
+                                editor.sculpt_brush = brush;
+                                editor.status = match brush {
+                                    SculptBrush::Draw => {
+                                        "Draw — drag to build clay up along the surface"
+                                    }
+                                    SculptBrush::Smooth => {
+                                        "Smooth — drag to relax bumps and spikes"
+                                    }
+                                    SculptBrush::Inflate => {
+                                        "Inflate — drag to swell the surface outward"
+                                    }
+                                    SculptBrush::Flatten => {
+                                        "Flatten — drag to level the surface to the touch plane"
+                                    }
+                                    SculptBrush::Pinch => {
+                                        "Pinch — drag to pull vertices together and sharpen"
+                                    }
+                                }
+                                .to_string();
+                            }
+                            ui.add_space(8.0);
+                        }
+                        ui.add_space(4.0);
+                        return;
+                    }
                     rail_section(ui, "Tools");
                     ui.add_space(8.0);
+                    if editor.mode == Mode::Rig {
+                        for (tool, label, icon) in [
+                            (Tool::Select, "Select", Icon::Cursor),
+                            (Tool::Move, "Move", Icon::Move),
+                            (Tool::Rotate, "Rotate", Icon::Rotate),
+                        ] {
+                            if rail_tile_row(ui, label, icon, editor.rig_tool == tool).clicked() {
+                                if tool == Tool::Move && editor.rig_submode == RigSubMode::Pose {
+                                    editor.status =
+                                        "Pose rotates bones — Move edits rest bones in Bones"
+                                            .to_string();
+                                } else {
+                                    editor.rig_tool = tool;
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
+                        ui.add_space(8.0);
+                        rail_section(ui, "Bones");
+                        ui.add_space(8.0);
+                        if rail_tile_row(ui, "Add Bone", Icon::Bone, false).clicked() {
+                            editor.add_bone_action();
+                        }
+                        ui.add_space(8.0);
+                        if rail_tile_row(ui, "Delete", Icon::Delete, false).clicked() {
+                            editor.delete_bone_action();
+                        }
+                        ui.add_space(8.0);
+                        if rail_tile_row(ui, "Reset Pose", Icon::Undo, false).clicked() {
+                            editor.reset_pose_action();
+                        }
+                        ui.add_space(8.0);
+                        if rail_tile_row(ui, "Key Bone", Icon::Props, false).clicked() {
+                            if editor.rig_submode == RigSubMode::Pose {
+                                editor.key_bone_action(false);
+                            } else {
+                                editor.status = "Switch to Pose to key bones".to_string();
+                            }
+                        }
+                        ui.add_space(4.0);
+                        return;
+                    }
                     if editor.mode == Mode::Edit {
                         // Persistent tools first, mesh operators
                         // under their own heading. Same 76x64
@@ -5603,6 +7327,10 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                                     "Lights have no scale — Move and Rotate work on them"
                                         .to_string();
                             }
+                            if tool == Tool::Scale && editor.selected_camera().is_some() {
+                                editor.status =
+                                    "Cameras have no scale — Move and Rotate aim them".to_string();
+                            }
                         }
                         ui.add_space(8.0);
                     }
@@ -5668,6 +7396,7 @@ fn right_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                         (RightPanel::Props, "Props", Icon::Props),
                         (RightPanel::Mods, "Mods", Icon::Mods),
                         (RightPanel::Mat, "Mat", Icon::Mat),
+                        (RightPanel::Rig, "Rig", Icon::Bone),
                         (RightPanel::Files, "Files", Icon::Files),
                         (RightPanel::Gallery, "Gallery", Icon::Gallery),
                     ] {
@@ -5711,9 +7440,11 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             None => {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} meshes · {} lights",
+                        "{} meshes · {} lights · {} cameras · {} armatures",
                         editor.mesh_count(),
-                        editor.scene.lights().count()
+                        editor.scene.lights().count(),
+                        editor.scene.cameras().count(),
+                        editor.scene.armatures().count()
                     ))
                     .size(13.0)
                     .color(MUTED),
@@ -5752,11 +7483,11 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 let indent = (depth as f32 * 16.0).min(64.0);
                 ui.horizontal(|ui| {
                     ui.add_space(indent);
-                    // The camera has no eye: hiding it would
-                    // change nothing yet, and dead controls are
-                    // worse than absent ones. Mesh and sun eyes
-                    // are real.
-                    let has_eye = !matches!(kind, ObjectKind::Camera);
+                    // Every object has an eye now: hiding a
+                    // camera removes its frustum and takes it
+                    // out of the render-camera choice.
+                    let has_eye = true;
+                    let _ = kind;
                     let width = if has_eye {
                         ui.available_width() - 56.0
                     } else {
@@ -5782,7 +7513,11 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.painter().with_clip_rect(clip).text(
                         pos2(rect.left() + 12.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        &name,
+                        if kind == ObjectKind::Armature {
+                            format!("{name} · Armature")
+                        } else {
+                            name.clone()
+                        },
                         FontId::proportional(14.5),
                         if selected {
                             TEXT
@@ -5794,10 +7529,16 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     );
                     if response.clicked() {
                         editor.commit_pending_edits();
-                        if editor.mode == Mode::Edit && editor.scene.selected != Some(id) {
-                            // One object edits at a time;
-                            // picking another leaves edit mode.
-                            editor.exit_edit();
+                        if editor.mode != Mode::Object && editor.scene.selected != Some(id) {
+                            // One object edits/sculpts at a time;
+                            // picking another leaves the cage mode.
+                            // Rig mode stays when picking another
+                            // armature.
+                            let keep_rig = editor.mode == Mode::Rig
+                                && editor.scene.get(id).is_some_and(|o| o.is_armature());
+                            if !keep_rig {
+                                editor.exit_edit();
+                            }
                         }
                         editor.scene.selected = Some(id);
                     }
@@ -5936,18 +7677,61 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     }
                     ObjectKind::Camera => {
                         ui.label(
-                            egui::RichText::new(object.name.clone())
-                                .size(18.0)
-                                .strong()
-                                .color(ORANGE),
+                            egui::RichText::new("Camera")
+                                .size(12.5)
+                                .color(MUTED),
                         );
-                        ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new(
-                                "Render uses the viewport camera for now.                                  Camera-object position and lens arrive in Phase 4.",
+                                "Looks along -Z. Render uses the selected camera,                                  else the first visible one, at the current frame.",
                             )
+                            .size(12.0)
                             .color(MUTED),
                         );
+                        ui.add_space(6.0);
+                        name_editor(ui, editor, id);
+                        ui.add_space(10.0);
+                        transform_editor(ui, editor, id, false);
+                        ui.add_space(10.0);
+                        camera_editor(ui, editor, id);
+                        ui.add_space(10.0);
+                        visible_checkbox(ui, editor, id);
+                        ui.add_space(10.0);
+                        parent_picker(ui, editor, id);
+                    }
+                    ObjectKind::Armature => {
+                        let bone_count = editor
+                            .scene
+                            .get(id)
+                            .and_then(|o| o.armature.as_ref())
+                            .map(|armature| armature.bones.len())
+                            .unwrap_or(0);
+                        ui.label(
+                            egui::RichText::new(format!("Armature · {bone_count} bones"))
+                                .size(12.5)
+                                .color(MUTED),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "Rig mode edits/poses bones. Bound meshes follow                                  through the Rig panel binding, not parenting.                                  Scale scales the whole rig.",
+                            )
+                            .size(12.0)
+                            .color(MUTED),
+                        );
+                        ui.add_space(6.0);
+                        name_editor(ui, editor, id);
+                        ui.add_space(10.0);
+                        transform_editor(ui, editor, id, true);
+                        ui.add_space(10.0);
+                        if button(ui, "Open Rig Mode", 196.0, true, editor.mode == Mode::Rig)
+                            .clicked()
+                        {
+                            editor.enter_rig();
+                        }
+                        ui.add_space(10.0);
+                        visible_checkbox(ui, editor, id);
+                        ui.add_space(10.0);
+                        parent_picker(ui, editor, id);
                     }
                 }
             });
@@ -5986,10 +7770,10 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 .strong()
                 .color(TEXT),
         );
-        if editor.mode == Mode::Edit {
+        if editor.mode != Mode::Object {
             ui.label(
                 egui::RichText::new(
-                    "Edit mode edits the base mesh; the evaluated result ghosts behind it in teal.",
+                    "Edit/Sculpt work on the base mesh; the evaluated result ghosts behind it in teal. Apply bakes it for denser sculpting.",
                 )
                 .size(13.0)
                 .color(MUTED),
@@ -5997,9 +7781,9 @@ fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             if button(
                 ui,
                 if editor.preview_modifiers_edit {
-                    "Preview in Edit: On"
+                    "Ghost preview: On"
                 } else {
-                    "Preview in Edit: Off"
+                    "Ghost preview: Off"
                 },
                 176.0,
                 true,
@@ -6772,6 +8556,57 @@ fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     });
 }
 
+/// Camera lens editor (Props): FOV/near/far sliders with the
+/// same pending-snapshot undo pattern as lights, plus the
+/// look-through toggle.
+fn camera_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
+    let interacting = ui.input(|input| input.pointer.any_down())
+        || ui.ctx().memory(|memory| memory.focused().is_some());
+    editor.commit_pending_when_idle(interacting);
+    let frame_before = if interacting || editor.pending_edit.is_some() {
+        Some(editor.scene.clone())
+    } else {
+        None
+    };
+    let Some(settings) = editor.scene.get(id).and_then(|o| o.camera) else {
+        return;
+    };
+    let (mut fov_deg, mut near, mut far) = (settings.fov_deg, settings.near, settings.far);
+    let mut changed = false;
+    changed |= labeled_slider(ui, "FOV (deg)", &mut fov_deg, 10.0..=120.0);
+    changed |= labeled_slider(ui, "Near", &mut near, 0.01..=10.0);
+    let far_max = far.max(200.0);
+    changed |= labeled_slider(ui, "Far", &mut far, 0.1..=far_max);
+    if changed {
+        if let Some(object) = editor.scene.get_mut(id) {
+            if let Some(settings) = &mut object.camera {
+                settings.fov_deg = fov_deg.clamp(10.0, 120.0);
+                settings.near = near.clamp(0.01, 10.0);
+                // Far stays past near whatever the sliders did.
+                settings.far = far.clamp(settings.near + 0.01, 1000.0);
+            }
+        }
+        editor.note_pending_change("Edit camera", &frame_before);
+    }
+    ui.add_space(6.0);
+    let looking = editor.look_through == Some(id);
+    if button(
+        ui,
+        if looking {
+            "Look Through: On"
+        } else {
+            "Look Through Camera"
+        },
+        ui.available_width(),
+        true,
+        looking,
+    )
+    .clicked()
+    {
+        editor.toggle_look_through(id);
+    }
+}
+
 /// Light parameter editor for Props. Same pending-snapshot
 /// pattern as the Mat panel; one undo entry per drag.
 fn light_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
@@ -6935,11 +8770,17 @@ fn render_dialog(ctx: &egui::Context, editor: &mut Editor) {
                     .color(MUTED),
                 );
                 ui.add_space(6.0);
+                let (_, render_camera_name) = editor.render_view_camera();
                 ui.label(
-                    egui::RichText::new(
-                        "Uses the viewport camera; camera-object render is Phase 4. \
-                         Saves to Downloads/AinForge.",
-                    )
+                    egui::RichText::new(match &render_camera_name {
+                        Some(name) => format!(
+                            "Renders through {name} at frame {}. Saves to Downloads/AinForge.",
+                            editor.key_frame()
+                        ),
+                        None => "No camera object — renders the viewport camera. \
+                                 Saves to Downloads/AinForge."
+                            .to_string(),
+                    })
                     .size(12.5)
                     .color(MUTED),
                 );
@@ -6965,6 +8806,70 @@ fn render_dialog(ctx: &egui::Context, editor: &mut Editor) {
     editor.floating_rects.push(response.response.rect);
 }
 
+/// Camera frustum gizmos: near/far rectangles and connectors
+/// from the real lens (far capped at 8 units so lines stay
+/// readable), orange when selected, name under the eye. The
+/// camera being looked through does not draw its own frustum.
+fn draw_camera_frustums(ui: &egui::Ui, editor: &Editor) {
+    if editor.mode != Mode::Object {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(editor.viewport_rect);
+    let frame = editor.preview_frame();
+    let aspect = if editor.viewport_rect.height() > 1.0 {
+        editor.viewport_rect.width() / editor.viewport_rect.height()
+    } else {
+        16.0 / 9.0
+    };
+    for object in editor.scene.cameras() {
+        if !editor.scene.effectively_visible(object.id) || editor.look_through == Some(object.id) {
+            continue;
+        }
+        let Some(settings) = object.camera else {
+            continue;
+        };
+        let world = editor.scene.world_matrix_at(object.id, frame);
+        let corners = settings.frustum_corners(world, aspect, settings.far.min(8.0));
+        let selected = editor.scene.selected == Some(object.id);
+        let color = if selected { ORANGE } else { MUTED };
+        let stroke = Stroke::new(if selected { 2.5 } else { 1.8 }, color);
+        let screen: Vec<Option<Pos2>> = corners
+            .iter()
+            .map(|corner| editor.project_to_screen(*corner))
+            .collect();
+        // Near rectangle, far rectangle, four connectors.
+        let edges = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        for (a, b) in edges {
+            if let (Some(a), Some(b)) = (screen[a], screen[b]) {
+                painter.line_segment([a, b], stroke);
+            }
+        }
+        if let Some(eye) = editor.project_to_screen(world.transform_point3(Vec3::ZERO)) {
+            painter.circle_filled(eye, 4.0, color);
+            painter.text(
+                eye + vec2(0.0, 24.0),
+                Align2::CENTER_CENTER,
+                &object.name,
+                FontId::proportional(11.5),
+                if selected { ORANGE } else { MUTED },
+            );
+        }
+    }
+}
+
 /// Light icons in the viewport: sun rays, point ring, spot
 /// cone, plus a direction tick for sun/spot. Selected is
 /// orange; hidden lights do not draw (the Tree eye shows them).
@@ -6973,6 +8878,7 @@ fn draw_light_icons(ui: &egui::Ui, editor: &Editor) {
         return;
     }
     let painter = ui.painter().with_clip_rect(editor.viewport_rect);
+    let frame = editor.preview_frame();
     for object in editor.scene.objects() {
         let Some(kind) = object.light_kind() else {
             continue;
@@ -6980,7 +8886,7 @@ fn draw_light_icons(ui: &egui::Ui, editor: &Editor) {
         if !editor.scene.effectively_visible(object.id) {
             continue;
         }
-        let position = editor.scene.world_location(object.id);
+        let position = editor.scene.world_location_at(object.id, frame);
         let Some(center) = editor.project_to_screen(position) else {
             continue;
         };
@@ -6992,7 +8898,7 @@ fn draw_light_icons(ui: &egui::Ui, editor: &Editor) {
         let stroke = Stroke::new(if selected { 2.5 } else { 2.0 }, color);
         // Direction tick for sun/spot.
         if kind != LightKind::Point {
-            if let Some((_, direction)) = editor.scene.light_world(object.id) {
+            if let Some((_, direction)) = editor.scene.light_world_at(object.id, frame) {
                 if let Some(end) = editor.project_to_screen(position + direction * 1.6) {
                     painter.line_segment([center, end], stroke);
                     painter.circle_filled(end, 3.0, color);
@@ -7142,27 +9048,29 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId, show_s
     let mut edit_started = false;
     let mut edit_changed = false;
     let mut edit_ended = false;
+    // With the timeline open, Props shows and edits the pose
+    // at the current frame; edits land in the authored
+    // transform (and autokey, when on). Edit/Sculpt show the
+    // base transform, like everything else there.
+    let mut shown = match editor.scene.transform_at(id, editor.preview_frame()) {
+        Some(pose) => pose,
+        None => return,
+    };
     {
-        let Some(object) = editor.scene.get_mut(id) else {
-            return;
-        };
         // Wide ranges (location ±1000, rotation ±3600, scale
         // 0.05..100), each grown to include the current value
         // so merely opening Props cannot clamp anything.
         type RangeFn = fn(f32) -> std::ops::RangeInclusive<f32>;
         let mut sections: Vec<(&str, &mut Vec3, f32, RangeFn)> = vec![
-            ("Location", &mut object.transform.location, 0.05, |v| {
+            ("Location", &mut shown.location, 0.05, |v| {
                 wide_range(v, 1000.0)
             }),
-            (
-                "Rotation (deg)",
-                &mut object.transform.rotation_deg,
-                0.5,
-                |v| wide_range(v, 3600.0),
-            ),
+            ("Rotation (deg)", &mut shown.rotation_deg, 0.5, |v| {
+                wide_range(v, 3600.0)
+            }),
         ];
         if show_scale {
-            sections.push(("Scale", &mut object.transform.scale, 0.02, scale_range));
+            sections.push(("Scale", &mut shown.scale, 0.02, scale_range));
         }
         for (title, values, speed, range_of) in sections {
             ui.label(egui::RichText::new(title).color(MUTED).size(13.0));
@@ -7195,6 +9103,18 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId, show_s
         editor.pending_label = "Edit transform".to_string();
     }
     if edit_changed {
+        if let Some(object) = editor.scene.get_mut(id) {
+            object.transform = shown;
+        }
+        if editor.show_timeline && editor.mode == Mode::Object {
+            if editor.autokey {
+                for channel in Channel::ALL {
+                    editor.autokey_channel(id, channel);
+                }
+            } else {
+                editor.posed_unkeyed = Some(id);
+            }
+        }
         editor.pending_edit_changed = true;
         editor.revision += 1;
     }
@@ -8083,8 +10003,27 @@ fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
                     StrokeKind::Inside,
                 );
             }
+            // Brush cursor follows the pointer in sculpt mode
+            // (hover with a mouse, finger position on touch).
+            // Outside the viewport or over a floating panel it
+            // hides instead of pointing at UI.
+            if editor.mode == Mode::Sculpt {
+                let pointer = ui.input(|input| input.pointer.latest_pos());
+                match pointer {
+                    Some(pos)
+                        if editor.viewport_rect.contains(pos)
+                            && !editor.over_floating_panel(pos) =>
+                    {
+                        editor.update_sculpt_cursor(pos);
+                    }
+                    _ => editor.sculpt_cursor = None,
+                }
+            }
             draw_light_icons(ui, editor);
+            draw_camera_frustums(ui, editor);
+            draw_bones(ui, editor);
             draw_gizmo(ui, editor);
+            draw_sculpt_cursor(ui, editor);
             draw_viewcube(ui, editor);
         });
 }
@@ -8178,12 +10117,75 @@ fn draw_gizmo(ui: &egui::Ui, editor: &Editor) {
     painter.circle_stroke(geom.center, 6.0, Stroke::new(1.5, BG));
 }
 
+/// Brush circle in the viewport, sized to the projected
+/// brush radius at the surface depth under the finger.
+/// Orange on the surface, dimmed gray on a miss (the brush
+/// would land at orbit-target depth). Symmetry mirrors draw
+/// their own circles at the mirrored surface points, so the
+/// user sees every place a dab will land before touching.
+fn draw_sculpt_cursor(ui: &egui::Ui, editor: &Editor) {
+    if editor.mode != Mode::Sculpt {
+        return;
+    }
+    let Some(cursor) = editor.sculpt_cursor else {
+        return;
+    };
+    let painter = ui.painter().with_clip_rect(editor.viewport_rect);
+    let color = if cursor.on_surface {
+        ORANGE
+    } else {
+        MUTED.gamma_multiply(0.6)
+    };
+    painter.circle_stroke(cursor.center, cursor.radius_pt, Stroke::new(1.8, color));
+    painter.circle_filled(cursor.center, 2.5, color);
+    // Inner ring at half radius: where the smooth falloff is
+    // still strong, so the soft edge reads honestly.
+    painter.circle_stroke(
+        cursor.center,
+        cursor.radius_pt * 0.5,
+        Stroke::new(1.0, color.gamma_multiply(0.45)),
+    );
+    if let (Some(local), Some(id)) = (cursor.local_point, editor.selected_mesh()) {
+        if editor.sculpt_symmetry.any() {
+            let model = editor.scene.world_matrix(id);
+            let mut points = vec![local];
+            for (enabled, axis) in [
+                (editor.sculpt_symmetry.x, 0),
+                (editor.sculpt_symmetry.y, 1),
+                (editor.sculpt_symmetry.z, 2),
+            ] {
+                if enabled {
+                    let reflected: Vec<Vec3> = points
+                        .iter()
+                        .map(|point| {
+                            let mut point = *point;
+                            point[axis] = -point[axis];
+                            point
+                        })
+                        .collect();
+                    points.extend(reflected);
+                }
+            }
+            for point in points.into_iter().skip(1) {
+                if let Some(screen) = editor.project_to_screen(model.transform_point3(point)) {
+                    painter.circle_stroke(
+                        screen,
+                        cursor.radius_pt,
+                        Stroke::new(1.4, ORANGE.gamma_multiply(0.65)),
+                    );
+                    painter.circle_filled(screen, 2.0, ORANGE.gamma_multiply(0.65));
+                }
+            }
+        }
+    }
+}
+
 /// Small orientation cube in the viewport corner. Axis directions
 /// come from the real camera basis, so it turns as you orbit.
 fn draw_viewcube(ui: &egui::Ui, editor: &Editor) {
     let rect = editor.viewport_rect;
     let center = pos2(rect.right() - 64.0, rect.top() + 64.0);
-    let (right, up, _) = editor.camera.basis();
+    let (right, up, _) = editor.view_camera().basis();
     let painter = ui.painter().with_clip_rect(rect);
     let axes = [
         (Vec3::X, AXIS_COLORS[0], "X"),
@@ -8205,9 +10207,17 @@ fn draw_viewcube(ui: &egui::Ui, editor: &Editor) {
     painter.text(
         center + vec2(0.0, 56.0),
         Align2::CENTER_CENTER,
-        "Persp",
+        if editor.look_through.is_some() {
+            "Camera"
+        } else {
+            "Persp"
+        },
         FontId::proportional(14.0),
-        TEXT,
+        if editor.look_through.is_some() {
+            ORANGE
+        } else {
+            TEXT
+        },
     );
 }
 
@@ -8300,10 +10310,11 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
                             editor.show_menu = false;
                         }
                         ui.label(
-                            egui::RichText::new(
-                                "GLB keeps shape, PBR materials and textures. \
-                                 OBJ: material groups + UVs. Roblox: simplified Parts.",
-                            )
+                            egui::RichText::new(format!(
+                                "GLB keeps shape, PBR materials, textures and animation. \
+                                 OBJ and Roblox export the pose at frame {} (static).",
+                                editor.key_frame()
+                            ))
                             .size(12.5)
                             .color(MUTED),
                         );
@@ -8582,6 +10593,30 @@ fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
                     .size(12.5)
                     .color(MUTED),
                 );
+                ui.add_space(10.0);
+                panel_title(ui, "Rigging");
+                if button(ui, "Armature", 118.0, true, false).clicked() {
+                    editor.add_armature_action();
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Bones for posing and skinning. Rig mode edits bones;                          bind a mesh in the Rig panel.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
+                ui.add_space(10.0);
+                panel_title(ui, "Camera");
+                if button(ui, "Camera", 118.0, true, false).clicked() {
+                    editor.add_camera();
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Render uses the selected camera, else the first visible one.                          Props sets lens and look-through.",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
             });
         });
     editor.floating_rects.push(response.response.rect);
@@ -8604,8 +10639,8 @@ fn redo_panel(ctx: &egui::Context, editor: &mut Editor) {
     // object had shrunk to 0.01 while the clamp held it at 0.05.
     let start_scale = panel
         .base_scene
-        .get(panel.id)
-        .map(|o| o.transform.scale[axis])
+        .transform_at(panel.id, editor.preview_frame())
+        .map(|pose| pose.scale[axis])
         .unwrap_or(1.0);
     let display_value = if tool == Tool::Scale {
         (start_scale * value).clamp(0.05, 20.0)
@@ -8946,9 +10981,11 @@ fn about_window(ctx: &egui::Context, editor: &mut Editor) {
                      gizmo, parent objects, modifiers, undo, save projects, export \
                      OBJ / GLB / Roblox. Edit mode (top bar): select vertices, edges, \
                      and faces, extrude, inset, bevel, loop cut, merge, fill, delete. \
-                     Sign in with Discord (top bar) to sync projects to your account; \
-                     local editing works without an account. Materials and animation \
-                     land in later phases.",
+                     Sculpt mode: Draw, Smooth, Inflate, Flatten, and Pinch brushes \
+                     with symmetry — drag on the mesh, two fingers orbit. Sign in \
+                     with Discord (top bar) to sync projects and use the gallery; \
+                     local editing works without an account. Animation lands in a \
+                     later phase.",
                 )
                 .color(MUTED),
             );
@@ -9129,6 +11166,7 @@ enum Icon {
     Props,
     Mods,
     Mat,
+    Bone,
     Files,
     Gallery,
     Extrude,
@@ -9142,6 +11180,11 @@ enum Icon {
     EyeOff,
     Undo,
     Redo,
+    BrushDraw,
+    BrushSmooth,
+    BrushInflate,
+    BrushFlatten,
+    BrushPinch,
 }
 
 /// Icons are drawn, not font glyphs: the default egui font has no
@@ -9302,6 +11345,18 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
                 stroke,
             );
         }
+        Icon::Bone => {
+            // Diagonal bone: shaft with knobs at both ends.
+            painter.line_segment([center + vec2(-7.0, 7.0), center + vec2(7.0, -7.0)], stroke);
+            for offset in [
+                vec2(-9.0, 5.0),
+                vec2(-5.0, 9.0),
+                vec2(5.0, -9.0),
+                vec2(9.0, -5.0),
+            ] {
+                painter.circle_stroke(center + offset, 3.5, stroke);
+            }
+        }
         Icon::Extrude => {
             // Face square with an arrow pulling it up.
             let rect = Rect::from_center_size(center + vec2(0.0, 6.0), vec2(16.0, 12.0));
@@ -9392,6 +11447,81 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
             );
             painter.line_segment([center + vec2(-6.0, -6.0), center + vec2(6.0, 6.0)], stroke);
             painter.line_segment([center + vec2(6.0, -6.0), center + vec2(-6.0, 6.0)], stroke);
+        }
+        Icon::BrushDraw => {
+            // Clay mound rising off a ground line.
+            painter.line_segment(
+                [center + vec2(-11.0, 9.0), center + vec2(11.0, 9.0)],
+                stroke,
+            );
+            let mut points = Vec::new();
+            for step in 0..=16 {
+                let angle = std::f32::consts::PI * step as f32 / 16.0;
+                points.push(center + vec2(-angle.cos() * 9.0, 9.0 - angle.sin() * 13.0));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            painter.circle_filled(center + vec2(0.0, -8.0), 2.2, color);
+        }
+        Icon::BrushSmooth => {
+            // A bump settling into a gentle wave.
+            let mut points = Vec::new();
+            for step in 0..=24 {
+                let x = -11.0 + 22.0 * step as f32 / 24.0;
+                let y = (x * 0.45).sin() * 4.5;
+                points.push(center + vec2(x, y));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            painter.line_segment(
+                [center + vec2(-11.0, 10.0), center + vec2(11.0, 10.0)],
+                stroke,
+            );
+        }
+        Icon::BrushInflate => {
+            // Circle with arrows pushing outward.
+            painter.circle_stroke(center, 7.0, stroke);
+            for dir in [
+                vec2(0.0, -1.0),
+                vec2(0.0, 1.0),
+                vec2(-1.0, 0.0),
+                vec2(1.0, 0.0),
+            ] {
+                let tip = center + dir * 12.5;
+                let side = vec2(-dir.y, dir.x);
+                painter.line_segment([center + dir * 8.5, tip], stroke);
+                painter.line_segment([tip, tip - dir * 4.0 + side * 3.5], stroke);
+                painter.line_segment([tip, tip - dir * 4.0 - side * 3.5], stroke);
+            }
+        }
+        Icon::BrushFlatten => {
+            // Flat bar pressing a bump down to a line.
+            painter.line_segment(
+                [center + vec2(-11.0, -8.0), center + vec2(11.0, -8.0)],
+                stroke,
+            );
+            painter.line_segment([center + vec2(0.0, -8.0), center + vec2(0.0, 0.0)], stroke);
+            painter.line_segment([center + vec2(0.0, 1.0), center + vec2(-4.0, -4.0)], stroke);
+            painter.line_segment([center + vec2(0.0, 1.0), center + vec2(4.0, -4.0)], stroke);
+            painter.line_segment(
+                [center + vec2(-11.0, 9.0), center + vec2(11.0, 9.0)],
+                stroke,
+            );
+        }
+        Icon::BrushPinch => {
+            // Arrows pulling in toward a center point.
+            painter.circle_filled(center, 2.5, color);
+            for dir in [
+                vec2(0.0, -1.0),
+                vec2(0.0, 1.0),
+                vec2(-1.0, 0.0),
+                vec2(1.0, 0.0),
+            ] {
+                let tail = center + dir * 12.5;
+                let tip = center + dir * 5.0;
+                let side = vec2(-dir.y, dir.x);
+                painter.line_segment([tail, tip], stroke);
+                painter.line_segment([tip, tip + dir * 4.0 + side * 3.5], stroke);
+                painter.line_segment([tip, tip + dir * 4.0 - side * 3.5], stroke);
+            }
         }
         Icon::Undo | Icon::Redo => {
             // Curved arrow; redo mirrors undo.
@@ -9518,6 +11648,150 @@ mod tests {
         editor.enter_edit();
         assert_eq!(editor.mode, Mode::Object);
         assert!(editor.status.contains("no mesh to edit"));
+    }
+
+    fn sculpt_editor() -> Editor {
+        let mut editor = Editor::new(None);
+        editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
+        editor.enter_sculpt();
+        assert_eq!(editor.mode, Mode::Sculpt);
+        editor
+    }
+
+    #[test]
+    fn enter_exit_sculpt_restores_pristine_and_refuses_fixtures() {
+        let mut editor = Editor::new(None);
+        let id = editor.selected_mesh().expect("cube selected");
+        editor.enter_sculpt();
+        assert!(editor.scene.get(id).unwrap().is_edited());
+        // An 8-vertex cube is coarse clay: the hint says so
+        // and points at Subdivide + Apply.
+        assert!(editor.status.contains("Subdivide"), "{}", editor.status);
+        editor.exit_edit();
+        assert!(!editor.scene.get(id).unwrap().is_edited());
+        assert!(!editor.history.can_undo());
+        // Camera and light have no mesh to sculpt, and say why.
+        for kind in [ObjectKind::Camera, ObjectKind::Light(LightKind::Sun)] {
+            let fixture = editor
+                .scene
+                .objects()
+                .iter()
+                .find(|o| o.kind == kind)
+                .map(|o| o.id)
+                .unwrap();
+            editor.scene.selected = Some(fixture);
+            editor.enter_sculpt();
+            assert_eq!(editor.mode, Mode::Object);
+            assert!(
+                editor.status.contains("no mesh to sculpt"),
+                "{}",
+                editor.status
+            );
+        }
+    }
+
+    #[test]
+    fn sculpt_stroke_is_one_undo_entry_exact_restore() {
+        let mut editor = sculpt_editor();
+        editor.sculpt_radius = 1.5;
+        editor.sculpt_strength = 1.0;
+        let id = editor.selected_mesh().unwrap();
+        let original = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        // Press on the cube's top face (world z=2), drag across it.
+        let start = editor
+            .project_to_screen(Vec3::new(0.0, 0.0, 2.0))
+            .expect("top face on screen");
+        assert!(editor.sculpt_press(start), "sculpt press owns the drag");
+        editor.sculpt_drag_to(start + vec2(50.0, 10.0));
+        editor.sculpt_drag_to(start + vec2(110.0, 25.0));
+        editor.sculpt_release();
+        let sculpted = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        assert_ne!(sculpted, original, "stroke moved vertices");
+        // One undo for the whole stroke, exact restore; redo
+        // brings the sculpt back.
+        editor.undo();
+        assert_eq!(
+            editor.scene.get(id).unwrap().edited_mesh.as_ref(),
+            Some(&original),
+            "undo restores the exact pre-stroke mesh"
+        );
+        assert!(!editor.history.can_undo(), "one entry for the whole stroke");
+        assert_eq!(editor.mode, Mode::Sculpt, "undo stays in sculpt mode");
+        editor.redo();
+        assert_eq!(
+            editor.scene.get(id).unwrap().edited_mesh.as_ref(),
+            Some(&sculpted)
+        );
+    }
+
+    #[test]
+    fn sculpt_press_on_miss_owns_drag_without_history() {
+        let mut editor = sculpt_editor();
+        let id = editor.selected_mesh().unwrap();
+        let original = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        // Corner of the viewport: ray misses the cube. The
+        // press is still owned (no accidental orbit), but no
+        // dab lands and no history is recorded.
+        assert!(editor.sculpt_press(pos2(6.0, 6.0)));
+        editor.sculpt_drag_to(pos2(40.0, 20.0));
+        editor.sculpt_release();
+        assert_eq!(
+            editor.scene.get(id).unwrap().edited_mesh.as_ref(),
+            Some(&original)
+        );
+        assert!(!editor.history.can_undo());
+        // Cancel mid-stroke restores the pre-stroke mesh.
+        editor.sculpt_radius = 1.5;
+        editor.sculpt_strength = 1.0;
+        let start = editor.project_to_screen(Vec3::new(0.0, 0.0, 2.0)).unwrap();
+        assert!(editor.sculpt_press(start));
+        editor.sculpt_cancel();
+        assert_eq!(
+            editor.scene.get(id).unwrap().edited_mesh.as_ref(),
+            Some(&original)
+        );
+        assert!(!editor.history.can_undo());
+    }
+
+    #[test]
+    fn sculpt_cap_refuses_stroke_with_count() {
+        let mut editor = Editor::new(None);
+        editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
+        let id = editor.selected_mesh().unwrap();
+        editor.scene.get_mut(id).unwrap().edited_mesh = Some(EditMesh::new(
+            vec![Vec3::ZERO; MAX_SCULPT_VERTICES + 1],
+            Vec::new(),
+        ));
+        editor.enter_sculpt();
+        assert_eq!(editor.mode, Mode::Sculpt);
+        assert!(editor.status.contains("sculpt cap"), "{}", editor.status);
+        assert!(editor.sculpt_press(pos2(600.0, 297.0)), "press still owned");
+        editor.sculpt_release();
+        assert!(!editor.history.can_undo(), "refused stroke records nothing");
+    }
+
+    #[test]
+    fn sculpt_ghosts_modifiers_without_overlay() {
+        let mut editor = Editor::new(None);
+        editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
+        editor.add_modifier(Modifier::subdivide(1));
+        editor.enter_sculpt();
+        let frame = editor.frame_scene();
+        let cube = &frame.objects[0];
+        assert!(cube.mesh.is_some(), "base cage draws dynamic");
+        assert!(cube.overlay.is_none(), "no selection overlay in sculpt");
+        let ghost = cube.ghost.as_ref().expect("modifier ghost behind cage");
+        assert!(!ghost.edges.is_empty(), "ghost has evaluated edges");
+        // Edit <-> Sculpt keeps the converted cage.
+        editor.set_mode(Mode::Edit);
+        assert_eq!(editor.mode, Mode::Edit);
+        editor.set_mode(Mode::Sculpt);
+        assert_eq!(editor.mode, Mode::Sculpt);
+        assert!(editor
+            .scene
+            .get(editor.selected_mesh().unwrap())
+            .unwrap()
+            .is_edited());
     }
 
     #[test]
@@ -9812,5 +12086,82 @@ mod tests {
             .and_then(|o| o.edited_mesh.clone())
             .expect("still edited after undo");
         assert_eq!(mesh.face_material(0), 0);
+    }
+
+    #[test]
+    fn timeline_keys_playback_and_undo() {
+        let mut editor = Editor::new(None);
+        editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
+        let cube = editor.selected_mesh().expect("cube");
+        editor.show_timeline = true;
+        editor.current_frame = 1.0;
+        editor.insert_key();
+        assert_eq!(editor.scene.animation.key_count(), 3, "whole pose keyed");
+        // Pose at frame 25 and key it.
+        editor.current_frame = 25.0;
+        editor.scene.get_mut(cube).unwrap().transform.location.z = 5.0;
+        editor.posed_unkeyed = Some(cube);
+        editor.insert_key();
+        assert_eq!(editor.scene.animation.key_count(), 6);
+        // Scrub to the middle: frame scene model is evaluated.
+        editor.current_frame = 13.0;
+        let frame = editor.frame_scene();
+        let model_z = frame.objects[0].model.transform_point3(Vec3::ZERO).z;
+        assert!(model_z > 1.0 && model_z < 5.0, "scrub pose z {model_z}");
+        // Edit mode ignores the evaluated pose (base transform).
+        editor.set_mode(Mode::Edit);
+        assert_eq!(editor.preview_frame(), None);
+        editor.set_mode(Mode::Object);
+        // Playback advances and loops the 1..60 range.
+        editor.current_frame = 59.0;
+        editor.playing = true;
+        editor.tick_animation(0.25); // 6 frames at 24 fps
+        assert!(
+            editor.current_frame < 10.0,
+            "looped to {}",
+            editor.current_frame
+        );
+        editor.playing = false;
+        // Delete key + undo/redo through history.
+        editor.current_frame = 25.0;
+        editor.delete_key();
+        assert_eq!(editor.scene.animation.key_count(), 3);
+        editor.undo();
+        assert_eq!(editor.scene.animation.key_count(), 6, "undo restores key");
+        editor.redo();
+        assert_eq!(editor.scene.animation.key_count(), 3);
+        // FPS choice is scene data (saved in the project).
+        editor.set_animation_fps(30);
+        assert_eq!(editor.scene.animation.fps, 30);
+        editor.undo();
+        assert_eq!(editor.scene.animation.fps, 24);
+    }
+
+    #[test]
+    fn camera_add_look_through_and_render_choice() {
+        let mut editor = Editor::new(None);
+        // Starter camera is the render camera by default.
+        let (_, name) = editor.render_view_camera();
+        assert_eq!(name.as_deref(), Some("Camera"));
+        editor.add_camera();
+        let second = editor.selected_camera().expect("camera selected");
+        assert_eq!(editor.scene.cameras().count(), 2);
+        // Selected camera wins render; look-through resolves
+        // through its lens, orbit exit clears it.
+        let (_, name) = editor.render_view_camera();
+        assert_eq!(name.as_deref(), Some("Camera 2"));
+        editor.toggle_look_through(second);
+        let view = editor.view_camera();
+        let eye = editor.scene.world_location(second);
+        assert!((view.eye - eye).length() < 1e-5);
+        editor.exit_look_through();
+        assert!(editor.look_through.is_none());
+        // Duplicate + delete are ordinary undoable actions.
+        editor.duplicate_selected();
+        assert_eq!(editor.scene.cameras().count(), 3);
+        editor.delete_selected();
+        assert_eq!(editor.scene.cameras().count(), 2);
+        editor.undo();
+        assert_eq!(editor.scene.cameras().count(), 3);
     }
 }

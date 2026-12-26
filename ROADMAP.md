@@ -53,16 +53,33 @@ Phase 3A (materials, lights, render) and Phase 3B (gallery) code are built local
 
 ## Phase 4: Sculpt and animation
 
-- [ ] Sculpt brushes: draw, smooth, inflate, flatten, pinch, symmetry toggle
-- [ ] Vertex count shown in the UI, cap enforced for phone GPUs
-- [ ] Keyframes for location, rotation, scale; timeline with play
-- [ ] Camera object, render from camera
-- [ ] Animated glTF export
+Sculpt, animation, and camera-object code are built local and awaiting their phone test.
+
+- [x] Sculpt brushes: draw, smooth, inflate, flatten, pinch, symmetry toggle (X/Y/Z, local axes), size/strength sliders, brush cursor with projected radius, one finger sculpts and two fingers orbit/pan/pinch, one undo entry per stroke
+- [x] Vertex count shown in the UI, cap enforced for phone GPUs (50,000 base-mesh vertices, warning from 40,000, strokes refused past the cap; coarse meshes hint at Subdivide + Apply first)
+- [ ] Remesh (voxel) — not built; sculpting moves existing vertices only, density comes from Subdivide + Apply or edit-mode work
+- [x] Keyframes for location, rotation, scale; timeline with play/pause, scrub, frame range, 24/30 fps, linear/ease in/out per key, autokey, key list (Insert Key keys the whole pose)
+- [x] Camera object (add, FOV/near/far, frustum gizmo, look-through), render PNG and gallery thumbnail from the selected/first visible camera at the current frame
+- [x] Animated glTF export (TRS channels sampled per frame at the project fps, easing baked into samples; OBJ/RBXMX export the current-frame pose)
 - [ ] Phone test: sculpt a simple character, animate a bounce, export with animation
 
-## Later, in an order picked after Phase 4
+## Phase 5: Rigging and shape keys
 
-- Rigging and bones, shape keys
+Rigging, shape keys, and the Phase 3/UI fix round (shadow-map
+throttling during drags, lighter selected-face tint, shadow
+edge fade) are built local and awaiting their phone test.
+
+- [x] Armature object with bones: add/edit head and tail, parent, rename, delete, octahedral bone display, Bones vs Pose sub-modes in Rig mode
+- [x] Pose mode: select and rotate bones with the gizmo, reset pose, bone keyframes in the timeline with easing and autokey, playback deforms bound meshes
+- [x] Vertex groups and weight paint-lite: one group per bone on bind, assign Edit-mode selection or all vertices at a 0–1 slider value, normalize, weight color overlay
+- [x] CPU linear-blend skinning in viewport, render, and export (4 bones per vertex, 50,000 deform-vertex cap, modifier-like armature binding)
+- [x] Shape keys: Basis plus named keys, 0–1 slider, edit/sculpt the key shape, add/remove/rename, keyframed values, evaluated as basis + sum(value × delta) before skinning and modifiers
+- [x] Animated glTF skin export (joints, inverse bind matrices, JOINTS_0/WEIGHTS_0, bone channels) and morph targets (POSITION deltas, weights, weights animation channel), Khronos-validator clean sample
+- [x] `.aforge` v5: armatures, bones, pose, weights, bindings, shape keys, bone/shape keyframes; v1–v4 files still load
+- [ ] Phone test: rig a simple character, assign weights, pose and key it, add a shape key, export the GLB and open it in another tool; check drag FPS, face tint, and shadow edges
+
+## Later, in an order picked after Phase 5
+
 - Curves and text objects
 - Small fixed set of material nodes
 - Project share links with comments
