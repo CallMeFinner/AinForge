@@ -560,10 +560,6 @@ pub struct Editor {
     /// Brush strength 0..=1 (slider).
     sculpt_strength: f32,
     sculpt_symmetry: SculptSymmetry,
-    /// Sculpt wireframe overlay toggle (strip). Default off:
-    /// sculpt reads as clay with smooth shading, not a dense
-    /// orange edge net over the surface.
-    sculpt_wire: bool,
     sculpt_drag: Option<SculptDrag>,
     sculpt_cursor: Option<SculptCursor>,
     // -- rigging + shape keys (Phase 5) ----------------------------
@@ -833,7 +829,6 @@ impl Editor {
             sculpt_radius: 0.55,
             sculpt_strength: 0.35,
             sculpt_symmetry: SculptSymmetry::default(),
-            sculpt_wire: false,
             sculpt_drag: None,
             sculpt_cursor: None,
             rig_submode: RigSubMode::Bones,
@@ -4242,7 +4237,6 @@ impl Editor {
                     model,
                     selected: self.scene.selected == Some(id),
                     outline: self.scene.selected == Some(id),
-                    show_edges: false,
                     mesh: None,
                     local_center: Vec3::ZERO,
                     half_extents: kind
@@ -4300,12 +4294,10 @@ impl Editor {
                 kind,
                 model,
                 selected: self.scene.selected == Some(id),
-                // Sculpt cage: clay surface, no edge net unless
-                // the strip Wire toggle is on. Edit keeps its
-                // overlay; Object keeps the feature outline.
+                // Solid sculpt cage reads as clean clay, with
+                // no outline. Wire looks the same in every mode.
                 outline: self.scene.selected == Some(id)
-                    && !(cage && self.mode == Mode::Sculpt && !self.sculpt_wire),
-                show_edges: cage && self.mode == Mode::Sculpt && self.sculpt_wire,
+                    && !(cage && self.mode == Mode::Sculpt && self.shading == Shading::Solid),
                 mesh,
                 local_center,
                 half_extents,
@@ -4379,7 +4371,6 @@ impl Editor {
             object.selected = false;
             // Editor highlights must not bake into the image.
             object.outline = false;
-            object.show_edges = false;
             object.overlay = None;
             object.ghost = None;
         }
@@ -7153,22 +7144,12 @@ fn toolbar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(toggle), |ui| {
                     let shadings = [Shading::Solid, Shading::Wireframe];
-                    // Sculpt draws its own wire overlay; the one
-                    // switch drives whichever applies.
-                    let sculpting = editor.mode == Mode::Sculpt;
-                    let wire = if sculpting {
-                        editor.sculpt_wire
-                    } else {
-                        editor.shading == Shading::Wireframe
-                    };
-                    let selected = usize::from(wire);
+                    // One view setting for every mode, so the
+                    // highlight always matches the viewport.
+                    let selected = usize::from(editor.shading == Shading::Wireframe);
                     let segments = [("Solid", true), ("Wire", true)];
                     if let Some(i) = segmented(ui, "ainforge_shading", &segments, selected, 80.0) {
-                        if sculpting {
-                            editor.sculpt_wire = i == 1;
-                        } else {
-                            editor.shading = shadings[i];
-                        }
+                        editor.shading = shadings[i];
                     }
                 });
             });
@@ -12420,6 +12401,26 @@ mod tests {
     }
 
     #[test]
+    fn wire_view_carries_into_sculpt_and_back() {
+        let mut editor = Editor::new(None);
+        editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
+        editor.shading = Shading::Wireframe;
+        editor.set_mode(Mode::Sculpt);
+        let frame = editor.frame_scene();
+        assert_eq!(frame.shading, Shading::Wireframe);
+        assert!(frame.objects[0].outline);
+
+        // Solid picked inside Sculpt really is solid, and stays
+        // that way after leaving.
+        editor.shading = Shading::Solid;
+        let frame = editor.frame_scene();
+        assert_eq!(frame.shading, Shading::Solid);
+        assert!(!frame.objects[0].outline);
+        editor.set_mode(Mode::Object);
+        assert_eq!(editor.frame_scene().shading, Shading::Solid);
+    }
+
+    #[test]
     fn sculpt_ghosts_modifiers_without_overlay() {
         let mut editor = Editor::new(None);
         editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
@@ -12430,10 +12431,10 @@ mod tests {
         assert!(cube.mesh.is_some(), "base cage draws dynamic");
         assert!(cube.overlay.is_none(), "no selection overlay in sculpt");
         assert!(!cube.outline, "clay shading: no dense edge net in sculpt");
-        editor.sculpt_wire = true;
+        editor.shading = Shading::Wireframe;
         let frame = editor.frame_scene();
-        assert!(frame.objects[0].outline, "Wire toggle brings edges back");
-        editor.sculpt_wire = false;
+        assert!(frame.objects[0].outline, "wire view keeps the outline");
+        editor.shading = Shading::Solid;
         let ghost = cube.ghost.as_ref().expect("modifier ghost behind cage");
         assert!(!ghost.edges.is_empty(), "ghost has evaluated edges");
         // Edit <-> Sculpt keeps the converted cage.
@@ -12796,7 +12797,7 @@ mod tests {
         let mut editor = Editor::new(None);
         assert!(editor.scene.selected.is_some(), "starter cube selected");
         let scene = editor.render_frame_scene(Quality::High);
-        assert!(scene.objects.iter().all(|o| !o.outline && !o.show_edges));
+        assert!(scene.objects.iter().all(|o| !o.outline));
     }
 
     #[test]

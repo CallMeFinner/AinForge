@@ -108,13 +108,8 @@ pub struct DrawObject {
     pub model: Mat4,
     pub selected: bool,
     /// Draw the orange edge outline. Separate from `selected`:
-    /// sculpt mode selects the mesh but must not paint its
-    /// thousands of true edges over the clay surface — the
-    /// app turns this off there unless its Wire toggle is on.
+    /// a solid sculpt cage is selected but draws no outline.
     pub outline: bool,
-    /// Draw the true edge net in orange (the sculpt Wire
-    /// toggle). The outline alone is only the silhouette.
-    pub show_edges: bool,
     pub mesh: Option<DynamicMesh>,
     pub local_center: Vec3,
     pub half_extents: Vec3,
@@ -637,7 +632,6 @@ struct Assignment {
     groups: Vec<GroupDraw>,
     /// First of [`SILHOUETTE_SLOTS`] slots: mask, then shifts.
     silhouette: u32,
-    edge_net: u32,
     shadow: u32,
     /// Edit-mode true-edge wireframe over the solid.
     wire: u32,
@@ -1762,7 +1756,6 @@ impl Renderer {
             let mut assignment = Assignment {
                 object: u32::MAX,
                 silhouette: u32::MAX,
-                edge_net: u32::MAX,
                 shadow: u32::MAX,
                 wire: u32::MAX,
                 faces: u32::MAX,
@@ -1848,7 +1841,6 @@ impl Renderer {
             // of the drawn mesh, in Forge orange. In edit mode
             // the overlay replaces it.
             if object.outline && object.overlay.is_none() {
-                let orange = [1.0, 0.541, 0.239, 1.0];
                 let width = (viewport_height_px / 360.0).clamp(2.0, 4.0);
                 let px = [
                     width * 2.0 / (viewport_height_px * aspect),
@@ -1875,16 +1867,6 @@ impl Renderer {
                 }
                 if last != u32::MAX {
                     assignment.silhouette = mask;
-                }
-                if object.show_edges {
-                    assignment.edge_net = push_slot(
-                        &mut staging,
-                        object.model,
-                        orange,
-                        [0.0, 1.0, 0.0, 2.0],
-                        0.0,
-                        None,
-                    );
                 }
             }
 
@@ -2215,12 +2197,6 @@ impl Renderer {
         // Outlines and edit overlay on top.
         for (object, assignment) in scene.objects.iter().zip(&assignments) {
             let buffers = self.object_buffers(object);
-            if assignment.edge_net != u32::MAX {
-                pass.set_pipeline(&self.outline_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[assignment.edge_net * SLOT as u32]);
-                pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
-                pass.draw(0..buffers.edge_vertex_count, 0..1);
-            }
             if assignment.wire != u32::MAX {
                 pass.set_pipeline(&self.outline_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[assignment.wire * SLOT as u32]);
@@ -3360,7 +3336,6 @@ mod tests {
             model,
             selected: false,
             outline: false,
-            show_edges: false,
             mesh: None,
             local_center: Vec3::ZERO,
             half_extents: Vec3::ONE,
