@@ -66,7 +66,7 @@ const BOTTOM_STRIP_H: f32 = 64.0;
 /// Timeline panel height: two 48-point control rows plus
 /// padding. The bottom slot grows only when the timeline
 /// opens/closes — never while scrubbing or playing.
-const TIMELINE_H: f32 = 132.0;
+const TIMELINE_H: f32 = 144.0;
 const LEFT_RAIL_W: f32 = 92.0;
 const RIGHT_RAIL_W: f32 = 68.0;
 /// Every right panel shares this slot width and padding.
@@ -85,7 +85,7 @@ const AXIS_COLORS: [Color32; 3] = [
 const AXIS_NAMES: [&str; 3] = ["X", "Y", "Z"];
 /// Gizmo axes are drawn this long on screen regardless of zoom, so
 /// they stay thumb-sized at any camera distance.
-const GIZMO_LEN_PT: f32 = 124.0;
+const GIZMO_LEN_PT: f32 = 104.0;
 /// A press this close (points) to a gizmo axis grabs it.
 const GIZMO_PICK_PT: f32 = 32.0;
 /// An axis pointing near the camera projects shorter than this; it
@@ -577,6 +577,8 @@ pub struct Editor {
     /// Camera object the viewport looks through, if any.
     /// Orbiting exits look-through (like Blender camera view).
     look_through: Option<ObjectId>,
+    /// Camera frustum gizmo lines on/off (Props toggle).
+    show_frustum: bool,
     /// Scene revision: bumped by every scene mutation (record,
     /// undo/redo, live gizmo/parameter drags, mode switches).
     /// The evaluated-mesh cache keys on it, so unchanged objects
@@ -800,6 +802,7 @@ impl Editor {
             key_interpolation: Interpolation::EaseInOut,
             posed_unkeyed: None,
             look_through: None,
+            show_frustum: true,
             revision: 0,
             eval_cache: HashMap::new(),
             overlay_cache: None,
@@ -911,11 +914,24 @@ impl Editor {
         // exactly as before; a dead token signs out with a
         // status, an offline check keeps the session and says so.
         if let Some(path) = editor.session_file() {
-            if let Some(session) = crate::cloud::load_session(&path) {
-                editor.account_status =
-                    format!("Signed in as {} — checking session…", session.user.username);
-                editor.cloud.validate_session(session.token.clone());
-                editor.session = Some(session);
+            // Missing vs corrupt vs expired each say why, so a
+            // wiped install (signing-key change) never looks
+            // like a silent logout bug.
+            let load = crate::cloud::load_session_detailed(&path);
+            if let Some(message) = load.status_message() {
+                editor.account_status = message;
+            }
+            match load {
+                crate::cloud::SessionLoad::Loaded(session) => {
+                    editor.account_status =
+                        format!("Signed in as {} — checking session…", session.user.username);
+                    editor.cloud.validate_session(session.token.clone());
+                    editor.session = Some(session);
+                }
+                crate::cloud::SessionLoad::Corrupt | crate::cloud::SessionLoad::Expired { .. } => {
+                    crate::cloud::clear_session(&path);
+                }
+                _ => {}
             }
         }
         editor
@@ -1435,6 +1451,10 @@ impl Editor {
 
     fn persist_session(&mut self) {
         let (Some(path), Some(session)) = (self.session_file(), self.session.clone()) else {
+            if self.session.is_some() {
+                self.account_status =
+                    "Signed in for this run only — no app storage to remember it.".to_string();
+            }
             return;
         };
         if let Err(error) = crate::cloud::save_session(&path, &session) {
@@ -2882,6 +2902,67 @@ impl Editor {
         };
     }
 
+    /// One tap from coarse cage to sculptable mesh: bake a
+    /// level-2 subdivision into the base mesh (undoable).
+    /// Refuses when shape keys/weights would be orphaned by
+    /// the topology change, saying why instead of dropping them.
+    fn make_sculptable(&mut self) {
+        let Some(id) = self.selected_mesh() else {
+            return;
+        };
+        let before_count = self.sculpt_vertex_count().unwrap_or(0);
+        if before_count >= 500 {
+            self.status = format!("Already sculptable — {before_count} verts");
+            return;
+        }
+        let blocked = self.scene.get(id).is_some_and(|o| {
+            !o.shape_keys.is_empty() || !o.vertex_groups.is_empty() || o.armature_binding.is_some()
+        });
+        if blocked {
+            self.status =
+                "Make Sculptable blocked — shape keys/weights use this topology".to_string();
+            return;
+        }
+        self.commit_pending_edits();
+        let before = self.scene.clone();
+        self.scene.ensure_editable(id);
+        let result = self
+            .scene
+            .get(id)
+            .and_then(|o| o.edited_mesh.clone())
+            .map(|base| forge_core::evaluate_modifiers(&base, &[Modifier::subdivide(2)]));
+        match result {
+            Some(Ok(mesh)) => {
+                let after = mesh.vertices.len();
+                if let Some(object) = self.scene.get_mut(id) {
+                    object.edited_mesh = Some(mesh);
+                }
+                self.record("Make sculptable", before);
+                self.revision += 1;
+                self.status =
+                    format!("Sculptable — {before_count} → {after} verts. Drag to sculpt");
+            }
+            Some(Err(error)) => {
+                self.scene = before;
+                self.status = format!("Make Sculptable failed: {error}");
+            }
+            None => self.status = "Select a mesh first".to_string(),
+        }
+    }
+
+    /// Add-menu preset: dense sphere, renamed, straight into
+    /// Sculpt so the first stroke visibly deforms.
+    fn add_sculpt_sphere(&mut self) {
+        self.add_primitive(PrimitiveKind::Sphere);
+        if let Some(id) = self.scene.selected {
+            if let Some(object) = self.scene.get_mut(id) {
+                object.name = "Sculpt Sphere".to_string();
+            }
+        }
+        self.make_sculptable();
+        self.set_mode(Mode::Sculpt);
+    }
+
     /// Base-cage vertex count of the sculpt target, for the
     /// bottom strip and the cap check.
     fn sculpt_vertex_count(&self) -> Option<usize> {
@@ -2948,6 +3029,9 @@ impl Editor {
         if let Some(refusal) = sculpt_refusal(count) {
             self.status = refusal;
             return true;
+        }
+        if count < 500 {
+            self.status = format!("Coarse mesh ({count} verts) — tap Make Sculptable below");
         }
         self.scene.ensure_editable(id);
         let stroke = match self
@@ -4147,7 +4231,7 @@ impl Editor {
     /// enters the selected object. Nothing selected keeps the
     /// camera's global 1.2 floor.
     pub fn min_camera_distance(&self) -> f32 {
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.scene.selected else {
             return forge_core::min_distance_outside(self.camera.target, self.camera.target, 0.0);
         };
         match self.scene.world_aabb(id) {
@@ -4681,13 +4765,30 @@ impl Editor {
     /// key. One undo entry.
     fn insert_key(&mut self) {
         self.commit_pending_edits();
-        let Some(id) = self
+        // Always works: with nothing selected, key the first
+        // real object instead of a greyed-out dead end.
+        let id = match self
             .scene
             .selected
             .filter(|id| self.scene.get(*id).is_some())
-        else {
-            self.status = "Select an object to key".to_string();
-            return;
+        {
+            Some(id) => id,
+            None => match self
+                .scene
+                .objects()
+                .iter()
+                .find(|o| !o.is_light())
+                .map(|o| o.id)
+            {
+                Some(id) => {
+                    self.scene.selected = Some(id);
+                    id
+                }
+                None => {
+                    self.status = "Add an object first, then Insert Key".to_string();
+                    return;
+                }
+            },
         };
         let frame = self.key_frame();
         let interpolation = self.key_interpolation;
@@ -6451,7 +6552,7 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                         } else if enabled {
                             TEXT
                         } else {
-                            LINE
+                            MUTED
                         },
                     );
                     if response.clicked() {
@@ -6481,6 +6582,9 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                 if button(ui, "Anim", 84.0, true, editor.show_timeline).clicked() {
                     editor.show_timeline = !editor.show_timeline;
                     if editor.show_timeline {
+                        if editor.scene.animation.tracks.is_empty() {
+                            editor.autokey = true;
+                        }
                         editor.show_add = false;
                         editor.show_render = false;
                         if !matches!(editor.mode, Mode::Object | Mode::Rig) {
@@ -6694,21 +6798,29 @@ fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                 let playing = !editor.playing;
                 editor.set_playing(playing);
             }
-            let mut frame_value = editor.key_frame();
-            let frame_response = ui.add_sized(
-                [84.0, 48.0],
-                egui::DragValue::new(&mut frame_value)
-                    .speed(0.25)
-                    .range(start..=end)
-                    .prefix("F "),
-            );
-            if frame_response.changed() {
+            // Stepper, never a text field: tapping a DragValue
+            // popped the phone keyboard over the timeline.
+            if button(ui, "−", 48.0, true, false).clicked() {
                 editor.playing = false;
                 editor.posed_unkeyed = None;
-                editor.current_frame = frame_value as f32;
+                editor.current_frame = (editor.key_frame() - 1).clamp(start, end) as f32;
+            }
+            ui.add_sized(
+                [72.0, 48.0],
+                egui::Label::new(
+                    egui::RichText::new(format!("F {}", editor.key_frame()))
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT),
+                ),
+            );
+            if button(ui, "+", 48.0, true, false).clicked() {
+                editor.playing = false;
+                editor.posed_unkeyed = None;
+                editor.current_frame = (editor.key_frame() + 1).clamp(start, end) as f32;
             }
             // Scrub slider takes the flexible middle.
-            let slider_w = (ui.available_width() - 430.0).max(160.0);
+            let slider_w = (ui.available_width() - 470.0).max(220.0);
             let mut scrub = editor.current_frame;
             let scrub_response = ui.add_sized(
                 [slider_w, 48.0],
@@ -6719,32 +6831,31 @@ fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                 editor.posed_unkeyed = None;
                 editor.current_frame = scrub;
             }
-            let (mut new_start, mut new_end) = (start, end);
-            let start_response = ui.add_sized(
-                [76.0, 48.0],
-                egui::DragValue::new(&mut new_start)
-                    .speed(0.25)
-                    .range(-3600..=3600)
-                    .prefix("S "),
-            );
-            let end_response = ui.add_sized(
-                [76.0, 48.0],
-                egui::DragValue::new(&mut new_end)
-                    .speed(0.25)
-                    .range(-3600..=3600)
-                    .prefix("E "),
-            );
-            if start_response.drag_stopped()
-                || start_response.lost_focus()
-                || end_response.drag_stopped()
-                || end_response.lost_focus()
-            {
-                // Range stays ordered and within the format cap.
-                let clamped_start = new_start.min(new_end);
-                let clamped_end = new_end
-                    .max(clamped_start)
-                    .min(clamped_start + forge_core::animation::MAX_ANIMATION_FRAMES);
-                editor.set_frame_range(clamped_start, clamped_end);
+            // Range steppers (no keyboard): S/E labels with
+            // −/+ taps, range clamped ordered + capped.
+            for (label, value, is_start) in [("S", start, true), ("E", end, false)] {
+                ui.label(
+                    egui::RichText::new(format!("{label} {value}"))
+                        .size(14.0)
+                        .color(MUTED),
+                );
+                for delta in [-10, 10] {
+                    if button(ui, if delta < 0 { "−" } else { "+" }, 48.0, true, false).clicked()
+                    {
+                        let (mut ns, mut ne) = (start, end);
+                        if is_start {
+                            ns += delta
+                        } else {
+                            ne += delta
+                        }
+                        let ns = ns.clamp(-3600, 3600).min(ne);
+                        let ne = ne
+                            .clamp(-3600, 3600)
+                            .max(ns)
+                            .min(ns + forge_core::animation::MAX_ANIMATION_FRAMES);
+                        editor.set_frame_range(ns, ne);
+                    }
+                }
             }
             for fps in ANIMATION_FPS_CHOICES {
                 if button(ui, &format!("{fps}"), 56.0, true, animation.fps == fps).clicked() {
@@ -6757,8 +6868,7 @@ fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             let selected = editor.scene.selected;
-            let has_selection = selected.is_some_and(|id| editor.scene.get(id).is_some());
-            if button(ui, "Insert Key", 118.0, has_selection, false).clicked() && has_selection {
+            if button(ui, "Insert Key", 128.0, true, false).clicked() {
                 editor.insert_key();
             }
             let frame = editor.key_frame();
@@ -6820,9 +6930,12 @@ fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             let status_w = if remaining > 560.0 { 360.0 } else { 0.0 };
             if key_frames.is_empty() {
                 ui.label(
-                    egui::RichText::new("No keys yet — pose, Insert Key, scrub, pose again")
-                        .size(13.5)
-                        .color(MUTED),
+                    egui::RichText::new(
+                        "1 Pose  ·  2 Insert Key  ·  3 Move frame  ·  4 Pose again",
+                    )
+                    .size(15.5)
+                    .strong()
+                    .color(ORANGE),
                 );
             } else {
                 egui::ScrollArea::horizontal()
@@ -7004,6 +7117,15 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.separator();
                     ui.add_space(8.0);
                     let count = editor.sculpt_vertex_count().unwrap_or(0);
+                    if count < 500 {
+                        // Pulse so the fix for invisible strokes
+                        // is the first thing the thumb sees.
+                        let pulse = (ui.input(|i| i.time) * 2.5).sin() > 0.0;
+                        if button(ui, "Make Sculptable", 176.0, true, pulse).clicked() {
+                            editor.make_sculptable();
+                        }
+                        ui.add_space(8.0);
+                    }
                     let near_cap = count >= forge_core::SCULPT_WARN_VERTICES;
                     ui.label(
                         egui::RichText::new(format!("{count} / {MAX_SCULPT_VERTICES} verts"))
@@ -7116,7 +7238,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             // vertex count), so the status gets less room
             // there instead of painting over the controls.
             let reserve = if editor.mode == Mode::Sculpt {
-                1010.0
+                1180.0
             } else {
                 720.0
             };
@@ -8605,6 +8727,22 @@ fn camera_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
     {
         editor.toggle_look_through(id);
     }
+    ui.add_space(6.0);
+    if button(
+        ui,
+        if editor.show_frustum {
+            "Frustum: On"
+        } else {
+            "Frustum: Off"
+        },
+        ui.available_width(),
+        true,
+        editor.show_frustum,
+    )
+    .clicked()
+    {
+        editor.show_frustum = !editor.show_frustum;
+    }
 }
 
 /// Light parameter editor for Props. Same pending-snapshot
@@ -8811,7 +8949,7 @@ fn render_dialog(ctx: &egui::Context, editor: &mut Editor) {
 /// readable), orange when selected, name under the eye. The
 /// camera being looked through does not draw its own frustum.
 fn draw_camera_frustums(ui: &egui::Ui, editor: &Editor) {
-    if editor.mode != Mode::Object {
+    if editor.mode != Mode::Object || !editor.show_frustum {
         return;
     }
     let painter = ui.painter().with_clip_rect(editor.viewport_rect);
@@ -8829,10 +8967,10 @@ fn draw_camera_frustums(ui: &egui::Ui, editor: &Editor) {
             continue;
         };
         let world = editor.scene.world_matrix_at(object.id, frame);
-        let corners = settings.frustum_corners(world, aspect, settings.far.min(8.0));
+        let corners = settings.frustum_corners(world, aspect, settings.far.min(4.5));
         let selected = editor.scene.selected == Some(object.id);
         let color = if selected { ORANGE } else { MUTED };
-        let stroke = Stroke::new(if selected { 2.5 } else { 1.8 }, color);
+        let stroke = Stroke::new(if selected { 1.6 } else { 1.1 }, color.gamma_multiply(0.75));
         let screen: Vec<Option<Pos2>> = corners
             .iter()
             .map(|corner| editor.project_to_screen(*corner))
@@ -8863,7 +9001,7 @@ fn draw_camera_frustums(ui: &egui::Ui, editor: &Editor) {
                 eye + vec2(0.0, 24.0),
                 Align2::CENTER_CENTER,
                 &object.name,
-                FontId::proportional(11.5),
+                FontId::proportional(13.0),
                 if selected { ORANGE } else { MUTED },
             );
         }
@@ -10569,6 +10707,10 @@ fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(warning).size(13.0).color(ORANGE));
                 }
+                ui.add_space(6.0);
+                if button(ui, "Sculpt Sphere (dense)", 244.0, !at_cap, false).clicked() {
+                    editor.add_sculpt_sphere();
+                }
                 ui.add_space(10.0);
                 panel_title(ui, "Lights");
                 ui.horizontal(|ui| {
@@ -11688,6 +11830,61 @@ mod tests {
                 editor.status
             );
         }
+    }
+
+    #[test]
+    fn make_sculptable_subdivides_and_draw_displaces() {
+        let mut editor = sculpt_editor();
+        let id = editor.selected_mesh().unwrap();
+        assert_eq!(editor.sculpt_vertex_count(), Some(8));
+        editor.make_sculptable();
+        let count = editor.sculpt_vertex_count().unwrap();
+        assert!(count > 50, "subdivided count {count}");
+        assert!(editor.status.contains("8 →"), "{}", editor.status);
+        // Draw dab visibly moves vertices off the cage.
+        let before = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        let mesh = editor.scene.ensure_editable(id).unwrap();
+        let mut stroke = SculptStroke::new(mesh, 0.8).unwrap();
+        let moved = stroke
+            .dab(
+                mesh,
+                SculptDab {
+                    brush: SculptBrush::Draw,
+                    center: Vec3::new(0.0, 0.0, 1.0),
+                    normal: Vec3::Z,
+                    radius: 0.8,
+                    strength: 1.0,
+                    symmetry: SculptSymmetry::default(),
+                },
+            )
+            .unwrap();
+        assert!(moved > 0);
+        let after = editor.scene.get(id).unwrap().edited_mesh.clone().unwrap();
+        let max_delta = before
+            .vertices
+            .iter()
+            .zip(&after.vertices)
+            .map(|(a, b)| (*b - *a).length())
+            .fold(0.0f32, f32::max);
+        assert!(max_delta > 0.05, "visible displacement {max_delta}");
+        // Undo returns the coarse cube.
+        editor.undo();
+        assert_eq!(editor.sculpt_vertex_count(), Some(8));
+    }
+
+    #[test]
+    fn insert_key_without_selection_keys_first_object() {
+        let mut editor = Editor::new(None);
+        assert!(editor.autokey, "Auto Key on by default");
+        editor.scene.selected = None;
+        editor.show_timeline = true;
+        editor.insert_key();
+        let id = editor.scene.selected.expect("fallback selection");
+        assert!(editor
+            .scene
+            .animation
+            .track(id)
+            .is_some_and(|track| track.has_key_at(editor.key_frame())));
     }
 
     #[test]

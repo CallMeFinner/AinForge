@@ -201,6 +201,13 @@ pub struct FrameScene {
     pub objects: Vec<DrawObject>,
     pub materials: Vec<RenderMaterial>,
     pub lights: Vec<RenderLight>,
+    /// Solid draws the ground plane, shadow maps (or the blob
+    /// contact shadow when no light casts), and lit materials.
+    /// Wireframe draws none of those. This is the only switch
+    /// for ground/contact shading: edit/sculpt mode reaches the
+    /// renderer only as overlay/cage geometry plus
+    /// `interaction_drag`, so it keeps full shadow/contact
+    /// shading as long as the caller passes Solid.
     pub shading: Shading,
     /// Shadow map edge size from the quality tier
     /// (512 / 1024 / 2048).
@@ -2470,8 +2477,12 @@ fn grid_lines() -> Vec<Vertex> {
     // colored. The kind rides in vertex data so the fragment
     // shader can fade minor lines by distance and screen density
     // before they alias, while major lines and axes stay longer.
-    let minor = [0.10, 0.11, 0.13];
-    let major = [0.20, 0.22, 0.26];
+    // Dim on purpose: the grid is a reference under the model,
+    // not a pattern competing with it. The shader fades minor
+    // lines further with distance/screen density and caps
+    // their alpha at half (see shader.wgsl grid fade).
+    let minor = [0.055, 0.06, 0.075];
+    let major = [0.14, 0.155, 0.185];
     let mut verts = Vec::new();
     let mut push = |a: Vec3, b: Vec3, color: [f32; 3], kind: f32| {
         for p in [a, b] {
@@ -2493,8 +2504,8 @@ fn grid_lines() -> Vec<Vertex> {
         } else {
             (minor, 1.0)
         };
-        let x_color = if i == 0 { [0.28, 0.60, 0.28] } else { base };
-        let y_color = if i == 0 { [0.68, 0.26, 0.26] } else { base };
+        let x_color = if i == 0 { [0.22, 0.46, 0.22] } else { base };
+        let y_color = if i == 0 { [0.52, 0.20, 0.20] } else { base };
         // Line along Y at x=i (the i=0 line is the Y axis, green).
         push(
             Vec3::new(f, -HALF as f32, 0.0),
@@ -2604,6 +2615,27 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn grid_minor_lines_are_dimmer_than_major_and_axes() {
+        // The floor must read as a reference, not a mesh: minor
+        // lines stay well under major lines, which stay under
+        // the axes. (Distance/density fade and the minor alpha
+        // cap live in shader.wgsl; this pins the base colors.)
+        let verts = grid_lines();
+        let peak = |kind: f32| {
+            verts
+                .iter()
+                .filter(|v| v.data[0] == kind)
+                .flat_map(|v| v.color)
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(peak(1.0) < 0.08, "minor peak {}", peak(1.0));
+        assert!(peak(1.0) < peak(2.0), "minor vs major");
+        assert!(peak(2.0) < peak(3.0), "major vs axis");
+        // Every kind is present: 21 lines per direction.
+        assert_eq!(verts.len(), 21 * 2 * 2);
     }
 
     #[test]

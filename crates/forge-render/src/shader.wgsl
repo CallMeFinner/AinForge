@@ -421,13 +421,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let density = max(fwidth(in.world.x), fwidth(in.world.y));
         var fade = 1.0;
         if (in.grid_kind < 1.5) {
-            fade = (1.0 - smoothstep(5.0, 13.0, dist))
-                * clamp((0.65 - density) / 0.45, 0.0, 1.0);
+            // Minor lines are a close-up reference, not floor
+            // texture: half alpha even nearby, gone by 9 units
+            // or once a pixel spans 0.38 world units (lines
+            // under ~2.6 px apart), so the mid-ground reads as
+            // clean floor instead of a dense mesh.
+            fade = 0.5 * (1.0 - smoothstep(3.5, 9.0, dist))
+                * clamp((0.38 - density) / 0.28, 0.0, 1.0);
         } else if (in.grid_kind < 2.5) {
-            fade = (1.0 - smoothstep(9.0, 18.0, dist))
-                * clamp((1.6 - density) / 1.1, 0.0, 1.0);
+            fade = 0.8 * (1.0 - smoothstep(8.0, 16.0, dist))
+                * clamp((1.1 - density) / 0.8, 0.0, 1.0);
         } else {
-            fade = 1.0 - smoothstep(12.0, 20.0, dist);
+            fade = 1.0 - smoothstep(11.0, 18.0, dist);
         }
         color.a *= fade;
     }

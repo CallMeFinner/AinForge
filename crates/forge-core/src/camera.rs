@@ -130,7 +130,7 @@ impl OrbitCamera {
     /// a pan) moves smoothly instead of jumping to the minimum.
     pub fn zoom_with_min(&mut self, factor: f32, min_distance: f32) {
         if factor > 0.0 && factor.is_finite() {
-            let min = min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
+            let min = sanitize_min_distance(min_distance);
             let desired = self.distance / factor;
             self.distance = if desired < self.distance {
                 // Already inside the minimum (pan, or a bigger
@@ -445,7 +445,7 @@ impl CameraMotion {
     ) {
         let factor = clamp_zoom_factor(factor);
         let base = self.zoom_goal.unwrap_or(camera.distance);
-        let min = min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
+        let min = sanitize_min_distance(min_distance);
         let desired = base / factor;
         let goal = if desired < base {
             // Same inside-the-minimum guard as zoom_with_min:
@@ -527,7 +527,7 @@ impl CameraMotion {
             return;
         }
         if let Some(goal) = self.zoom_goal {
-            let min = min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE);
+            let min = sanitize_min_distance(min_distance);
             // Zooming in stops at the minimum even if the goal
             // was queued against a smaller one; zooming out
             // from inside the minimum stays smooth.
@@ -621,12 +621,45 @@ pub fn near_plane_for(distance: f32) -> f32 {
     (distance / 20.0).clamp(0.05, 1.0)
 }
 
+/// A caller-supplied zoom minimum, made safe to clamp against:
+/// NaN (a bounds computation gone wrong) falls back to the
+/// global floor instead of poisoning every comparison, and
+/// +infinity clamps to the maximum like any huge bound.
+fn sanitize_min_distance(min_distance: f32) -> f32 {
+    if min_distance.is_nan() {
+        MIN_DISTANCE
+    } else {
+        min_distance.clamp(MIN_DISTANCE, MAX_DISTANCE)
+    }
+}
+
 /// Minimum orbit distance that keeps the eye outside a bounding
 /// sphere (`center`, `radius`) around a possibly different orbit
-/// `target`, with a small margin. Never below the global minimum.
+/// `target`, with a margin. Never below the global minimum.
+///
+/// The margin is at least 0.35, and grows for large spheres so
+/// it always clears the near plane at the resulting distance:
+/// near is distance/20 (capped at 1.0), so a flat 0.35 margin
+/// on a radius-15 object put the eye 0.35 from the surface
+/// with a 0.77 near plane — the front faces clipped away as
+/// if the camera had entered the object. Margin > needed/19
+/// guarantees margin > near at the final distance; the 1.15
+/// cap covers the near-plane cap of 1.0 with room to spare.
+///
+/// Non-finite input never yields NaN: a NaN center/radius (no
+/// usable bound) returns the global floor, an infinite radius
+/// returns the maximum distance.
 pub fn min_distance_outside(target: Vec3, center: Vec3, radius: f32) -> f32 {
-    let needed = (center - target).length() + radius.max(0.0) + 0.35;
-    needed.clamp(MIN_DISTANCE, MAX_DISTANCE)
+    let offset = (center - target).length();
+    if offset.is_nan() || radius.is_nan() {
+        return MIN_DISTANCE;
+    }
+    let needed = offset + radius.max(0.0);
+    if !needed.is_finite() {
+        return MAX_DISTANCE;
+    }
+    let margin = (needed / 19.0 + 0.05).clamp(0.35, 1.15);
+    (needed + margin).clamp(MIN_DISTANCE, MAX_DISTANCE)
 }
 
 /// Projected length factor for a gizmo axis: the screen length of
@@ -816,6 +849,64 @@ mod tests {
             min_distance_outside(Vec3::ZERO, Vec3::ZERO, 10_000.0),
             MAX_DISTANCE
         );
+    }
+
+    #[test]
+    fn min_distance_margin_clears_near_plane_for_large_objects() {
+        // Radius 15: the old flat 0.35 margin sat inside the
+        // near plane (15.35/20 = 0.77), clipping the front
+        // faces at full zoom-in. The margin must clear it.
+        for radius in [3.0, 8.0, 15.0, 30.0, 55.0] {
+            let min = min_distance_outside(Vec3::ZERO, Vec3::ZERO, radius);
+            assert!(min > radius, "radius {radius}: min {min} inside sphere");
+            assert!(
+                min - radius > near_plane_for(min),
+                "radius {radius}: margin {} vs near {}",
+                min - radius,
+                near_plane_for(min)
+            );
+            let mut cam = OrbitCamera::starter();
+            cam.distance = MAX_DISTANCE;
+            cam.zoom_with_min(1000.0, min);
+            assert_eq!(cam.distance, min);
+            assert!((cam.eye() - cam.target).length() > radius);
+        }
+        // Offset center: target away from the sphere center,
+        // eye still stops outside the sphere.
+        let center = Vec3::new(4.0, 0.0, 1.0);
+        let min = min_distance_outside(Vec3::new(0.0, 0.0, 1.0), center, 2.0);
+        // needed 6.0, margin 6/19 + 0.05 (above the 0.35 floor).
+        assert!((min - (6.0 + 6.0 / 19.0 + 0.05)).abs() < 1e-6, "min {min}");
+        assert!(min - 6.0 > near_plane_for(min));
+        // Degenerate bounds never produce NaN.
+        assert_eq!(
+            min_distance_outside(Vec3::ZERO, Vec3::splat(f32::NAN), 2.0),
+            MIN_DISTANCE
+        );
+        assert_eq!(
+            min_distance_outside(Vec3::ZERO, Vec3::ZERO, f32::NAN),
+            MIN_DISTANCE
+        );
+        assert_eq!(
+            min_distance_outside(Vec3::ZERO, Vec3::ZERO, f32::INFINITY),
+            MAX_DISTANCE
+        );
+        assert_eq!(
+            min_distance_outside(Vec3::ZERO, Vec3::ZERO, -5.0),
+            MIN_DISTANCE
+        );
+        // A NaN minimum handed to zoom falls back to the floor,
+        // on both the instant and queued paths.
+        let mut cam = OrbitCamera::starter();
+        cam.zoom_with_min(1000.0, f32::NAN);
+        assert_eq!(cam.distance, MIN_DISTANCE);
+        let mut cam = OrbitCamera::starter();
+        let mut motion = CameraMotion::default();
+        motion.queue_zoom(&cam, 1.22, f32::NAN, (0.0, 0.0), 1.8);
+        for _ in 0..60 {
+            motion.step(&mut cam, 1.0 / 60.0, f32::NAN, 720.0);
+        }
+        assert!(cam.distance.is_finite() && cam.distance < 11.0);
     }
 
     #[test]

@@ -49,6 +49,18 @@ pub const MAX_GALLERY_THUMBNAIL_BYTES: usize = 256 * 1024;
 pub const MAX_GALLERY_PAYLOAD_BYTES: usize = 512 * 1024;
 pub const GALLERY_PAGE_LIMIT: usize = 20;
 
+/// Server session lifetime, mirroring `SESSION_TTL_SECONDS`
+/// in server/src/handler.js (30 days). The poll reply does
+/// not carry the expiry yet, so a fresh sign-in stamps
+/// `now + SESSION_TTL_SECONDS` locally: the server created
+/// the session moments earlier (inside the 10-minute login
+/// window), so the local stamp is never early, at most a
+/// few minutes late — and the launch `/api/me` check still
+/// catches a token the server has already dropped. If the
+/// server starts sending `expires_at`/`expires_in`, that
+/// wins over this mirror (see `parse_poll_at`).
+pub const SESSION_TTL_SECONDS: i64 = 30 * 24 * 60 * 60;
+
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Whole-request ceiling. Generous for a 1 MiB upload on a slow
 /// phone connection, short enough that "offline" surfaces.
@@ -85,6 +97,14 @@ impl User {
 pub struct Session {
     pub token: String,
     pub user: User,
+    /// Epoch seconds when the server stops accepting the
+    /// token, when known. `None` in session files written
+    /// before this field existed: those load normally and
+    /// the launch `/api/me` validation decides (a 401 there
+    /// is the expired/revoked signal), so an old file is
+    /// never declared expired on a guess.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 impl std::fmt::Debug for Session {
@@ -92,8 +112,19 @@ impl std::fmt::Debug for Session {
         f.debug_struct("Session")
             .field("token", &"<redacted>")
             .field("user", &self.user)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
+}
+
+/// Wall-clock epoch seconds for expiry checks. A clock set
+/// before 1970 yields 0, which can only make a session look
+/// younger, never falsely expired.
+pub fn now_epoch_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -357,6 +388,15 @@ enum PollOutcome {
 }
 
 fn parse_poll(status: u16, body: &str) -> Result<PollOutcome, CloudError> {
+    parse_poll_at(status, body, now_epoch_seconds())
+}
+
+/// `now` is injected so the expiry stamp is unit-testable.
+/// Expiry precedence: a server-sent `expires_at` (epoch
+/// seconds), then `expires_in` (seconds from now), then the
+/// local [`SESSION_TTL_SECONDS`] mirror — the current server
+/// sends neither field.
+fn parse_poll_at(status: u16, body: &str, now: i64) -> Result<PollOutcome, CloudError> {
     if status == 410 {
         return Err(CloudError::LoginExpired);
     }
@@ -370,14 +410,29 @@ fn parse_poll(status: u16, body: &str) -> Result<PollOutcome, CloudError> {
         token: Option<String>,
         #[serde(default)]
         user: Option<User>,
+        #[serde(default)]
+        expires_at: Option<i64>,
+        #[serde(default)]
+        expires_in: Option<i64>,
     }
     let raw: Raw = serde_json::from_str(body)
         .map_err(|_| bad_response("The server sent an unexpected sign-in reply."))?;
     match raw.status.as_str() {
         "pending" => Ok(PollOutcome::Pending),
         "ok" => match (raw.token, raw.user) {
-            (Some(token), Some(user)) if !token.is_empty() => {
-                Ok(PollOutcome::Done(Session { token, user }))
+            (Some(token), Some(user)) if !token.trim().is_empty() => {
+                let expires_at = match (raw.expires_at, raw.expires_in) {
+                    (Some(at), _) if at > 0 => at,
+                    (_, Some(seconds)) if seconds > 0 => {
+                        now.saturating_add(seconds.min(366 * 24 * 60 * 60))
+                    }
+                    _ => now.saturating_add(SESSION_TTL_SECONDS),
+                };
+                Ok(PollOutcome::Done(Session {
+                    token,
+                    user,
+                    expires_at: Some(expires_at),
+                }))
             }
             _ => Err(bad_response("The server sent an unexpected sign-in reply.")),
         },
@@ -1201,41 +1256,152 @@ pub fn session_path(data_dir: &Path) -> PathBuf {
     data_dir.join("session.json")
 }
 
-pub fn load_session(path: &Path) -> Option<Session> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let session: Session = serde_json::from_str(&text).ok()?;
-    if session.token.is_empty() {
-        return None;
+/// Why a launch did or did not restore a sign-in. The old
+/// `Option` load collapsed every failure into silent guest
+/// mode, so "session lost" had no explainable cause: a
+/// wiped app-data directory (reinstall, signing-key change,
+/// clear-data), a damaged file, and a genuinely expired
+/// token all looked identical. The UI matches on this and
+/// shows [`SessionLoad::status_message`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionLoad {
+    /// Usable saved session. Still validate with `/api/me`:
+    /// the server may have revoked it, and files written
+    /// before `expires_at` existed carry no local expiry.
+    Loaded(Session),
+    /// No `session.json` at all: first launch, signed out,
+    /// or app data was wiped (uninstall/reinstall, signing
+    /// change forcing a reinstall, clear-data). The file
+    /// lives in private internal storage, so nothing outside
+    /// the app can preserve it across those.
+    Missing,
+    /// The file exists but is not a usable session (bad
+    /// JSON, empty token). The token, if any, is not handed
+    /// out; the UI should clear the file and ask to sign in.
+    Corrupt,
+    /// The file exists but could not be read (I/O error
+    /// other than not-found). Distinct from `Corrupt`: the
+    /// contents were never seen, so do not claim damage.
+    Unreadable,
+    /// A well-formed session whose known expiry has passed.
+    /// The dead token is deliberately not returned, so it
+    /// cannot be sent anywhere; the username is kept only
+    /// so the UI can say whose session expired. The UI
+    /// should clear the file.
+    Expired { username: String },
+}
+
+impl SessionLoad {
+    /// Plain-language status for the account panel, or
+    /// `None` when a session loaded. `Missing` also fires
+    /// on a genuine first launch, so the UI may keep that
+    /// one in the account panel instead of a launch toast.
+    pub fn status_message(&self) -> Option<String> {
+        match self {
+            SessionLoad::Loaded(_) => None,
+            SessionLoad::Missing => Some(
+                "No saved session on this device — sign in to sync. \
+                 Reinstalling or changing the app signing key wipes \
+                 app data, including the saved sign-in."
+                    .to_string(),
+            ),
+            SessionLoad::Corrupt => Some(
+                "Saved session was damaged and could not be read — \
+                 sign in again. Local projects still work."
+                    .to_string(),
+            ),
+            SessionLoad::Unreadable => Some(
+                "Saved session could not be read — sign in again. \
+                 Local projects still work."
+                    .to_string(),
+            ),
+            SessionLoad::Expired { username } => Some(format!(
+                "Session expired for {username} — sign in again. \
+                 Local projects still work."
+            )),
+        }
     }
-    Some(session)
+}
+
+pub fn load_session_detailed(path: &Path) -> SessionLoad {
+    load_session_detailed_at(path, now_epoch_seconds())
+}
+
+/// `now` is injected so expiry is unit-testable without
+/// waiting 30 days or touching the system clock.
+pub fn load_session_detailed_at(path: &Path, now: i64) -> SessionLoad {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return SessionLoad::Missing;
+        }
+        Err(_) => return SessionLoad::Unreadable,
+    };
+    let session: Session = match serde_json::from_str(&text) {
+        Ok(session) => session,
+        Err(_) => return SessionLoad::Corrupt,
+    };
+    if session.token.trim().is_empty() || session.user.username.trim().is_empty() {
+        return SessionLoad::Corrupt;
+    }
+    if session
+        .expires_at
+        .is_some_and(|expires_at| expires_at <= now)
+    {
+        return SessionLoad::Expired {
+            username: session.user.username,
+        };
+    }
+    SessionLoad::Loaded(session)
 }
 
 /// Atomic write (temp file + rename, same pattern as project
 /// saves) so a crash mid-write cannot leave a half token. On
-/// Unix/Android the file is owner-only (0600).
+/// Unix/Android the temp file is created owner-only (0600)
+/// from the first byte — never created wide and narrowed
+/// after — and a stale temp from a crashed save is removed
+/// first so `create_new` cannot fail on it forever. The
+/// parent directory is fsynced after the rename (best
+/// effort) so the rename itself survives power loss; without
+/// it a crash could resurrect the previous file or none.
 pub fn save_session(path: &Path, session: &Session) -> Result<(), String> {
     use std::io::Write;
+    if session.token.trim().is_empty() {
+        return Err("Could not save the sign-in session.".to_string());
+    }
     let text = serde_json::to_string(session)
         .map_err(|_| "Could not save the sign-in session.".to_string())?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| format!("Could not save the sign-in session: {error}"))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Could not save the sign-in session: {error}"))?;
+        }
     }
     let tmp = path.with_file_name(format!(
         "{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
     let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
+        let mut file = options.open(&tmp)?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&tmp, path)
+        std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -1969,7 +2135,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ainforge-cloud-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = session_path(&dir);
-        assert_eq!(load_session(&path), None);
+        assert!(!matches!(
+            load_session_detailed(&path),
+            SessionLoad::Loaded(_)
+        ));
 
         let session = Session {
             token: "secret-token".to_string(),
@@ -1981,20 +2150,167 @@ mod tests {
                 // before any network check finishes.
                 avatar: Some("abc123".to_string()),
             },
+            expires_at: Some(now_epoch_seconds() + SESSION_TTL_SECONDS),
         };
         save_session(&path, &session).unwrap();
-        assert_eq!(load_session(&path), Some(session.clone()));
+        assert_eq!(
+            load_session_detailed(&path),
+            SessionLoad::Loaded(session.clone())
+        );
         // No temp file left behind, token never in Debug output.
         assert!(!dir.join("session.json.tmp").exists());
         assert!(!format!("{session:?}").contains("secret-token"));
 
         // Damaged file reads as signed out, never a panic.
         std::fs::write(&path, "{oops").unwrap();
-        assert_eq!(load_session(&path), None);
+        assert!(!matches!(
+            load_session_detailed(&path),
+            SessionLoad::Loaded(_)
+        ));
 
         save_session(&path, &session).unwrap();
         clear_session(&path);
-        assert_eq!(load_session(&path), None);
+        assert!(!matches!(
+            load_session_detailed(&path),
+            SessionLoad::Loaded(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_session(expires_at: Option<i64>) -> Session {
+        Session {
+            token: "secret-token".to_string(),
+            user: User {
+                id: "42".to_string(),
+                username: "kaizen".to_string(),
+                avatar: None,
+            },
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn session_load_distinguishes_missing_corrupt_and_expired() {
+        let dir =
+            std::env::temp_dir().join(format!("ainforge-cloud-load-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = session_path(&dir);
+        let now = 1_800_000_000;
+
+        // Missing: no file (first launch / wiped app data).
+        assert_eq!(load_session_detailed_at(&path, now), SessionLoad::Missing);
+        assert!(SessionLoad::Missing
+            .status_message()
+            .unwrap()
+            .contains("No saved session"));
+
+        // Corrupt: bad JSON, and well-formed JSON with no
+        // usable token. Neither hands a token out.
+        std::fs::write(&path, "{oops").unwrap();
+        assert_eq!(load_session_detailed_at(&path, now), SessionLoad::Corrupt);
+        std::fs::write(
+            &path,
+            r#"{"token":"","user":{"id":"42","username":"kaizen"}}"#,
+        )
+        .unwrap();
+        assert_eq!(load_session_detailed_at(&path, now), SessionLoad::Corrupt);
+        assert!(SessionLoad::Corrupt
+            .status_message()
+            .unwrap()
+            .contains("damaged"));
+
+        // Unreadable: the path is a directory, contents unseen.
+        assert_eq!(load_session_detailed_at(&dir, now), SessionLoad::Unreadable);
+
+        // Expired: known expiry at/before now. The dead token
+        // is not returned; the username is, for the message.
+        save_session(&path, &test_session(Some(now - 1))).unwrap();
+        assert_eq!(
+            load_session_detailed_at(&path, now),
+            SessionLoad::Expired {
+                username: "kaizen".to_string()
+            }
+        );
+        assert!(SessionLoad::Expired {
+            username: "kaizen".to_string()
+        }
+        .status_message()
+        .unwrap()
+        .contains("Session expired for kaizen"));
+
+        // Not yet expired loads, with no status message.
+        let live = test_session(Some(now + 60));
+        save_session(&path, &live).unwrap();
+        assert_eq!(
+            load_session_detailed_at(&path, now),
+            SessionLoad::Loaded(live.clone())
+        );
+        assert_eq!(SessionLoad::Loaded(live).status_message(), None);
+
+        // Legacy file without expires_at loads at any `now`:
+        // expiry is unknown, /api/me decides, never a guess.
+        std::fs::write(
+            &path,
+            r#"{"token":"tok","user":{"id":"42","username":"kaizen","avatar":null}}"#,
+        )
+        .unwrap();
+        match load_session_detailed_at(&path, now + 10 * SESSION_TTL_SECONDS) {
+            SessionLoad::Loaded(session) => assert_eq!(session.expires_at, None),
+            other => panic!("legacy session should load, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_save_is_owner_only_and_replaces_stale_tmp() {
+        let dir =
+            std::env::temp_dir().join(format!("ainforge-cloud-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = session_path(&dir);
+        // A stale temp from a crashed save must not block or
+        // leak into the next save.
+        std::fs::write(dir.join("session.json.tmp"), "stale").unwrap();
+        save_session(&path, &test_session(None)).unwrap();
+        assert!(!dir.join("session.json.tmp").exists());
+        assert!(matches!(
+            load_session_detailed(&path),
+            SessionLoad::Loaded(_)
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "session file mode {mode:o}");
+        }
+        // An empty token is never persisted.
+        let mut empty = test_session(None);
+        empty.token = "  ".to_string();
+        assert!(save_session(&path, &empty).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_stamps_session_expiry() {
+        let now = 1_800_000_000;
+        let done = |body: &str| match parse_poll_at(200, body, now).unwrap() {
+            PollOutcome::Done(session) => session,
+            PollOutcome::Pending => panic!("expected Done"),
+        };
+        // Current server shape (no expiry fields): local
+        // 30-day mirror stamp.
+        let session =
+            done(r#"{"status":"ok","token":"tok","user":{"id":"42","username":"kaizen"}}"#);
+        assert_eq!(session.expires_at, Some(now + SESSION_TTL_SECONDS));
+        // Server-sent expiry wins when it exists.
+        let session = done(
+            r#"{"status":"ok","token":"tok","expires_at":1900000000,"user":{"id":"42","username":"kaizen"}}"#,
+        );
+        assert_eq!(session.expires_at, Some(1_900_000_000));
+        let session = done(
+            r#"{"status":"ok","token":"tok","expires_in":3600,"user":{"id":"42","username":"kaizen"}}"#,
+        );
+        assert_eq!(session.expires_at, Some(now + 3600));
     }
 }

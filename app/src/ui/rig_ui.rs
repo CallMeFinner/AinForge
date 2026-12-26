@@ -685,7 +685,7 @@ fn vec3_row(ui: &mut egui::Ui, label: &str, value: &mut Vec3, speed: f32) -> boo
     ui.horizontal(|ui| {
         ui.add_sized(
             [44.0, 48.0],
-            egui::Label::new(egui::RichText::new(label).size(13.0).color(MUTED)),
+            egui::Label::new(egui::RichText::new(label).size(14.0).color(MUTED)),
         );
         for component in [&mut value.x, &mut value.y, &mut value.z] {
             let response = ui.add_sized(
@@ -712,6 +712,7 @@ pub fn rig_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             None
         };
         egui::ScrollArea::vertical()
+            .max_height(ui.available_height())
             .auto_shrink([false, false])
             .scroll_source(egui::scroll_area::ScrollSource::ALL)
             .show(ui, |ui| {
@@ -745,30 +746,49 @@ pub fn rig_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 }
                 ui.add_space(10.0);
 
+                if editor.rig_submode == RigSubMode::Pose
+                    && editor.selected_armature().is_none()
+                    && editor.scene.objects().iter().all(|o| o.armature.is_none())
+                {
+                    ui.label(
+                        egui::RichText::new("Add Armature first, then pose its bones.")
+                            .size(15.0)
+                            .strong()
+                            .color(ORANGE),
+                    );
+                    ui.add_space(6.0);
+                    if button(ui, "Add Armature first", 196.0, true, true).clicked() {
+                        editor.add_armature_action();
+                        return;
+                    }
+                    ui.add_space(10.0);
+                }
                 if let Some(armature_id) = editor.selected_armature() {
-                    armature_section(ui, editor, armature_id, &frame_before);
+                    egui::CollapsingHeader::new("Bones / Pose")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            armature_section(ui, editor, armature_id, &frame_before)
+                        });
                 } else if let Some(mesh) = editor.selected_mesh() {
-                    mesh_section(ui, editor, mesh, &frame_before);
+                    egui::CollapsingHeader::new("Weights / Shape Keys")
+                        .default_open(true)
+                        .show(ui, |ui| mesh_section(ui, editor, mesh, &frame_before));
                 } else {
                     ui.label(
                         egui::RichText::new(
                             "Select an armature to edit bones, or a mesh to bind it, \
                              assign weights, and add shape keys.",
                         )
-                        .size(13.0)
+                        .size(14.0)
                         .color(MUTED),
                     );
                 }
                 ui.add_space(10.0);
                 ui.label(
                     egui::RichText::new(format!(
-                        "Caps: {MAX_BONES} bones/armature · {MAX_SHAPE_KEYS} shape keys · \
-                         4 bones/vertex · {MAX_DEFORM_VERTICES} deform verts. \
-                         Shape sliders run 0–1. GLB carries skin + morphs; \
-                         with active modifiers GLB bakes the deformed shape; \
-                         OBJ bakes; Roblox keeps the Part placeholder."
+                        "Caps: {MAX_BONES} bones · {MAX_SHAPE_KEYS} shape keys. GLB carries skin + morphs."
                     ))
-                    .size(12.0)
+                    .size(14.0)
                     .color(MUTED),
                 );
             });
@@ -956,7 +976,7 @@ fn armature_section(
                 "Moving a bone does not drag its children (no connected flag). \
                  Rebinding a mesh recaptures the bind pose.",
             )
-            .size(12.0)
+            .size(14.0)
             .color(MUTED),
         );
     } else {
@@ -1064,7 +1084,7 @@ fn mesh_section(
     if armatures.is_empty() {
         ui.label(
             egui::RichText::new("No armature yet — Add Armature above, pose its bones, then bind.")
-                .size(13.0)
+                .size(14.0)
                 .color(MUTED),
         );
     }
@@ -1106,7 +1126,7 @@ fn mesh_section(
                 "{vertex_count} verts is past the {MAX_DEFORM_VERTICES} deform cap — \
                  shape/skin preview is skipped on this mesh."
             ))
-            .size(12.5)
+            .size(14.0)
             .color(ORANGE),
         );
         ui.add_space(6.0);
@@ -1118,7 +1138,7 @@ fn mesh_section(
     if groups.is_empty() {
         ui.label(
             egui::RichText::new("Bind to an armature to create one group per bone.")
-                .size(13.0)
+                .size(14.0)
                 .color(MUTED),
         );
     }
@@ -1142,7 +1162,7 @@ fn mesh_section(
     ui.horizontal(|ui| {
         ui.add_sized(
             [64.0, 48.0],
-            egui::Label::new(egui::RichText::new("Weight").size(13.0).color(MUTED)),
+            egui::Label::new(egui::RichText::new("Weight").size(14.0).color(MUTED)),
         );
         ui.add_sized(
             [88.0, 48.0],
@@ -1150,7 +1170,7 @@ fn mesh_section(
         );
         ui.label(
             egui::RichText::new(format!("{:.2}", editor.weight_value))
-                .size(13.5)
+                .size(14.0)
                 .color(TEXT),
         );
     });
@@ -1207,7 +1227,7 @@ fn mesh_section(
              exact vertices. Unweighted verts stay put in the viewport and follow \
              joint 0 in GLB.",
         )
-        .size(12.0)
+        .size(14.0)
         .color(MUTED),
     );
 
@@ -1274,7 +1294,7 @@ fn mesh_section(
     ui.horizontal(|ui| {
         ui.add_sized(
             [64.0, 48.0],
-            egui::Label::new(egui::RichText::new("Value").size(13.0).color(MUTED)),
+            egui::Label::new(egui::RichText::new("Value").size(14.0).color(MUTED)),
         );
         let response = ui.add_sized(
             [88.0, 48.0],
@@ -1282,7 +1302,7 @@ fn mesh_section(
         );
         ui.label(
             egui::RichText::new(format!("{value:.2}"))
-                .size(13.5)
+                .size(14.0)
                 .color(TEXT),
         );
         if response.changed() {
@@ -1390,7 +1410,7 @@ fn mesh_section(
                 "Modifiers evaluate after shape + skin. GLB bakes the deformed \
                  result while modifiers are active (no skin/morph then).",
             )
-            .size(12.0)
+            .size(14.0)
             .color(MUTED),
         );
     }
