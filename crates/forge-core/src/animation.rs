@@ -597,14 +597,26 @@ impl Animation {
     /// The interpolation of the first key at `frame`, for the
     /// timeline toggle to show what is already there.
     pub fn interpolation_at(&self, object: ObjectId, frame: i32) -> Option<Interpolation> {
-        let track = self.track(object)?;
-        Channel::ALL.iter().find_map(|channel| {
-            track
-                .channel(*channel)
+        let transform = self.track(object).into_iter().flat_map(|track| {
+            Channel::ALL
                 .iter()
-                .find(|key| key.frame == frame)
-                .map(|key| key.interpolation)
-        })
+                .flat_map(|channel| track.channel(*channel).iter())
+        });
+        let bones = self
+            .bone_tracks
+            .iter()
+            .filter(|track| track.armature == object)
+            .flat_map(|track| track.rotation.iter());
+        let shapes = self
+            .shape_tracks
+            .iter()
+            .filter(|track| track.object == object)
+            .flat_map(|track| track.values.iter());
+        transform
+            .chain(bones)
+            .chain(shapes)
+            .find(|key| key.frame == frame)
+            .map(|key| key.interpolation)
     }
 
     /// Ascending key frames of one dope-sheet row.
@@ -1076,6 +1088,26 @@ mod tests {
         assert_eq!(animation.rig_key_frames(armature), vec![1, 13]);
         assert_eq!(animation.delete_bone_keys_at(armature, 1), 1);
         assert!(animation.validate(|_| true).is_ok());
+    }
+
+    #[test]
+    fn easing_is_read_from_shape_only_keys() {
+        let mut animation = Animation::default();
+        let id = ObjectId(0);
+        animation.shape_tracks.push(ShapeTrack {
+            object: id,
+            key_name: "Smile".to_string(),
+            values: vec![Keyframe {
+                frame: 4,
+                value: Vec3::ONE,
+                interpolation: Interpolation::EaseIn,
+            }],
+        });
+        assert_eq!(
+            animation.interpolation_at(id, 4),
+            Some(Interpolation::EaseIn)
+        );
+        assert_eq!(animation.interpolation_at(id, 5), None);
     }
 
     #[test]

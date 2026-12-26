@@ -135,6 +135,16 @@ fn vs_main(in: VertexIn) -> VertexOut {
         // stay occluded.
         clip.z = max(clip.z - 0.002 * clip.w, 0.0);
     }
+    if (u.light.w > 6.5) {
+        // Silhouette mask (7) at depth 0; shifted copies (8)
+        // a hair behind it, offset in screen space by light.xz.
+        var depth = 0.0;
+        if (u.light.w > 7.5) {
+            clip = vec4<f32>(clip.xy + u.light.xz * clip.w, clip.zw);
+            depth = 0.000001;
+        }
+        clip.z = depth * clip.w;
+    }
     out.clip = clip;
     out.world = world;
     out.local = in.position.xy;
@@ -403,6 +413,9 @@ fn shade_ground(in: VertexOut, front: bool) -> vec4<f32> {
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let mode = u.light.w;
+    if (mode > 6.5) {
+        return u.tint;
+    }
     if (mode > 5.5) {
         // Weight overlay: vertex color with a cheap hemisphere
         // term so the form still reads under the ramp.

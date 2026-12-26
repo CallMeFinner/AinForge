@@ -67,13 +67,18 @@ impl Editor {
             return;
         }
         self.commit_pending_edits();
+        let mut moved = 0;
         self.mutate("Move key", |scene| {
-            scene
+            moved = scene
                 .animation
                 .transfer_keys(id, ROWS[row].1, from, to, false);
         });
         self.go_to_frame(to);
-        self.status = format!("Moved key {from} → {to}");
+        self.status = if moved > 0 {
+            format!("Moved key {from} → {to}")
+        } else {
+            "No key was moved".to_string()
+        };
     }
 
     fn copy_keys(&mut self) {
@@ -109,10 +114,15 @@ impl Editor {
             self.status = "Move to another frame, then Paste".to_string();
         } else {
             self.commit_pending_edits();
+            let mut pasted = 0;
             self.mutate("Paste key", |scene| {
-                scene.animation.transfer_keys(id, group, from, to, true);
+                pasted = scene.animation.transfer_keys(id, group, from, to, true);
             });
-            self.status = format!("Pasted key {from} → {to}");
+            self.status = if pasted > 0 {
+                format!("Pasted key {from} → {to}")
+            } else {
+                "Key limit reached — nothing pasted".to_string()
+            };
         }
     }
 

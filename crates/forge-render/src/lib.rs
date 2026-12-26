@@ -112,6 +112,9 @@ pub struct DrawObject {
     /// thousands of true edges over the clay surface — the
     /// app turns this off there unless its Wire toggle is on.
     pub outline: bool,
+    /// Draw the true edge net in orange (the sculpt Wire
+    /// toggle). The outline alone is only the silhouette.
+    pub show_edges: bool,
     pub mesh: Option<DynamicMesh>,
     pub local_center: Vec3,
     pub half_extents: Vec3,
@@ -335,6 +338,20 @@ struct LightsUniform {
 /// so that skip is only reachable from a hand-edited or older
 /// project file with more objects than the cap.
 const SLOT: u64 = 256;
+/// Forge orange (#FF8A3D) in linear space, for the sRGB target.
+const OUTLINE_COLOR: [f32; 4] = [1.0, 0.254, 0.047, 1.0];
+/// Screen directions the mesh is shifted in to form its outline.
+const SILHOUETTE_SHIFTS: [(f32, f32); 8] = [
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (0.707, 0.707),
+    (-0.707, 0.707),
+    (0.707, -0.707),
+    (-0.707, -0.707),
+];
+const SILHOUETTE_SLOTS: u32 = SILHOUETTE_SHIFTS.len() as u32 + 1;
 const MAX_SLOTS: usize = 4096;
 
 /// Most meshes that can draw in one frame: every slot except
@@ -491,6 +508,7 @@ struct PipelineSpec<'a> {
     cull_back_faces: bool,
     depth_write: bool,
     depth_compare: wgpu::CompareFunction,
+    color_write: wgpu::ColorWrites,
     label: &'a str,
 }
 
@@ -507,6 +525,7 @@ fn build_pipeline(
         depth_write,
         depth_compare,
         label,
+        color_write,
     } = spec;
     let vertex_layout = Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -532,7 +551,7 @@ fn build_pipeline(
             targets: &[Some(wgpu::ColorTargetState {
                 format: surface_format,
                 blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                write_mask: wgpu::ColorWrites::ALL,
+                write_mask: color_write,
             })],
         }),
         primitive: wgpu::PrimitiveState {
@@ -613,7 +632,9 @@ struct Assignment {
     /// Wireframe-shading slot (solid uses `groups`).
     object: u32,
     groups: Vec<GroupDraw>,
-    outline: u32,
+    /// First of [`SILHOUETTE_SLOTS`] slots: mask, then shifts.
+    silhouette: u32,
+    edge_net: u32,
     shadow: u32,
     /// Edit-mode true-edge wireframe over the solid.
     wire: u32,
@@ -665,6 +686,9 @@ pub struct Renderer {
     /// but never writes depth, and the shader pulls it a hair
     /// toward the camera so it cannot z-fight the solid face.
     outline_pipeline: wgpu::RenderPipeline,
+    silhouette_mask_pipeline: wgpu::RenderPipeline,
+    silhouette_pipeline: wgpu::RenderPipeline,
+    silhouette_line_pipeline: wgpu::RenderPipeline,
     /// Blob contact shadow: alpha-blended, depth-tested, never
     /// writes depth (it is a stain on the floor, not geometry).
     shadow_pipeline: wgpu::RenderPipeline,
@@ -997,6 +1021,27 @@ impl Renderer {
                     cull_back_faces,
                     depth_write,
                     depth_compare,
+                    color_write: wgpu::ColorWrites::ALL,
+                    label,
+                },
+            )
+        };
+        // Silhouette outline, no stencil needed: the mask pass
+        // stamps depth 0 over the object (no color), then the
+        // shifted copies draw just behind depth 0, so they land
+        // everywhere except on the object itself.
+        let silhouette = |topology, color_write, depth_write, depth_compare, label| {
+            build_pipeline(
+                device,
+                &pipeline_layout,
+                &shader,
+                surface_format,
+                PipelineSpec {
+                    topology,
+                    cull_back_faces: false,
+                    depth_write,
+                    depth_compare,
+                    color_write,
                     label,
                 },
             )
@@ -1089,6 +1134,30 @@ impl Renderer {
                 false,
                 wgpu::CompareFunction::LessEqual,
                 "ainforge selection outline",
+            ),
+            silhouette_mask_pipeline: silhouette(
+                wgpu::PrimitiveTopology::TriangleList,
+                wgpu::ColorWrites::empty(),
+                true,
+                wgpu::CompareFunction::Always,
+                "ainforge silhouette mask",
+            ),
+            // Depth write on: overlapping copies blend once.
+            silhouette_pipeline: silhouette(
+                wgpu::PrimitiveTopology::TriangleList,
+                wgpu::ColorWrites::ALL,
+                true,
+                wgpu::CompareFunction::Less,
+                "ainforge silhouette",
+            ),
+            // Feature edges, shifted too: keeps a flat mesh seen
+            // edge-on (zero triangle area) outlined.
+            silhouette_line_pipeline: silhouette(
+                wgpu::PrimitiveTopology::LineList,
+                wgpu::ColorWrites::ALL,
+                true,
+                wgpu::CompareFunction::Less,
+                "ainforge silhouette edges",
             ),
             shadow_pipeline: make_pipeline(
                 wgpu::PrimitiveTopology::TriangleList,
@@ -1363,6 +1432,7 @@ impl Renderer {
                                 cull_back_faces: true,
                                 depth_write: true,
                                 depth_compare: wgpu::CompareFunction::Less,
+                                color_write: wgpu::ColorWrites::ALL,
                                 label: "node solid",
                             },
                         ),
@@ -1376,6 +1446,7 @@ impl Renderer {
                                 cull_back_faces: false,
                                 depth_write: true,
                                 depth_compare: wgpu::CompareFunction::Less,
+                                color_write: wgpu::ColorWrites::ALL,
                                 label: "node solid double-sided",
                             },
                         ),
@@ -1389,6 +1460,7 @@ impl Renderer {
                                 cull_back_faces: true,
                                 depth_write: false,
                                 depth_compare: wgpu::CompareFunction::LessEqual,
+                                color_write: wgpu::ColorWrites::ALL,
                                 label: "node transparent",
                             },
                         ),
@@ -1402,6 +1474,7 @@ impl Renderer {
                                 cull_back_faces: false,
                                 depth_write: false,
                                 depth_compare: wgpu::CompareFunction::LessEqual,
+                                color_write: wgpu::ColorWrites::ALL,
                                 label: "node transparent double-sided",
                             },
                         ),
@@ -1685,7 +1758,8 @@ impl Renderer {
             groups.clear();
             let mut assignment = Assignment {
                 object: u32::MAX,
-                outline: u32::MAX,
+                silhouette: u32::MAX,
+                edge_net: u32::MAX,
                 shadow: u32::MAX,
                 wire: u32::MAX,
                 faces: u32::MAX,
@@ -1767,20 +1841,48 @@ impl Renderer {
                 );
             }
 
-            // Outline is the feature edges at the exact model
-            // transform; mode 2 pulls the line toward the camera
-            // so visible edges stay solid (see shader.wgsl).
-            // Forge orange. In edit mode the overlay replaces
-            // the outline: the whole cage is already outlined.
+            // Selection outline: the exact on-screen silhouette
+            // of the drawn mesh, in Forge orange. In edit mode
+            // the overlay replaces it.
             if object.outline && object.overlay.is_none() {
-                assignment.outline = push_slot(
+                let orange = [1.0, 0.541, 0.239, 1.0];
+                let width = (viewport_height_px / 360.0).clamp(2.0, 4.0);
+                let px = [
+                    width * 2.0 / (viewport_height_px * aspect),
+                    width * 2.0 / viewport_height_px,
+                ];
+                let mask = push_slot(
                     &mut staging,
                     object.model,
-                    [1.0, 0.541, 0.239, 1.0],
-                    [0.0, 1.0, 0.0, 2.0],
+                    OUTLINE_COLOR,
+                    [0.0, 1.0, 0.0, 7.0],
                     0.0,
                     None,
                 );
+                let mut last = mask;
+                for (x, y) in SILHOUETTE_SHIFTS {
+                    last = push_slot(
+                        &mut staging,
+                        object.model,
+                        OUTLINE_COLOR,
+                        [x * px[0], 1.0, y * px[1], 8.0],
+                        0.0,
+                        None,
+                    );
+                }
+                if last != u32::MAX {
+                    assignment.silhouette = mask;
+                }
+                if object.show_edges {
+                    assignment.edge_net = push_slot(
+                        &mut staging,
+                        object.model,
+                        orange,
+                        [0.0, 1.0, 0.0, 2.0],
+                        0.0,
+                        None,
+                    );
+                }
             }
 
             // Blob contact shadow grounds the object even
@@ -2110,9 +2212,9 @@ impl Renderer {
         // Outlines and edit overlay on top.
         for (object, assignment) in scene.objects.iter().zip(&assignments) {
             let buffers = self.object_buffers(object);
-            if assignment.outline != u32::MAX {
+            if assignment.edge_net != u32::MAX {
                 pass.set_pipeline(&self.outline_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[assignment.outline * SLOT as u32]);
+                pass.set_bind_group(0, &self.bind_group, &[assignment.edge_net * SLOT as u32]);
                 pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
                 pass.draw(0..buffers.edge_vertex_count, 0..1);
             }
@@ -2154,6 +2256,44 @@ impl Renderer {
                     pass.set_bind_group(0, &self.bind_group, &[assignment.points * SLOT as u32]);
                     pass.set_vertex_buffer(0, overlay_buffers.point_vertices.slice(..));
                     pass.draw(0..overlay_buffers.point_vertex_count, 0..1);
+                }
+            }
+        }
+        // Silhouette last: its mask overwrites depth, so nothing
+        // that depends on scene depth may draw after it.
+        for (object, assignment) in scene.objects.iter().zip(&assignments) {
+            if assignment.silhouette == u32::MAX {
+                continue;
+            }
+            let buffers = self.object_buffers(object);
+            if buffers.index_count == 0 {
+                continue;
+            }
+            pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+            pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.set_pipeline(&self.silhouette_mask_pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[assignment.silhouette * SLOT as u32]);
+            pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+            // Heavy sculpt meshes: 4 cardinal shifts instead of
+            // 8, and no edge pass, so a selected 50k-vert mesh
+            // does not rasterize 17 copies per frame.
+            let shift_count = if buffers.index_count > 60_000 {
+                4
+            } else {
+                SILHOUETTE_SLOTS - 1
+            };
+            let shifted = assignment.silhouette + 1..assignment.silhouette + 1 + shift_count;
+            pass.set_pipeline(&self.silhouette_pipeline);
+            for slot in shifted.clone() {
+                pass.set_bind_group(0, &self.bind_group, &[slot * SLOT as u32]);
+                pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+            }
+            if buffers.edge_vertex_count <= 60_000 {
+                pass.set_pipeline(&self.silhouette_line_pipeline);
+                pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
+                for slot in shifted {
+                    pass.set_bind_group(0, &self.bind_group, &[slot * SLOT as u32]);
+                    pass.draw(0..buffers.edge_vertex_count, 0..1);
                 }
             }
         }
@@ -3143,6 +3283,7 @@ mod tests {
             model,
             selected: false,
             outline: false,
+            show_edges: false,
             mesh: None,
             local_center: Vec3::ZERO,
             half_extents: Vec3::ONE,

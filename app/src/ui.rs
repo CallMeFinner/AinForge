@@ -4201,6 +4201,7 @@ impl Editor {
                     model,
                     selected: self.scene.selected == Some(id),
                     outline: self.scene.selected == Some(id),
+                    show_edges: false,
                     mesh: None,
                     local_center: Vec3::ZERO,
                     half_extents: kind
@@ -4263,6 +4264,7 @@ impl Editor {
                 // overlay; Object keeps the feature outline.
                 outline: self.scene.selected == Some(id)
                     && !(cage && self.mode == Mode::Sculpt && !self.sculpt_wire),
+                show_edges: cage && self.mode == Mode::Sculpt && self.sculpt_wire,
                 mesh,
                 local_center,
                 half_extents,
@@ -4334,6 +4336,9 @@ impl Editor {
         scene.shadow_map_size = quality.shadow_map_size();
         for object in &mut scene.objects {
             object.selected = false;
+            // Editor highlights must not bake into the image.
+            object.outline = false;
+            object.show_edges = false;
             object.overlay = None;
             object.ghost = None;
         }
@@ -9235,9 +9240,12 @@ fn render_dialog(ctx: &egui::Context, editor: &mut Editor) {
     editor.floating_rects.push(response.response.rect);
 }
 
+/// How far in front of the eye the camera gizmo is drawn.
+const CAMERA_GIZMO_DEPTH: f32 = 1.2;
+
 /// Camera frustum gizmos: near/far rectangles and connectors
-/// from the real lens (far capped at 8 units so lines stay
-/// readable), orange when selected, name under the eye. The
+/// from the real lens (depth capped so it stays
+/// small), orange when selected, name under the eye. The
 /// camera being looked through does not draw its own frustum.
 fn draw_camera_frustums(ui: &egui::Ui, editor: &Editor) {
     if editor.mode != Mode::Object || !editor.show_frustum {
@@ -9258,7 +9266,7 @@ fn draw_camera_frustums(ui: &egui::Ui, editor: &Editor) {
             continue;
         };
         let world = editor.scene.world_matrix_at(object.id, frame);
-        let corners = settings.frustum_corners(world, aspect, settings.far.min(4.5));
+        let corners = settings.frustum_corners(world, aspect, settings.far.min(CAMERA_GIZMO_DEPTH));
         let selected = editor.scene.selected == Some(object.id);
         let color = if selected { ORANGE } else { MUTED };
         let stroke = Stroke::new(if selected { 1.6 } else { 1.1 }, color.gamma_multiply(0.75));
@@ -9287,7 +9295,7 @@ fn draw_camera_frustums(ui: &egui::Ui, editor: &Editor) {
             }
         }
         if let Some(eye) = editor.project_to_screen(world.transform_point3(Vec3::ZERO)) {
-            painter.circle_filled(eye, 4.0, color);
+            painter.circle_filled(eye, 3.0, color);
             painter.text(
                 eye + vec2(0.0, 24.0),
                 Align2::CENTER_CENTER,
@@ -12683,6 +12691,14 @@ mod tests {
         assert_eq!(editor.scene.animation.fps, 30);
         editor.undo();
         assert_eq!(editor.scene.animation.fps, 24);
+    }
+
+    #[test]
+    fn render_scene_has_no_selection_outline() {
+        let mut editor = Editor::new(None);
+        assert!(editor.scene.selected.is_some(), "starter cube selected");
+        let scene = editor.render_frame_scene(Quality::High);
+        assert!(scene.objects.iter().all(|o| !o.outline && !o.show_edges));
     }
 
     #[test]
