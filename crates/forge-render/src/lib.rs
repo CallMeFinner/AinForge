@@ -24,14 +24,15 @@
 //! [`Renderer::prepare`] (uniforms, textures, shadow passes into
 //! the encoder), then [`Renderer::draw`] inside the main pass.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use forge_core::mesh::{primitive_mesh, wireframe_edges, MeshData};
 use forge_core::{
-    encode_png, world_aabb_from_model, LightKind, Material, MaterialId, TextureData, ViewCamera,
+    encode_png, world_aabb_from_model, LightKind, Material, MaterialId, NodeGraph, NodeKind,
+    TextureData, ViewCamera,
 };
 use glam::{Mat4, Vec2, Vec3};
 
@@ -101,7 +102,9 @@ pub struct EditOverlay {
 /// objects, the evaluated mesh bounds for edited ones.
 #[derive(Clone, Debug)]
 pub struct DrawObject {
-    pub kind: PrimitiveKind,
+    /// Primitive kind for meshes; `None` for curve/text,
+    /// which always carry a dynamic evaluated mesh.
+    pub kind: Option<PrimitiveKind>,
     pub model: Mat4,
     pub selected: bool,
     pub mesh: Option<DynamicMesh>,
@@ -132,6 +135,10 @@ pub struct RenderMaterial {
     pub emissive: [f32; 3],
     pub emissive_strength: f32,
     pub texture: Option<Arc<TextureData>>,
+    /// Material node graph (Phase 6); `None` shades flat.
+    /// Behind an `Arc` so cloning the library into a frame
+    /// stays cheap.
+    pub node_graph: Option<Arc<NodeGraph>>,
 }
 
 impl From<&Material> for RenderMaterial {
@@ -144,6 +151,7 @@ impl From<&Material> for RenderMaterial {
             emissive: material.emissive,
             emissive_strength: material.emissive_strength,
             texture: material.texture.clone(),
+            node_graph: material.node_graph.clone().map(Arc::new),
         }
     }
 }
@@ -159,11 +167,25 @@ impl RenderMaterial {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 1.0,
             texture: None,
+            node_graph: None,
         }
     }
 
     fn is_transparent(&self) -> bool {
-        self.base_color[3] < 0.999
+        if self.base_color[3] < 0.999 {
+            return true;
+        }
+        // Same UV sampling rule as forge-core Material.
+        match &self.node_graph {
+            Some(graph) => [[0.5, 0.5], [0.25, 0.25], [0.75, 0.75], [0.25, 0.75]]
+                .iter()
+                .any(|uv| {
+                    graph
+                        .evaluate_cpu(*uv, 1.0)
+                        .is_ok_and(|sample| sample.alpha < 0.999)
+                }),
+            None => false,
+        }
     }
 }
 
@@ -327,6 +349,209 @@ pub const MAX_RENDERABLE_OBJECTS: usize = MAX_SLOTS - 64;
 const FACE_COLOR: [f32; 3] = [0.60, 0.62, 0.65];
 const EDGE_COLOR: [f32; 3] = [0.62, 0.64, 0.67];
 
+/// Flat-material stub spliced into the shader when a material
+/// has no node graph: the pre-Phase-6 shading values, so flat
+/// materials render exactly as before.
+const FLAT_NODE_WGSL: &str = "\
+struct NodeMaterial {\n    \
+    base_color: vec4<f32>,\n    \
+    metallic: f32,\n    \
+    roughness: f32,\n    \
+    emissive: vec3<f32>,\n    \
+    alpha: f32,\n    \
+    bump: f32,\n\
+}\n\
+fn ainforge_node_material(\n    \
+    uv: vec2<f32>,\n    \
+    view_dot: f32,\n    \
+    tex_color: vec4<f32>,\n\
+) -> NodeMaterial {\n    \
+    var m: NodeMaterial;\n    \
+    let base = u.material * tex_color;\n    \
+    m.base_color = base;\n    \
+    m.metallic = u.material_params.x;\n    \
+    m.roughness = u.material_params.y;\n    \
+    m.emissive = u.emissive.rgb * u.material_params.z;\n    \
+    m.alpha = base.a;\n    \
+    m.bump = 0.0;\n    \
+    return m;\n\
+}\n";
+
+const NODE_GRAPH_MARKER: &str = "// __AINFORGE_NODE_GRAPH__";
+
+/// Full viewport shader source for one material: the base
+/// shader with the flat stub (`None`) or the graph's
+/// generated WGSL spliced at the marker. Validated with Naga
+/// so a bad graph is a clean error here, never a driver
+/// validation failure mid-frame.
+pub fn node_shader_source(graph: Option<&NodeGraph>) -> Result<String, String> {
+    let snippet = match graph {
+        Some(graph) => graph.to_wgsl()?,
+        None => FLAT_NODE_WGSL.to_string(),
+    };
+    let source = include_str!("shader.wgsl").replace(NODE_GRAPH_MARKER, &snippet);
+    let module = naga::front::wgsl::parse_str(&source)
+        .map_err(|error| format!("node shader does not parse: {error}"))?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|error| format!("node shader does not validate: {error}"))?;
+    Ok(source)
+}
+
+/// Stable hash of everything in a graph that changes its
+/// WGSL: node ids, kinds and parameters, and connections.
+/// Canvas positions and names are layout only and excluded,
+/// so dragging a node never recompiles a pipeline.
+pub fn node_graph_hash(graph: &NodeGraph) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for node in &graph.nodes {
+        node.id.0.hash(&mut hasher);
+        match node.kind {
+            NodeKind::Output => 0u8.hash(&mut hasher),
+            NodeKind::Color { rgba } => {
+                1u8.hash(&mut hasher);
+                rgba.map(f32::to_bits).hash(&mut hasher);
+            }
+            NodeKind::Value { value } => {
+                2u8.hash(&mut hasher);
+                value.to_bits().hash(&mut hasher);
+            }
+            NodeKind::MixColor { factor } => {
+                3u8.hash(&mut hasher);
+                factor.to_bits().hash(&mut hasher);
+            }
+            NodeKind::Noise { scale, detail } => {
+                4u8.hash(&mut hasher);
+                scale.to_bits().hash(&mut hasher);
+                detail.to_bits().hash(&mut hasher);
+            }
+            NodeKind::Gradient => 5u8.hash(&mut hasher),
+            NodeKind::Checker {
+                scale,
+                color_a,
+                color_b,
+            } => {
+                6u8.hash(&mut hasher);
+                scale.to_bits().hash(&mut hasher);
+                color_a.map(f32::to_bits).hash(&mut hasher);
+                color_b.map(f32::to_bits).hash(&mut hasher);
+            }
+            NodeKind::ImageTexture => 7u8.hash(&mut hasher),
+            NodeKind::Bump { strength } => {
+                8u8.hash(&mut hasher);
+                strength.to_bits().hash(&mut hasher);
+            }
+            NodeKind::Math { op } => {
+                9u8.hash(&mut hasher);
+                op.label().hash(&mut hasher);
+            }
+            NodeKind::Fresnel { power } => {
+                10u8.hash(&mut hasher);
+                power.to_bits().hash(&mut hasher);
+            }
+        }
+    }
+    for connection in &graph.connections {
+        connection.from_node.0.hash(&mut hasher);
+        connection.from_socket.hash(&mut hasher);
+        connection.to_node.0.hash(&mut hasher);
+        connection.to_socket.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Most distinct node-graph pipeline sets kept. Each set is
+/// four pipelines (solid/transparent x culled/double-sided);
+/// past the cap the least recently used set that is not in
+/// the current frame is evicted, and a frame with more
+/// distinct graphs than the cap draws the extras flat (with a
+/// status message) instead of thrashing compiles.
+pub const MAX_NODE_PIPELINE_SETS: usize = 16;
+
+struct NodePipelines {
+    solid: wgpu::RenderPipeline,
+    solid_double_sided: wgpu::RenderPipeline,
+    transparent: wgpu::RenderPipeline,
+    transparent_double_sided: wgpu::RenderPipeline,
+}
+
+/// The varying half of a viewport pipeline; everything else
+/// (vertex layout, blending, depth format) is shared.
+struct PipelineSpec<'a> {
+    topology: wgpu::PrimitiveTopology,
+    cull_back_faces: bool,
+    depth_write: bool,
+    depth_compare: wgpu::CompareFunction,
+    label: &'a str,
+}
+
+fn build_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    surface_format: wgpu::TextureFormat,
+    spec: PipelineSpec<'_>,
+) -> wgpu::RenderPipeline {
+    let PipelineSpec {
+        topology,
+        cull_back_faces,
+        depth_write,
+        depth_compare,
+        label,
+    } = spec;
+    let vertex_layout = Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2,
+            4 => Float32x2
+        ],
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: std::slice::from_ref(&vertex_layout),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: surface_format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology,
+            cull_mode: if cull_back_faces {
+                Some(wgpu::Face::Back)
+            } else {
+                None
+            },
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(depth_write),
+            depth_compare: Some(depth_compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
 /// GPU buffers for one primitive kind, built once at startup.
 /// The same shape serves a cached [`DynamicMesh`].
 /// One material-slot run inside a sorted index buffer.
@@ -368,6 +593,9 @@ struct GroupDraw {
     /// Index into the object's buffer groups.
     group_index: usize,
     material: MaterialId,
+    /// Node-graph pipeline set for this group, when the
+    /// material has a graph that compiled. `None` = flat.
+    node_hash: Option<u64>,
     transparent: bool,
     /// Camera distance for transparent sorting.
     distance: f32,
@@ -477,6 +705,20 @@ pub struct Renderer {
     seen_overlays: HashSet<u64>,
     seen_materials: HashSet<MaterialId>,
     transparent_scratch: Vec<(usize, GroupDraw)>,
+    pipeline_layout: wgpu::PipelineLayout,
+    /// Node-graph pipeline sets by graph hash, LRU-capped at
+    /// [`MAX_NODE_PIPELINE_SETS`]; `node_order` is the LRU
+    /// queue (front = least recently used).
+    node_pipelines: HashMap<u64, NodePipelines>,
+    node_order: VecDeque<u64>,
+    /// Graphs that failed WGSL generation/validation, by
+    /// hash, so a broken graph draws flat without retrying
+    /// (or re-reporting) every frame.
+    node_failed: HashMap<u64, String>,
+    node_failed_order: VecDeque<u64>,
+    /// Last node-graph problem for the app status line;
+    /// drained by [`Renderer::take_node_error`].
+    node_error: Option<String>,
     material_layout: wgpu::BindGroupLayout,
     texture_sampler: wgpu::Sampler,
     /// 1x1 white texture for untextured draws.
@@ -503,9 +745,15 @@ impl Renderer {
         queue: &wgpu::Queue,
         surface_format: wgpu::TextureFormat,
     ) -> Self {
+        // Flat shader: base + flat stub. The stub is valid by
+        // construction (unit-tested through node_shader_source);
+        // if it ever failed, fall back to the raw base shader
+        // rather than panicking at startup — that would not
+        // compile either, so the expect documents the invariant.
+        let flat_source = node_shader_source(None).expect("flat node stub validates");
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ainforge viewport shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(flat_source.into()),
         });
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ainforge shadow shader"),
@@ -734,45 +982,19 @@ impl Renderer {
                              depth_write: bool,
                              depth_compare: wgpu::CompareFunction,
                              label: &str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: std::slice::from_ref(&vertex_layout),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: surface_format,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState {
+            build_pipeline(
+                device,
+                &pipeline_layout,
+                &shader,
+                surface_format,
+                PipelineSpec {
                     topology,
-                    cull_mode: if cull_back_faces {
-                        Some(wgpu::Face::Back)
-                    } else {
-                        None
-                    },
-                    ..Default::default()
+                    cull_back_faces,
+                    depth_write,
+                    depth_compare,
+                    label,
                 },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(depth_write),
-                    depth_compare: Some(depth_compare),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: None,
-            })
+            )
         };
         let shadow_depth_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -898,6 +1120,12 @@ impl Renderer {
             seen_overlays: HashSet::new(),
             seen_materials: HashSet::new(),
             transparent_scratch: Vec::new(),
+            pipeline_layout,
+            node_pipelines: HashMap::new(),
+            node_order: VecDeque::new(),
+            node_failed: HashMap::new(),
+            node_failed_order: VecDeque::new(),
+            node_error: None,
             material_layout,
             texture_sampler,
             dummy_material_bind_group,
@@ -1052,6 +1280,145 @@ impl Renderer {
     /// [`Renderer::draw`]. Must run before the main pass begins
     /// (shadow passes cannot nest inside it), with the same
     /// camera/aspect the main pass will use.
+    /// Drain the last node-graph problem (compile failure or
+    /// cache overflow) for the app status line. Each distinct
+    /// failure is reported once; the material keeps drawing
+    /// flat until its graph changes.
+    pub fn take_node_error(&mut self) -> Option<String> {
+        self.node_error.take()
+    }
+
+    /// Compile pipeline sets for node-graph materials in this
+    /// frame that are not cached yet. Runs in `prepare`, so
+    /// the first frame a graph appears pays the compile and
+    /// later frames are hash lookups. A graph that fails
+    /// generation or Naga validation is remembered by hash
+    /// and draws flat; the error surfaces once via
+    /// [`Renderer::take_node_error`].
+    fn sync_node_pipelines(&mut self, scene: &FrameScene) {
+        let mut used: HashSet<u64> = HashSet::new();
+        for material in &scene.materials {
+            let Some(graph) = &material.node_graph else {
+                continue;
+            };
+            let hash = node_graph_hash(graph);
+            used.insert(hash);
+            if self.node_pipelines.contains_key(&hash) {
+                // Touch LRU.
+                if let Some(at) = self.node_order.iter().position(|h| *h == hash) {
+                    self.node_order.remove(at);
+                    self.node_order.push_back(hash);
+                }
+                continue;
+            }
+            if self.node_failed.contains_key(&hash) {
+                continue;
+            }
+            if self.node_pipelines.len() >= MAX_NODE_PIPELINE_SETS {
+                // Evict the least recently used set that this
+                // frame does not need.
+                let evict = self
+                    .node_order
+                    .iter()
+                    .copied()
+                    .find(|candidate| !used.contains(candidate));
+                match evict {
+                    Some(old) => {
+                        self.node_pipelines.remove(&old);
+                        self.node_order.retain(|h| *h != old);
+                    }
+                    None => {
+                        let message = format!(
+                            "Node materials: {MAX_NODE_PIPELINE_SETS} graphs already \
+                             compiled this frame — extra node materials draw flat"
+                        );
+                        if self.node_error.as_deref() != Some(message.as_str()) {
+                            self.node_error = Some(message);
+                        }
+                        continue;
+                    }
+                }
+            }
+            match node_shader_source(Some(graph)) {
+                Ok(source) => {
+                    let shader = self
+                        .device
+                        .create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("ainforge node material shader"),
+                            source: wgpu::ShaderSource::Wgsl(source.into()),
+                        });
+                    let set = NodePipelines {
+                        solid: build_pipeline(
+                            &self.device,
+                            &self.pipeline_layout,
+                            &shader,
+                            self.surface_format,
+                            PipelineSpec {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                cull_back_faces: true,
+                                depth_write: true,
+                                depth_compare: wgpu::CompareFunction::Less,
+                                label: "node solid",
+                            },
+                        ),
+                        solid_double_sided: build_pipeline(
+                            &self.device,
+                            &self.pipeline_layout,
+                            &shader,
+                            self.surface_format,
+                            PipelineSpec {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                cull_back_faces: false,
+                                depth_write: true,
+                                depth_compare: wgpu::CompareFunction::Less,
+                                label: "node solid double-sided",
+                            },
+                        ),
+                        transparent: build_pipeline(
+                            &self.device,
+                            &self.pipeline_layout,
+                            &shader,
+                            self.surface_format,
+                            PipelineSpec {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                cull_back_faces: true,
+                                depth_write: false,
+                                depth_compare: wgpu::CompareFunction::LessEqual,
+                                label: "node transparent",
+                            },
+                        ),
+                        transparent_double_sided: build_pipeline(
+                            &self.device,
+                            &self.pipeline_layout,
+                            &shader,
+                            self.surface_format,
+                            PipelineSpec {
+                                topology: wgpu::PrimitiveTopology::TriangleList,
+                                cull_back_faces: false,
+                                depth_write: false,
+                                depth_compare: wgpu::CompareFunction::LessEqual,
+                                label: "node transparent double-sided",
+                            },
+                        ),
+                    };
+                    self.node_pipelines.insert(hash, set);
+                    self.node_order.push_back(hash);
+                }
+                Err(error) => {
+                    let message = format!("Node material draws flat: {error}");
+                    self.node_error = Some(message.clone());
+                    self.node_failed.insert(hash, message);
+                    self.node_failed_order.push_back(hash);
+                    while self.node_failed.len() > MAX_NODE_PIPELINE_SETS {
+                        if let Some(old) = self.node_failed_order.pop_front() {
+                            self.node_failed.remove(&old);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn prepare(
         &mut self,
         queue: &wgpu::Queue,
@@ -1063,6 +1430,7 @@ impl Renderer {
     ) {
         self.sync_dynamic(scene);
         self.sync_materials(queue, scene);
+        self.sync_node_pipelines(scene);
         self.ensure_shadow_targets(scene.shadow_map_size);
 
         let view_proj = camera.view_proj(aspect);
@@ -1260,6 +1628,7 @@ impl Renderer {
             emissive: [0.0; 3],
             emissive_strength: 1.0,
             texture: None,
+            node_graph: None,
         };
         let ground_slot = if solid {
             push_slot(
@@ -1374,6 +1743,10 @@ impl Renderer {
                         uniform_slot,
                         group_index,
                         material: material.id,
+                        node_hash: material.node_graph.as_ref().and_then(|graph| {
+                            let hash = node_graph_hash(graph);
+                            self.node_pipelines.contains_key(&hash).then_some(hash)
+                        }),
                         transparent: material.is_transparent(),
                         distance,
                     });
@@ -1611,7 +1984,9 @@ impl Renderer {
     fn object_buffers(&self, object: &DrawObject) -> &PrimitiveBuffers {
         match &object.mesh {
             Some(mesh) => &self.dynamic[&mesh.key],
-            None => &self.primitives[kind_index(object.kind)],
+            None => {
+                &self.primitives[kind_index(object.kind.expect("pristine draw object is a mesh"))]
+            }
         }
     }
 
@@ -1777,12 +2152,19 @@ impl Renderer {
         let Some(index_group) = buffers.groups.get(group.group_index) else {
             return;
         };
-        let double_sided = matches!(object.kind, PrimitiveKind::Plane) || object.overlay.is_some();
-        let pipeline = match (group.transparent, double_sided) {
-            (false, false) => &self.solid_pipeline,
-            (false, true) => &self.solid_double_sided_pipeline,
-            (true, false) => &self.transparent_pipeline,
-            (true, true) => &self.transparent_double_sided_pipeline,
+        let double_sided = object.kind == Some(PrimitiveKind::Plane) || object.overlay.is_some();
+        let node_set = group
+            .node_hash
+            .and_then(|hash| self.node_pipelines.get(&hash));
+        let pipeline = match (node_set, group.transparent, double_sided) {
+            (Some(set), false, false) => &set.solid,
+            (Some(set), false, true) => &set.solid_double_sided,
+            (Some(set), true, false) => &set.transparent,
+            (Some(set), true, true) => &set.transparent_double_sided,
+            (None, false, false) => &self.solid_pipeline,
+            (None, false, true) => &self.solid_double_sided_pipeline,
+            (None, true, false) => &self.transparent_pipeline,
+            (None, true, true) => &self.transparent_double_sided_pipeline,
         };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.bind_group, &[group.uniform_slot * SLOT as u32]);
@@ -2027,7 +2409,7 @@ fn shadow_objects_hash(objects: &[DrawObject]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     shadow_hash_write(&mut hash, objects.len() as u64);
     for object in objects {
-        shadow_hash_write(&mut hash, kind_index(object.kind) as u64);
+        shadow_hash_write(&mut hash, object.kind.map_or(99, kind_index) as u64);
         shadow_hash_write(
             &mut hash,
             object.mesh.as_ref().map_or(u64::MAX, |mesh| mesh.key),
@@ -2741,7 +3123,7 @@ mod tests {
 
     fn draw_object(model: Mat4) -> DrawObject {
         DrawObject {
-            kind: PrimitiveKind::Cube,
+            kind: Some(PrimitiveKind::Cube),
             model,
             selected: false,
             mesh: None,
@@ -2868,5 +3250,52 @@ mod tests {
         // Dragging past the interval: due (10 Hz cap).
         assert!(shadow_render_due(true, true, Some(SHADOW_DRAG_INTERVAL)));
         assert!(shadow_render_due(true, true, None));
+    }
+    #[test]
+    fn node_shaders_validate_with_naga() {
+        let flat = node_shader_source(None).unwrap();
+        assert!(!flat.contains(NODE_GRAPH_MARKER));
+        assert!(flat.contains("ainforge_node_material"));
+        for graph in [
+            NodeGraph::preset_marble(),
+            NodeGraph::preset_checker_floor(),
+            NodeGraph::preset_gradient(),
+            forge_core::default_graph_for_material(&Material::default_gray(MaterialId(0))),
+        ] {
+            let source = node_shader_source(Some(&graph)).unwrap();
+            assert!(!source.contains(NODE_GRAPH_MARKER));
+            assert!(source.contains("fn ainforge_node_material"));
+        }
+    }
+
+    #[test]
+    fn node_graph_hash_ignores_layout_tracks_params() {
+        let mut graph = NodeGraph::preset_marble();
+        let before = node_graph_hash(&graph);
+        graph.nodes[1].pos = [999.0, -50.0];
+        graph.nodes[1].name = "Renamed".to_string();
+        assert_eq!(node_graph_hash(&graph), before, "layout only");
+        if let NodeKind::Noise { scale, .. } = &mut graph.nodes[1].kind {
+            *scale += 1.0;
+        }
+        assert_ne!(node_graph_hash(&graph), before, "param change");
+    }
+
+    #[test]
+    fn node_material_transparency_samples_graph() {
+        let mut material = RenderMaterial::default_gray();
+        assert!(!material.is_transparent());
+        let mut graph =
+            forge_core::default_graph_for_material(&Material::default_gray(MaterialId(0)));
+        // Wire a 0.5 value into alpha.
+        let value = graph
+            .add_node(NodeKind::Value { value: 0.5 }, [0.0, 0.0])
+            .unwrap();
+        let output = graph.output_node().unwrap().id;
+        graph
+            .add_connection(value, "value", output, "alpha")
+            .unwrap();
+        material.node_graph = Some(Arc::new(graph));
+        assert!(material.is_transparent());
     }
 }

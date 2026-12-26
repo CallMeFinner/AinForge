@@ -78,10 +78,21 @@ edge fade) are built local and awaiting their phone test.
 - [x] `.aforge` v5: armatures, bones, pose, weights, bindings, shape keys, bone/shape keyframes; v1–v4 files still load
 - [ ] Phone test: rig a simple character, assign weights, pose and key it, add a shape key, export the GLB and open it in another tool; check drag FPS, face tint, and shadow edges
 
-## Later, in an order picked after Phase 5
+## Phase 6: Curves, text, and material nodes
 
-- Curves and text objects
-- Small fixed set of material nodes
+Curve, text, and material-node code is built local and awaiting its phone test.
+
+- [x] Curve objects (Curve, Circle Curve, Spiral presets): Bezier control points with Auto/Aligned/Free handles, cyclic toggle, resolution, bevel depth (tube radius; 0 = ribbon with extrude depth), bevel resolution, taper; Edit mode shows points and handles, tap selects, Move gizmo drags points/handles, Add/Delete Point, handle-type cycle
+- [x] Text objects: own stroke font (lowercase shows as uppercase, unsupported characters are spaces), body edit dialog, size/extrude/bevel/align/line spacing, 128-character cap
+- [x] Curve/text behave like meshes everywhere else: material slots, modifiers, parenting, duplicate/delete, picking, render/thumbnail, undo snapshots; Convert to Mesh (Props and menu) bakes the evaluated shape, undoable
+- [x] Material nodes: full-screen canvas (pan, pinch/button zoom, drag node headers, tap output then input socket to connect, tap wire or × to delete), Add Node menu (Color, Value, Mix Color, Noise, Gradient, Checker, Image Texture, Bump, Math, Fresnel), inline sliders/color swatches, Marble/Checker Floor/Gradient presets, Reset to flat, one undo entry per editor session, caps 64 nodes / 128 connections
+- [x] Real WGSL node shading: graph compiles to a shader snippet spliced into the viewport shader, Naga-validated, pipelines cached per graph hash (16 graph sets, LRU), invalid graph draws flat with a status message, bump height perturbs the normal from screen-space derivatives, Image Texture samples the material texture
+- [x] `.aforge` v6: curve/text objects and material node graphs; v1–v5 files still load (flat materials), Phase 6 data in an older file is rejected
+- [x] Export: OBJ/GLB carry the evaluated curve/text shape; node graphs are AinForge-native, so OBJ/GLB/RBXMX bake one CPU sample at UV center (base color/metallic/roughness/emissive/alpha) and keep the texture only when an Image Texture node reads it; RBXMX curve/text is a Block placeholder sized to the evaluated bounds
+- [ ] Phone test: add a curve, drag points and handles, add text and type in the dialog, build a node material on the canvas (pan/pinch/connect), check FPS with node materials, save/reopen, export GLB and open it in another tool
+
+## Later, in an order picked after Phase 6
+
 - Project share links with comments
 - Realtime collaboration
 - Send model directly to AinsoftStudio-Engine

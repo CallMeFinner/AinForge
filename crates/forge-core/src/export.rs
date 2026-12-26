@@ -44,6 +44,15 @@
 //! export falls back to the unmodified base mesh rather than
 //! failing, matching the sanitize-don't-fail rule above.
 //!
+//! Curve and text objects export their evaluated mesh to
+//! OBJ/GLB like edited meshes; RBXMX gets a Block placeholder
+//! sized to the evaluated bounds. Material node graphs are
+//! AinForge-native: GLB/OBJ/RBXMX bake one CPU sample at UV
+//! (0.5, 0.5) for base color/metallic/roughness/emissive/
+//! alpha (the texture still embeds in GLB when the graph has
+//! an image-texture node), so procedural patterns do not
+//! survive export — the viewport and .aforge carry the graph.
+//!
 //! RBXMX approximations, also surfaced in the export UI: Roblox
 //! has no cone or torus part, so Cone exports as a Cylinder with
 //! the base diameter and Torus as a flat Block placeholder. Plane
@@ -62,6 +71,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use crate::animation::Channel;
 use crate::edit_mesh::EditMesh;
 use crate::material::{Material, MaterialId};
+use crate::material_nodes::NodeKind;
 use crate::mesh::primitive_mesh;
 use crate::rig::{normalize_influences, BoneId};
 use crate::scene::{ObjectId, PrimitiveKind, Scene, Transform};
@@ -70,7 +80,9 @@ use crate::scene::{ObjectId, PrimitiveKind, Scene, Transform};
 struct ExportObject {
     id: ObjectId,
     name: String,
-    kind: PrimitiveKind,
+    /// Primitive kind for meshes; `None` for curve/text,
+    /// whose evaluated mesh is always present.
+    kind: Option<PrimitiveKind>,
     parent: Option<ObjectId>,
     world: Mat4,
     /// Evaluated edit-mode mesh for edited/modified objects.
@@ -82,6 +94,9 @@ struct ExportObject {
     /// Skin/morph attributes for the GLB hierarchy path.
     /// `None` bakes deformation into the geometry instead.
     deformation: Option<ExportDeformation>,
+    /// Local evaluated bounds for curve/text (RBXMX Block
+    /// placeholder size/offset). `None` for meshes.
+    bounds: Option<(Vec3, Vec3)>,
 }
 
 /// Per-corner skin/morph attributes matching the triangulated
@@ -104,7 +119,10 @@ fn exported_objects(scene: &Scene, frame: Option<f32>) -> Vec<ExportObject> {
         .objects()
         .iter()
         .filter_map(|object| {
-            let kind = object.primitive()?;
+            if !object.has_geometry() {
+                return None;
+            }
+            let kind = object.primitive();
             if !scene.effectively_visible(object.id) {
                 return None;
             }
@@ -112,6 +130,8 @@ fn exported_objects(scene: &Scene, frame: Option<f32>) -> Vec<ExportObject> {
             // evaluation failure falls back to the base mesh (see
             // module docs), never to a failed export.
             let evaluated = if object.is_edited()
+                || object.is_curve()
+                || object.is_text()
                 || object.has_active_modifiers()
                 || object.has_deformation()
             {
@@ -126,6 +146,11 @@ fn exported_objects(scene: &Scene, frame: Option<f32>) -> Vec<ExportObject> {
             } else {
                 None
             };
+            let bounds = if object.is_curve() || object.is_text() {
+                object.local_bounds()
+            } else {
+                None
+            };
             Some(ExportObject {
                 id: object.id,
                 name: object.name.clone(),
@@ -135,6 +160,7 @@ fn exported_objects(scene: &Scene, frame: Option<f32>) -> Vec<ExportObject> {
                 evaluated,
                 slots: object.material_slots.clone(),
                 deformation: None,
+                bounds,
             })
         })
         .collect()
@@ -170,7 +196,7 @@ type BakedGeometry = (Vec<Vec3>, Vec<Vec3>, Vec<[f32; 2]>, Vec<u32>, Vec<u16>);
 fn baked_geometry(object: &ExportObject) -> BakedGeometry {
     let mesh = match &object.evaluated {
         Some(evaluated) => evaluated.to_mesh_data(),
-        None => primitive_mesh(object.kind),
+        None => primitive_mesh(object.kind.expect("pristine path is a mesh")),
     };
     let linear = Mat3::from_mat4(object.world);
     let determinant = linear.determinant();
@@ -238,6 +264,68 @@ fn slot_material<'a>(scene: &'a Scene, object: &ExportObject, slot: u16) -> Opti
         .or_else(|| scene.materials().first())
 }
 
+/// Flat PBR values an exporter writes for one material. A
+/// node graph bakes to one CPU sample at UV (0.5, 0.5),
+/// view-facing (module docs); an invalid graph falls back to
+/// the flat fields rather than failing the export.
+struct BakedMaterial {
+    base_color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    emissive: [f32; 3],
+    emissive_strength: f32,
+}
+
+fn baked_material(material: &Material) -> BakedMaterial {
+    if let Some(graph) = &material.node_graph {
+        if let Ok(sample) = graph.evaluate_cpu([0.5, 0.5], 1.0) {
+            // glTF emissiveFactor components cap at 1; the
+            // excess rides in emissive strength.
+            let peak = sample.emissive.iter().copied().fold(0.0_f32, f32::max);
+            let (emissive, emissive_strength) = if peak > 1.0 {
+                (sample.emissive.map(|v| v / peak), peak.min(100.0))
+            } else {
+                (sample.emissive, 1.0)
+            };
+            return BakedMaterial {
+                base_color: [
+                    sample.base_color[0],
+                    sample.base_color[1],
+                    sample.base_color[2],
+                    sample.alpha,
+                ],
+                metallic: sample.metallic,
+                roughness: sample.roughness,
+                emissive,
+                emissive_strength,
+            };
+        }
+    }
+    BakedMaterial {
+        base_color: material.base_color,
+        metallic: material.metallic,
+        roughness: material.roughness,
+        emissive: material.emissive,
+        emissive_strength: material.emissive_strength,
+    }
+}
+
+/// Whether the material's texture ships in GLB: always for a
+/// flat material, and for a node graph only when an
+/// image-texture node actually reads it.
+fn texture_kept(material: &Material) -> bool {
+    if material.texture.is_none() {
+        return false;
+    }
+    match &material.node_graph {
+        None => true,
+        Some(graph) => graph
+            .nodes
+            .iter()
+            .any(|node| matches!(node.kind, NodeKind::ImageTexture)),
+    }
+}
+
 fn clean_name(name: &str) -> String {
     name.chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -270,22 +358,25 @@ pub fn export_obj_at(scene: &Scene, frame: Option<f32>) -> String {
             if let Some(material) = slot_material(scene, &object, slot as u16) {
                 if !listed.contains(&material.id) {
                     listed.push(material.id);
+                    let baked = baked_material(material);
                     out.push_str(&format!(
                         "# material {:?} baseColor [{:.4}, {:.4}, {:.4}, {:.4}] \
                          metallic {:.4} roughness {:.4} emissive [{:.4}, {:.4}, {:.4}] x{:.4}{}\n",
                         clean_name(&material.name),
-                        material.base_color[0],
-                        material.base_color[1],
-                        material.base_color[2],
-                        material.base_color[3],
+                        baked.base_color[0],
+                        baked.base_color[1],
+                        baked.base_color[2],
+                        baked.base_color[3],
                         material.metallic,
                         material.roughness,
-                        material.emissive[0],
-                        material.emissive[1],
-                        material.emissive[2],
+                        baked.emissive[0],
+                        baked.emissive[1],
+                        baked.emissive[2],
                         material.emissive_strength,
-                        if material.texture.is_some() {
+                        if texture_kept(material) {
                             " (texture in GLB export only)"
+                        } else if material.node_graph.is_some() {
+                            " (node graph baked at UV center; graph stays in .aforge)"
                         } else {
                             ""
                         },
@@ -347,7 +438,7 @@ pub fn export_obj_at(scene: &Scene, frame: Option<f32>) -> String {
                 // Only the pristine plane gets reverse triangles: an
                 // edited plane exports its authored winding, like any
                 // other edited mesh.
-                if object.kind == PrimitiveKind::Plane && object.evaluated.is_none() {
+                if object.kind == Some(PrimitiveKind::Plane) && object.evaluated.is_none() {
                     out.push_str(&format!("f {a}/{a}/{a} {c}/{c}/{c} {b}/{b}/{b}\n"));
                 }
             }
@@ -455,12 +546,13 @@ impl GlbBuilder {
             return Some(index);
         }
         let index = self.materials.len();
+        let baked = baked_material(material);
         let mut pbr = serde_json::json!({
-            "baseColorFactor": material.base_color,
-            "metallicFactor": material.metallic,
-            "roughnessFactor": material.roughness,
+            "baseColorFactor": baked.base_color,
+            "metallicFactor": baked.metallic,
+            "roughnessFactor": baked.roughness,
         });
-        if let Some(texture) = &material.texture {
+        if let Some(texture) = material.texture.as_ref().filter(|_| texture_kept(material)) {
             let view = self.push_view(&texture.encoded, None);
             self.images.push(serde_json::json!({
                 "bufferView": view,
@@ -476,16 +568,16 @@ impl GlbBuilder {
         let mut entry = serde_json::json!({
             "name": clean_name(&material.name),
             "pbrMetallicRoughness": pbr,
-            "emissiveFactor": material.emissive,
+            "emissiveFactor": baked.emissive,
             "doubleSided": true,
         });
-        if material.base_color[3] < 0.999 {
+        if baked.base_color[3] < 0.999 {
             entry["alphaMode"] = serde_json::json!("BLEND");
         }
-        if (material.emissive_strength - 1.0).abs() > f32::EPSILON {
+        if (baked.emissive_strength - 1.0).abs() > f32::EPSILON {
             entry["extensions"] = serde_json::json!({
                 "KHR_materials_emissive_strength": {
-                    "emissiveStrength": material.emissive_strength,
+                    "emissiveStrength": baked.emissive_strength,
                 }
             });
             self.uses_emissive_strength = true;
@@ -538,9 +630,9 @@ impl GlbBuilder {
         // UVs only ship when a used slot material has a
         // texture; an unused TEXCOORD_0 is validator noise and
         // dead bytes in every untextured export.
-        let object_textured = used_slots(&triangle_slots).iter().any(|&slot| {
-            slot_material(scene, object, slot).is_some_and(|material| material.texture.is_some())
-        });
+        let object_textured = used_slots(&triangle_slots)
+            .iter()
+            .any(|&slot| slot_material(scene, object, slot).is_some_and(texture_kept));
         let uv_accessor = if object_textured {
             Some(self.push_attribute(&uv_bytes, 5126, uvs.len(), "VEC2", None))
         } else {
@@ -620,8 +712,7 @@ impl GlbBuilder {
             let index_bytes: Vec<u8> = group_indices.iter().flat_map(|i| i.to_le_bytes()).collect();
             let index_accessor =
                 self.push_attribute(&index_bytes, 5125, group_indices.len(), "SCALAR", None);
-            let slot_textured = slot_material(scene, object, slot)
-                .is_some_and(|material| material.texture.is_some());
+            let slot_textured = slot_material(scene, object, slot).is_some_and(texture_kept);
             let mut attributes = serde_json::json!({
                 "POSITION": position_accessor,
                 "NORMAL": normal_accessor,
@@ -1567,25 +1658,25 @@ fn rbx_part(object: &ExportObject) -> (Vec3, Mat3, Vec3, u32) {
     // Z from scale.y. Base size is 2.
     let (sx, sy, sz) = (scale.x, scale.y, scale.z);
     match object.kind {
-        PrimitiveKind::Cube => (
+        Some(PrimitiveKind::Cube) => (
             position,
             rotation_yup,
             Vec3::new(2.0 * sx, 2.0 * sz, 2.0 * sy),
             1,
         ),
-        PrimitiveKind::Sphere => (
+        Some(PrimitiveKind::Sphere) => (
             position,
             rotation_yup,
             Vec3::new(2.0 * sx, 2.0 * sz, 2.0 * sy),
             0,
         ),
-        PrimitiveKind::Plane => (
+        Some(PrimitiveKind::Plane) => (
             position,
             rotation_yup,
             Vec3::new(2.0 * sx, 0.2, 2.0 * sy),
             1,
         ),
-        PrimitiveKind::Torus => {
+        Some(PrimitiveKind::Torus) => {
             // Block placeholder: full width/depth, tube height.
             (
                 position,
@@ -1594,7 +1685,7 @@ fn rbx_part(object: &ExportObject) -> (Vec3, Mat3, Vec3, u32) {
                 1,
             )
         }
-        PrimitiveKind::Cylinder | PrimitiveKind::Cone => {
+        Some(PrimitiveKind::Cylinder) | Some(PrimitiveKind::Cone) => {
             // Our cylinder/cone axis is Z-up Z, which becomes Y-up Y.
             // A Roblox cylinder's axis is its local X, so compose an
             // extra rotation Q (about Z by +90 degrees: local X -> Y,
@@ -1610,6 +1701,24 @@ fn rbx_part(object: &ExportObject) -> (Vec3, Mat3, Vec3, u32) {
                 rotation_yup * q,
                 Vec3::new(2.0 * sz, 2.0 * sx, 2.0 * sy),
                 2,
+            )
+        }
+        None => {
+            // Curve/text: Block placeholder sized to the
+            // evaluated bounds, centered where the geometry
+            // actually is. The shape itself does not survive
+            // into a Part (OBJ/GLB carry it).
+            let (center, half) = object.bounds.unwrap_or((Vec3::ZERO, Vec3::splat(0.5)));
+            let center_world = world.transform_point3(center);
+            (
+                sanitize(zup_to_yup(center_world)),
+                rotation_yup,
+                Vec3::new(
+                    (2.0 * half.x * sx).max(0.05),
+                    (2.0 * half.z * sz).max(0.05),
+                    (2.0 * half.y * sy).max(0.05),
+                ),
+                1,
             )
         }
     }
@@ -1761,6 +1870,7 @@ fn write_rbx_item(
     out.push_str(&format!("{prop}<token name=\"Material\">272</token>\n"));
     out.push_str(&format!("{prop}<int name=\"BrickColor\">208</int>\n"));
     if let Some(material) = slot_material(scene, object, 0) {
+        let baked = baked_material(material);
         let srgb = |linear: f32| {
             let c = linear.clamp(0.0, 1.0);
             if c <= 0.0031308 {
@@ -1772,18 +1882,18 @@ fn write_rbx_item(
         out.push_str(&format!("{prop}<Color3 name=\"Color\">\n"));
         out.push_str(&format!(
             "{prop}\t<R>{}</R>\n",
-            fmt_xml(srgb(material.base_color[0]))
+            fmt_xml(srgb(baked.base_color[0]))
         ));
         out.push_str(&format!(
             "{prop}\t<G>{}</G>\n",
-            fmt_xml(srgb(material.base_color[1]))
+            fmt_xml(srgb(baked.base_color[1]))
         ));
         out.push_str(&format!(
             "{prop}\t<B>{}</B>\n",
-            fmt_xml(srgb(material.base_color[2]))
+            fmt_xml(srgb(baked.base_color[2]))
         ));
         out.push_str(&format!("{prop}</Color3>\n"));
-        let transparency = (1.0 - material.base_color[3]).clamp(0.0, 1.0);
+        let transparency = (1.0 - baked.base_color[3]).clamp(0.0, 1.0);
         if transparency > 0.0 {
             out.push_str(&format!(
                 "{prop}<float name=\"Transparency\">{}</float>\n",
@@ -2557,5 +2667,37 @@ mod tests {
         // OBJ bakes the deformed pose at the frame instead.
         let obj = export_obj_at(&scene, Some(13.0));
         assert!(obj.contains("o Cube"));
+    }
+    #[test]
+    fn curve_text_and_node_material_export() {
+        use crate::material_nodes::NodeGraph;
+        use crate::scene::CurvePreset;
+        let mut scene = Scene::starter();
+        scene.add_curve(CurvePreset::Circle);
+        scene.add_text();
+        scene.material_mut(MaterialId(0)).unwrap().node_graph =
+            Some(NodeGraph::preset_checker_floor());
+        let obj = export_obj(&scene);
+        assert!(obj.contains("o Circle Curve"), "{obj:.200}");
+        assert!(obj.contains("o Text"));
+        assert!(obj.contains("node graph baked"), "bake is stated");
+        let glb = export_glb(&scene);
+        let json = glb_json(&glb);
+        let names: Vec<&str> = json["meshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|mesh| mesh["name"].as_str())
+            .collect();
+        assert!(names.contains(&"Circle Curve"), "{names:?}");
+        assert!(names.contains(&"Text"), "{names:?}");
+        // Checker at UV center: cell (4,4) is color_a, rough 0.35.
+        let material = &json["materials"][0]["pbrMetallicRoughness"];
+        assert!((material["roughnessFactor"].as_f64().unwrap() - 0.35).abs() < 1e-6);
+        let base = material["baseColorFactor"].as_array().unwrap();
+        assert!((base[0].as_f64().unwrap() - 0.85).abs() < 1e-6, "{base:?}");
+        let rbx = export_rbxmx(&scene, "P6");
+        assert!(rbx.contains("Circle Curve"));
+        assert!(rbx.contains("Text"));
     }
 }

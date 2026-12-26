@@ -684,6 +684,9 @@ impl App {
             &self.editor.view_camera(),
             frame_scene,
         );
+        if let Some(error) = gpu.take_node_error() {
+            self.editor.set_status(error);
+        }
     }
 }
 

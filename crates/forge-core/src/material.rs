@@ -24,6 +24,8 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use crate::material_nodes::NodeGraph;
+
 /// Stable handle to a material in the scene library. IDs are
 /// never reused within a scene, like object IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -367,6 +369,11 @@ pub struct Material {
     pub emissive: [f32; 3],
     pub emissive_strength: f32,
     pub texture: Option<Arc<TextureData>>,
+    /// Material node graph (Phase 6). `None` shades from the
+    /// flat fields above; `Some` shades from the graph (the
+    /// flat fields stay as the fallback and the starting point
+    /// when the graph is removed).
+    pub node_graph: Option<NodeGraph>,
 }
 
 impl Material {
@@ -383,12 +390,30 @@ impl Material {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 1.0,
             texture: None,
+            node_graph: None,
         }
     }
 
     /// True when the material must draw in the transparent pass.
     pub fn is_transparent(&self) -> bool {
-        self.base_color[3] < 0.999
+        if self.base_color[3] < 0.999 {
+            return true;
+        }
+        // A node graph can make alpha vary over UV; sample a
+        // few points so a mostly-transparent graph still draws
+        // in the blended pass. A graph transparent only in a
+        // small UV corner may stay in the opaque pass (its
+        // alpha still blends, depth write is the only cost).
+        match &self.node_graph {
+            Some(graph) => [[0.5, 0.5], [0.25, 0.25], [0.75, 0.75], [0.25, 0.75]]
+                .iter()
+                .any(|uv| {
+                    graph
+                        .evaluate_cpu(*uv, 1.0)
+                        .is_ok_and(|sample| sample.alpha < 0.999)
+                }),
+            None => false,
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -417,6 +442,11 @@ impl Material {
                 "material {:?} emissive strength is out of range",
                 self.name
             ));
+        }
+        if let Some(graph) = &self.node_graph {
+            graph
+                .validate()
+                .map_err(|error| format!("material {:?} node graph: {error}", self.name))?;
         }
         if let Some(texture) = &self.texture {
             if texture.width == 0
@@ -503,6 +533,9 @@ pub const MATERIAL_PRESETS: [MaterialPreset; 6] = [
 
 impl Material {
     pub fn apply_preset(&mut self, preset: &MaterialPreset) {
+        // A preset is a flat recipe; keeping a node graph
+        // would hide it entirely, so the graph goes.
+        self.node_graph = None;
         self.base_color = preset.base_color;
         self.metallic = preset.metallic;
         self.roughness = preset.roughness;

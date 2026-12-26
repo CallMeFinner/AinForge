@@ -22,6 +22,9 @@ forge-render = { path = "crates/forge-render" }
 # egui-wgpu 0.38.1 requires wgpu ^30, so wgpu is pinned to the 30 line
 # until egui moves. Bump both together, in their own commit.
 wgpu = "30.0.2"
+# WGSL validation for generated material-node shaders before
+# pipeline creation (already in the tree through wgpu).
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 # default_fonts is opt-in in egui (its default feature set is
 # empty); without it every glyph renders as a tofu box.

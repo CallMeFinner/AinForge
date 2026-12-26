@@ -9,5 +9,6 @@ description = "AinForge wgpu viewport renderer (primitives, grid, selection outl
 [dependencies]
 forge-core.workspace = true
 wgpu.workspace = true
+naga.workspace = true
 glam.workspace = true
 bytemuck.workspace = true

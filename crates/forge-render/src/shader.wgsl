@@ -281,12 +281,15 @@ fn specular_ggx(
         / max(4.0 * n_dot_l * n_dot_v, 0.001);
 }
 
+// Material node graph slot (Phase 6). The renderer replaces
+// this marker line with either the flat-material stub or one
+// material's generated node graph (forge-core to_wgsl), which
+// defines NodeMaterial + ainforge_node_material(uv, view_dot,
+// tex_color). One pipeline set per distinct graph, cached.
+// __AINFORGE_NODE_GRAPH__
+
 fn shade_pbr(in: VertexOut, front: bool) -> vec4<f32> {
     let tex = textureSample(material_texture, material_sampler, in.uv);
-    let base = u.material * tex;
-    if (base.a < 0.01) {
-        discard;
-    }
     var n = normalize(in.normal);
     if (!front) {
         // Double-sided draws (plane, edit cage, open shells):
@@ -294,8 +297,32 @@ fn shade_pbr(in: VertexOut, front: bool) -> vec4<f32> {
         n = -n;
     }
     let v = normalize(u.camera.xyz - in.world);
-    let metallic = u.material_params.x;
-    let roughness = clamp(u.material_params.y, 0.03, 1.0);
+    let node = ainforge_node_material(
+        in.uv, clamp(dot(n, v), 0.0, 1.0), tex);
+    let base = vec4<f32>(node.base_color.rgb, node.alpha);
+    // Bump: perturb the normal from the screen-space gradient
+    // of the graph's bump height (the classic derivative
+    // perturb; no tangent frame needed). Height units are the
+    // graph's, scaled by its Bump node strength. Derivatives
+    // run before the alpha discard so they stay valid.
+    if (node.bump != 0.0) {
+        let d_hx = dpdx(node.bump);
+        let d_hy = dpdy(node.bump);
+        let sigma_x = dpdx(in.world);
+        let sigma_y = dpdy(in.world);
+        let r1 = cross(sigma_y, n);
+        let r2 = cross(n, sigma_x);
+        let det = dot(sigma_x, r1);
+        if (abs(det) > 1e-8) {
+            let grad = sign(det) * (d_hx * r1 + d_hy * r2);
+            n = normalize(abs(det) * n - grad);
+        }
+    }
+    if (base.a < 0.01) {
+        discard;
+    }
+    let metallic = clamp(node.metallic, 0.0, 1.0);
+    let roughness = clamp(node.roughness, 0.03, 1.0);
     let f0 = mix(vec3<f32>(0.04), base.rgb, metallic);
 
     // Hemisphere ambient: sky from above, ground bounce below.
@@ -329,7 +356,7 @@ fn shade_pbr(in: VertexOut, front: bool) -> vec4<f32> {
         color += radiance * (diffuse + specular);
     }
 
-    color += u.emissive.rgb * u.material_params.z;
+    color += node.emissive;
     return vec4<f32>(tonemap(color), base.a);
 }
 

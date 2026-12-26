@@ -342,6 +342,12 @@ impl Gpu {
         textures.clear();
     }
 
+    /// Drain a node-graph compile problem for the status
+    /// line (material drew flat instead).
+    pub fn take_node_error(&mut self) -> Option<String> {
+        self.renderer.take_node_error()
+    }
+
     /// Offscreen render PNG (Render button). Blocks until the
     /// GPU readback finishes; the editor sets status around it.
     pub fn render_png(

@@ -12,8 +12,14 @@
 //! something real; unavailable actions render dimmed instead of
 //! pretending to work.
 
+mod node_editor;
+mod phase6_ui;
 mod rig_ui;
 
+use node_editor::node_editor_overlay;
+use phase6_ui::{
+    curve_props, curve_rail, curve_strip, draw_curve_overlay, text_dialog, text_props,
+};
 use rig_ui::{draw_bones, rig_panel};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -24,11 +30,11 @@ use egui::{pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, Sense, Stroke
 use forge_core::history::History;
 use forge_core::mesh::MeshData;
 use forge_core::{
-    sculpt_density_hint, sculpt_refusal, weight_color, Axis, BoneId, Channel, EditMesh,
-    Interpolation, LightKind, MaterialId, MergeMode, Modifier, ModifierKind, ObjectId, ObjectKind,
-    OrbitCamera, PrimitiveKind, Scene, SculptBrush, SculptDab, SculptStroke, SculptSymmetry,
-    TextureData, Transform, ViewCamera, ANIMATION_FPS_CHOICES, MATERIAL_PRESETS, MAX_BONES,
-    MAX_DEFORM_VERTICES, MAX_SCULPT_VERTICES, MAX_SHAPE_KEYS,
+    sculpt_density_hint, sculpt_refusal, weight_color, Axis, BoneId, Channel, CurvePreset,
+    EditMesh, Interpolation, LightKind, MaterialId, MergeMode, Modifier, ModifierKind, ObjectId,
+    ObjectKind, OrbitCamera, PrimitiveKind, Scene, SculptBrush, SculptDab, SculptStroke,
+    SculptSymmetry, TextureData, Transform, ViewCamera, ANIMATION_FPS_CHOICES, MATERIAL_PRESETS,
+    MAX_BONES, MAX_DEFORM_VERTICES, MAX_SCULPT_VERTICES, MAX_SHAPE_KEYS,
 };
 use forge_render::{
     DrawObject, DynamicMesh, EditOverlay, FrameScene, RenderLight, RenderMaterial, Shading,
@@ -431,6 +437,9 @@ struct GizmoDrag {
     edit_vertices: Vec<u32>,
     /// Bone being dragged in Rig mode (armature is `id`).
     bone: Option<BoneId>,
+    /// Curve point/handle being dragged in curve Edit mode:
+    /// (point index, handle side — None = the point itself).
+    curve_target: Option<(usize, Option<bool>)>,
 }
 
 /// editor-style redo panel shown after a gizmo drag. Adjusting the
@@ -729,6 +738,17 @@ pub struct Editor {
     admin_checked: bool,
     admin_busy: bool,
     admin_status: String,
+    // -- curves / text / material nodes (Phase 6) ------------------
+    /// Selected curve control point in curve Edit mode.
+    curve_point: Option<usize>,
+    /// Selected handle of that point: None = point itself,
+    /// Some(false) = left, Some(true) = right.
+    curve_handle: Option<bool>,
+    /// Text object whose body dialog is open, and its buffer.
+    text_edit_for: Option<ObjectId>,
+    text_edit_body: String,
+    /// Full-screen material node editor session, when open.
+    node_editor: Option<node_editor::NodeEditorState>,
 }
 
 /// Render dialog resolutions (16:9).
@@ -875,6 +895,11 @@ impl Editor {
             admin_checked: false,
             admin_busy: false,
             admin_status: String::new(),
+            curve_point: None,
+            curve_handle: None,
+            text_edit_for: None,
+            text_edit_body: String::new(),
+            node_editor: None,
         };
         if let Some(dir) = editor.projects_dir() {
             let _ = std::fs::create_dir_all(&dir);
@@ -890,10 +915,10 @@ impl Editor {
                         // project file yet, so New/Open must ask
                         // before discarding it.
                         editor.unsaved = true;
-                        if editor.mesh_count() > forge_render::MAX_RENDERABLE_OBJECTS {
+                        if editor.geometry_count() > forge_render::MAX_RENDERABLE_OBJECTS {
                             editor.status = format!(
                                 "Restored autosave — {} objects over the {} render limit, extras will not draw",
-                                editor.mesh_count(),
+                                editor.geometry_count(),
                                 forge_render::MAX_RENDERABLE_OBJECTS
                             );
                         }
@@ -1033,6 +1058,22 @@ impl Editor {
         self.scene.objects().iter().filter(|o| o.is_mesh()).count()
     }
 
+    /// Renderable geometry objects (mesh + curve + text);
+    /// the render cap counts all of them.
+    fn geometry_count(&self) -> usize {
+        self.scene
+            .objects()
+            .iter()
+            .filter(|o| o.has_geometry())
+            .count()
+    }
+
+    /// App loop: surface a renderer problem (node graph
+    /// compile fallback) on the status line.
+    pub fn set_status(&mut self, status: String) {
+        self.status = status;
+    }
+
     fn mutate(&mut self, label: &str, change: impl FnOnce(&mut Scene)) {
         let before = self.scene.clone();
         change(&mut self.scene);
@@ -1072,7 +1113,7 @@ impl Editor {
         self.revision += 1;
         self.unsaved = true;
         self.mark_dirty();
-        if self.mode == Mode::Edit {
+        if self.mode == Mode::Edit && self.selected_curve().is_none() {
             match self.selected_mesh().and_then(|id| self.scene.get(id)) {
                 Some(object) if object.edited_mesh.is_some() => {
                     let mesh = object.edited_mesh.clone().expect("checked above");
@@ -1105,6 +1146,25 @@ impl Editor {
                 .is_some_and(|edited| edited.vertices == *basis);
             if restored {
                 self.shape_editing = None;
+            }
+        }
+        if self.mode == Mode::Edit && self.selected_curve().is_some() {
+            // Clamp the point selection to the curve that came
+            // back; undoing past its creation exits below via
+            // the mesh branch only when no curve is selected.
+            let count = self
+                .selected_curve()
+                .and_then(|id| self.scene.get(id))
+                .and_then(|o| o.curve.as_ref())
+                .map(|curve| curve.points.len())
+                .unwrap_or(0);
+            if count == 0 {
+                self.mode = Mode::Object;
+                self.curve_point = None;
+                self.curve_handle = None;
+            } else if self.curve_point.is_some_and(|point| point >= count) {
+                self.curve_point = Some(count - 1);
+                self.curve_handle = None;
             }
         }
         if self.mode == Mode::Rig && self.selected_armature().is_none() {
@@ -2734,6 +2794,10 @@ impl Editor {
         self.current_frame = self.scene.animation.frame_start as f32;
         self.posed_unkeyed = None;
         self.look_through = None;
+        self.curve_point = None;
+        self.curve_handle = None;
+        self.text_edit_for = None;
+        self.node_editor = None;
         self.eval_cache.clear();
         self.overlay_cache = None;
         self.revision += 1;
@@ -2791,6 +2855,27 @@ impl Editor {
         self.gizmo_cancel();
         self.sculpt_release();
         self.sculpt_cursor = None;
+        // Curve Edit: points/handles, no cage conversion.
+        self.commit_pending_edits();
+        if let Some(id) = self.selected_curve() {
+            let name = self
+                .scene
+                .get(id)
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            self.enter_curve_edit(id, &name);
+            return;
+        }
+        if self.selected_text().is_some() {
+            let name = self
+                .scene
+                .selected_object()
+                .map(|o| o.name.clone())
+                .unwrap_or_default();
+            self.status =
+                format!("{name} is text — edit its words in Props, or Convert to Mesh first");
+            return;
+        }
         let Some((id, name)) = self.cage_target("edit") else {
             return;
         };
@@ -2859,6 +2944,8 @@ impl Editor {
         self.box_select = false;
         self.box_drag = None;
         self.op_redo = None;
+        self.curve_point = None;
+        self.curve_handle = None;
         self.revision += 1;
         self.status = "Object Mode".to_string();
     }
@@ -3340,6 +3427,10 @@ impl Editor {
     /// over the surface in front of them. An empty tap changes
     /// nothing (None in the bottom strip clears).
     pub fn edit_tap(&mut self, pos: Pos2) {
+        if self.curve_edit_active() {
+            self.curve_tap(pos);
+            return;
+        }
         let Some((id, mesh)) = self.edit_mesh() else {
             return;
         };
@@ -3440,7 +3531,10 @@ impl Editor {
     /// with the Select tool; the app routes drags here instead
     /// of orbiting.
     pub fn box_select_active(&self) -> bool {
-        self.mode == Mode::Edit && self.box_select && self.edit_tool == EditTool::Select
+        self.mode == Mode::Edit
+            && !self.curve_edit_active()
+            && self.box_select
+            && self.edit_tool == EditTool::Select
     }
 
     pub fn box_begin(&mut self, pos: Pos2) {
@@ -3705,7 +3799,7 @@ impl Editor {
 
     fn add_modifier(&mut self, modifier: Modifier) {
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.selected_geometry() else {
             self.status = "Select a mesh object to add a modifier".to_string();
             return;
         };
@@ -3735,7 +3829,7 @@ impl Editor {
 
     fn remove_modifier(&mut self, index: usize) {
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.selected_geometry() else {
             return;
         };
         let Some(label) = self
@@ -3758,7 +3852,7 @@ impl Editor {
 
     fn move_modifier(&mut self, index: usize, delta: isize) {
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.selected_geometry() else {
             return;
         };
         let len = self.scene.get(id).map(|o| o.modifiers.len()).unwrap_or(0);
@@ -3777,7 +3871,7 @@ impl Editor {
 
     fn toggle_modifier(&mut self, index: usize) {
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.selected_geometry() else {
             return;
         };
         let Some((label, enabled)) = self
@@ -3803,24 +3897,40 @@ impl Editor {
     /// Bakes the whole stack into the edited mesh, undoable.
     fn apply_modifiers(&mut self) {
         self.commit_pending_edits();
-        let Some(id) = self.selected_mesh() else {
+        let Some(id) = self.selected_geometry() else {
             return;
         };
         if self.scene.get(id).is_none_or(|o| o.modifiers.is_empty()) {
             self.status = "No modifiers to apply".to_string();
             return;
         }
+        let was_curve_or_text = self
+            .scene
+            .get(id)
+            .is_some_and(|o| o.is_curve() || o.is_text());
         let before = self.scene.clone();
         match self.scene.apply_modifiers(id) {
             Ok(true) => {
                 self.record("Apply modifiers", before);
+                if was_curve_or_text {
+                    self.curve_point = None;
+                    self.curve_handle = None;
+                    if self.mode == Mode::Edit {
+                        self.mode = Mode::Object;
+                        self.tool = Tool::Select;
+                    }
+                }
                 if self.mode == Mode::Edit {
                     // Baked indices are new; the old selection
                     // would point at unrelated elements.
                     self.edit_selection.clear();
                     self.touch_selection();
                 }
-                self.status = "Modifiers applied — baked into the mesh".to_string();
+                self.status = if was_curve_or_text {
+                    "Modifiers applied — converted to mesh".to_string()
+                } else {
+                    "Modifiers applied — baked into the mesh".to_string()
+                };
                 if self.mode == Mode::Sculpt {
                     // The baked mesh is what sculpting touches
                     // now; its density may have crossed the
@@ -3893,6 +4003,7 @@ impl Editor {
                 None
             };
             let needs_dynamic = cage
+                || kind.is_none()
                 || object.is_edited()
                 || object.has_active_modifiers()
                 || object.has_deformation()
@@ -3904,7 +4015,9 @@ impl Editor {
                     selected: self.scene.selected == Some(id),
                     mesh: None,
                     local_center: Vec3::ZERO,
-                    half_extents: kind.half_extents(),
+                    half_extents: kind
+                        .map(|kind| kind.half_extents())
+                        .unwrap_or(Vec3::splat(0.5)),
                     overlay: None,
                     ghost: None,
                     material_slots,
@@ -4057,7 +4170,7 @@ impl Editor {
     fn build_cached_mesh(
         &mut self,
         id: ObjectId,
-        kind: PrimitiveKind,
+        kind: Option<PrimitiveKind>,
         cage: bool,
         frame: Option<f32>,
         overlay_stamp: u64,
@@ -4071,7 +4184,7 @@ impl Editor {
             (
                 object
                     .base_mesh()
-                    .unwrap_or_else(|| EditMesh::from_primitive(kind)),
+                    .unwrap_or_else(|| kind.map(EditMesh::from_primitive).unwrap_or_default()),
                 None,
                 true,
             )
@@ -4087,7 +4200,7 @@ impl Editor {
             match evaluated {
                 Some(Ok(mesh)) => (mesh, None, true),
                 Some(Err(error)) => {
-                    if object.is_edited() {
+                    if object.is_edited() || kind.is_none() {
                         (
                             object.base_mesh().unwrap_or_default(),
                             Some(error.to_string()),
@@ -4105,7 +4218,11 @@ impl Editor {
         let (center, half) = mesh
             .center_half_extents()
             .map(|(center, half)| (center, half.max(Vec3::splat(0.01))))
-            .unwrap_or((Vec3::ZERO, kind.half_extents()));
+            .unwrap_or((
+                Vec3::ZERO,
+                kind.map(|kind| kind.half_extents())
+                    .unwrap_or(Vec3::splat(0.5)),
+            ));
         let topology_hash = topology_hash(&mesh);
         let edge_indices: Arc<Vec<(u32, u32)>> = match self.eval_cache.get(&id) {
             Some(previous)
@@ -4284,7 +4401,13 @@ impl Editor {
             && self.pending_edit.is_some()
             && matches!(
                 self.pending_label.as_str(),
-                "Edit material" | "Edit light" | "Edit bone" | "Pose bone" | "Shape value"
+                "Edit material"
+                    | "Edit light"
+                    | "Edit bone"
+                    | "Pose bone"
+                    | "Shape value"
+                    | "Edit curve"
+                    | "Edit text"
             )
         {
             self.commit_pending_edits();
@@ -4336,8 +4459,8 @@ impl Editor {
 
     fn add_slot(&mut self) {
         self.commit_pending_edits();
-        let Some(mesh_id) = self.selected_mesh() else {
-            self.status = "Select a mesh first, then add a slot".to_string();
+        let Some(mesh_id) = self.selected_geometry() else {
+            self.status = "Select a mesh, curve or text first, then add a slot".to_string();
             return;
         };
         let Some(material_id) = self.active_material_id() else {
@@ -4364,8 +4487,8 @@ impl Editor {
 
     fn remove_active_slot(&mut self) {
         self.commit_pending_edits();
-        let Some(mesh_id) = self.selected_mesh() else {
-            self.status = "Select a mesh first".to_string();
+        let Some(mesh_id) = self.selected_geometry() else {
+            self.status = "Select a mesh, curve or text first".to_string();
             return;
         };
         let slots = self
@@ -4374,7 +4497,7 @@ impl Editor {
             .map(|o| o.material_slots.len())
             .unwrap_or(0);
         if slots <= 1 {
-            self.status = "A mesh keeps at least one material slot".to_string();
+            self.status = "An object keeps at least one material slot".to_string();
             return;
         }
         let slot = self.active_slot.min(slots - 1);
@@ -4390,8 +4513,9 @@ impl Editor {
 
     fn use_material_in_active_slot(&mut self) {
         self.commit_pending_edits();
-        let Some(mesh_id) = self.selected_mesh() else {
-            self.status = "Select a mesh first, then use the material in its slot".to_string();
+        let Some(mesh_id) = self.selected_geometry() else {
+            self.status =
+                "Select a mesh, curve or text first, then use the material in its slot".to_string();
             return;
         };
         let Some(material_id) = self.active_material_id() else {
@@ -4634,7 +4758,7 @@ impl Editor {
     /// Status suffix when the scene is near the renderable
     /// object cap, so the limit is visible before it bites.
     fn cap_warning(&self) -> Option<String> {
-        let count = self.mesh_count();
+        let count = self.geometry_count();
         let cap = forge_render::MAX_RENDERABLE_OBJECTS;
         if count >= cap {
             Some(format!("Object limit reached ({count}/{cap})"))
@@ -4653,10 +4777,10 @@ impl Editor {
             self.exit_edit();
         }
         self.commit_pending_edits();
-        if self.mesh_count() >= forge_render::MAX_RENDERABLE_OBJECTS {
+        if self.geometry_count() >= forge_render::MAX_RENDERABLE_OBJECTS {
             self.status = format!(
                 "Object limit reached ({}/{}) — delete something first",
-                self.mesh_count(),
+                self.geometry_count(),
                 forge_render::MAX_RENDERABLE_OBJECTS
             );
             return;
@@ -5080,7 +5204,7 @@ impl Editor {
         }
         self.commit_pending_edits();
         let Some(id) = self
-            .selected_mesh()
+            .selected_geometry()
             .or_else(|| self.selected_light())
             .or_else(|| self.selected_camera())
             .or_else(|| self.selected_armature())
@@ -5091,12 +5215,12 @@ impl Editor {
             .scene
             .subtree_ids(id)
             .iter()
-            .filter(|&&child| self.scene.get(child).is_some_and(|o| o.is_mesh()))
+            .filter(|&&child| self.scene.get(child).is_some_and(|o| o.has_geometry()))
             .count();
-        if self.mesh_count() + subtree_meshes > forge_render::MAX_RENDERABLE_OBJECTS {
+        if self.geometry_count() + subtree_meshes > forge_render::MAX_RENDERABLE_OBJECTS {
             self.status = format!(
                 "Object limit reached ({}/{}) — duplicate would not fit",
-                self.mesh_count(),
+                self.geometry_count(),
                 forge_render::MAX_RENDERABLE_OBJECTS
             );
             return;
@@ -5130,7 +5254,7 @@ impl Editor {
         }
         self.commit_pending_edits();
         let Some(id) = self
-            .selected_mesh()
+            .selected_geometry()
             .or_else(|| self.selected_light())
             .or_else(|| self.selected_camera())
             .or_else(|| self.selected_armature())
@@ -5192,7 +5316,7 @@ fn free_spawn_spot(scene: &Scene, base: Vec3, ignore: ObjectId) -> Vec3 {
     let mut spot = base;
     for _ in 0..16 {
         let occupied = scene.objects().iter().any(|o| {
-            o.is_mesh() && o.id != ignore && (scene.world_location(o.id) - spot).length() < 0.4
+            o.has_geometry() && o.id != ignore && (scene.world_location(o.id) - spot).length() < 0.4
         });
         if !occupied {
             return spot;
@@ -5767,13 +5891,22 @@ impl Editor {
             }
             self.selected_armature()?
         } else if self.mode == Mode::Edit {
-            self.selected_mesh()?
+            if self.curve_edit_active() {
+                // Points/handles move only; Rotate/Scale get
+                // no gizmo (the rail tap explains).
+                if self.active_tool() != Tool::Move {
+                    return None;
+                }
+                self.selected_curve()?
+            } else {
+                self.selected_mesh()?
+            }
         } else {
             let id = self
-                .selected_mesh()
+                .selected_geometry()
                 .or_else(|| self.selected_light())
                 .or_else(|| self.selected_camera())?;
-            if self.active_tool() == Tool::Scale && self.selected_mesh() != Some(id) {
+            if self.active_tool() == Tool::Scale && self.selected_geometry() != Some(id) {
                 return None;
             }
             id
@@ -5786,6 +5919,15 @@ impl Editor {
         // (dragging nothing is never what the user meant).
         let origin = if self.mode == Mode::Rig {
             self.bone_gizmo_origin(id, self.selected_bone?)?
+        } else if self.mode == Mode::Edit && self.curve_edit_active() {
+            let curve = self.scene.get(id).and_then(|o| o.curve.as_ref())?;
+            let point = curve.points.get(self.curve_point?)?;
+            let local = match self.curve_handle {
+                Some(true) => point.handle_right,
+                Some(false) => point.handle_left,
+                None => point.co,
+            };
+            self.scene.world_matrix(id).transform_point3(local)
         } else if self.mode == Mode::Edit {
             let (_, mesh) = self.edit_mesh()?;
             let vertices = derived_vertices(&mesh, &self.edit_selection, self.select_mode);
@@ -5890,7 +6032,7 @@ impl Editor {
             vec2(1.0, 0.0)
         };
         let (_, _, forward) = self.view_camera().basis();
-        let edit_vertices = if self.mode == Mode::Edit {
+        let edit_vertices = if self.mode == Mode::Edit && !self.curve_edit_active() {
             match self.edit_mesh() {
                 Some((_, mesh)) => derived_vertices(&mesh, &self.edit_selection, self.select_mode)
                     .into_iter()
@@ -5932,6 +6074,11 @@ impl Editor {
             edit_vertices,
             bone: if self.mode == Mode::Rig {
                 self.selected_bone
+            } else {
+                None
+            },
+            curve_target: if self.curve_edit_active() {
+                self.curve_point.map(|point| (point, self.curve_handle))
             } else {
                 None
             },
@@ -5982,6 +6129,18 @@ impl Editor {
         let axis_world = drag.axis_world;
         let edit_vertices = drag.edit_vertices.clone();
         let bone = drag.bone;
+        let curve_target = drag.curve_target;
+        let curve_start = curve_target.and_then(|(point, handle)| {
+            drag.start_scene
+                .get(id)
+                .and_then(|o| o.curve.as_ref())
+                .and_then(|curve| curve.points.get(point))
+                .map(|point| match handle {
+                    Some(true) => point.handle_right,
+                    Some(false) => point.handle_left,
+                    None => point.co,
+                })
+        });
         // Pre-read start values from the snapshot, then one
         // scene clone per drag frame (was two).
         let frame = if matches!(self.mode, Mode::Object | Mode::Rig) && self.show_timeline {
@@ -6007,7 +6166,26 @@ impl Editor {
             Some(drag.start_scene.clone())
         };
         self.scene = drag.start_scene.clone();
-        if let (Some(bone), Some(start_bone)) = (bone, start_bone) {
+        if let (Some((point, handle)), Some(start)) = (curve_target, curve_start) {
+            // Curve point/handle drag: world delta along the
+            // axis, converted to curve-local space, applied
+            // from the drag-start position each frame.
+            let inverse = self.scene.world_matrix(id).inverse();
+            let local_delta = inverse.transform_vector3(axis_world * value);
+            if local_delta.is_finite() {
+                if let Some(curve) = self.scene.get_mut(id).and_then(|o| o.curve.as_mut()) {
+                    match handle {
+                        Some(right) => {
+                            let _ = curve.move_handle(point, right, start + local_delta);
+                        }
+                        None => {
+                            let _ = curve.move_point(point, start + local_delta);
+                        }
+                    }
+                }
+            }
+            self.revision += 1;
+        } else if let (Some(bone), Some(start_bone)) = (bone, start_bone) {
             rig_ui::apply_bone_drag(self, (&start_bone, start_pose), id, bone, tool, axis, value);
         } else if edit_vertices.is_empty() {
             apply_gizmo_value_from(
@@ -6116,6 +6294,22 @@ impl Editor {
                 } else {
                     format!("{verb} bone {bone_name} done")
                 };
+        } else if let Some((point, handle)) = drag.curve_target {
+            self.record(
+                &format!(
+                    "Move {} on {name}",
+                    match handle {
+                        Some(_) => "handle",
+                        None => "point",
+                    }
+                ),
+                drag.start_scene,
+            );
+            self.status = format!(
+                "Point {} {} moved",
+                point + 1,
+                if handle.is_some() { "handle" } else { "" }
+            );
         } else if drag.edit_vertices.is_empty() {
             if let Some(channel) = tool_channel(drag.tool) {
                 self.autokey_channel(drag.id, channel);
@@ -6472,6 +6666,8 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     if editor.confirm.is_some() {
         confirm_dialog(ctx, editor);
     }
+    text_dialog(ctx, editor);
+    node_editor_overlay(ctx, editor);
 }
 
 fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
@@ -6517,7 +6713,8 @@ fn top_bar(ui: &mut egui::Ui, editor: &mut Editor, fps: f32) {
                     Stroke::new(1.0, LINE),
                     StrokeKind::Inside,
                 );
-                let mesh_selected = editor.selected_mesh().is_some();
+                let mesh_selected =
+                    editor.selected_mesh().is_some() || editor.selected_curve().is_some();
                 for (i, (label, mode)) in [
                     ("Object", Mode::Object),
                     ("Edit", Mode::Edit),
@@ -6992,7 +7189,6 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
             let rect = ui.max_rect();
             ui.painter()
                 .hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
-            let mesh_selected = editor.selected_mesh().is_some();
             if timeline_open {
                 timeline_strip(ui, editor);
                 return;
@@ -7135,6 +7331,10 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     );
                     return;
                 }
+                if editor.curve_edit_active() {
+                    curve_strip(ui, editor);
+                    return;
+                }
                 if editor.mode == Mode::Edit {
                     // Edit context strip, same fixed slot:
                     // element kind, select all/none, box toggle.
@@ -7191,7 +7391,7 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     editor.show_menu = false;
                 }
                 ui.add_space(2.0);
-                let duplicatable = mesh_selected
+                let duplicatable = editor.selected_geometry().is_some()
                     || editor.selected_light().is_some()
                     || editor.selected_camera().is_some()
                     || editor.selected_armature().is_some();
@@ -7398,7 +7598,14 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                                     editor.box_select = false;
                                     editor.box_cancel();
                                 }
-                                if tool != EditTool::Select
+                                if editor.curve_edit_active()
+                                    && matches!(tool, EditTool::Rotate | EditTool::Scale)
+                                {
+                                    editor.status =
+                                        "Curve points move only — use Move, or Convert to Mesh for vertex tools"
+                                            .to_string();
+                                } else if tool != EditTool::Select
+                                    && !editor.curve_edit_active()
                                     && editor.edit_selection.count(editor.select_mode) == 0
                                 {
                                     editor.status = format!(
@@ -7408,6 +7615,11 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                                 }
                             }
                             ui.add_space(8.0);
+                        }
+                        if editor.curve_edit_active() {
+                            ui.add_space(8.0);
+                            curve_rail(ui, editor);
+                            return;
                         }
                         ui.add_space(8.0);
                         rail_section(ui, "Mesh");
@@ -7562,8 +7774,20 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
             None => {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{} meshes · {} lights · {} cameras · {} armatures",
+                        "{} meshes · {} curves · {} texts · {} lights · {} cameras · {} armatures",
                         editor.mesh_count(),
+                        editor
+                            .scene
+                            .objects()
+                            .iter()
+                            .filter(|o| o.is_curve())
+                            .count(),
+                        editor
+                            .scene
+                            .objects()
+                            .iter()
+                            .filter(|o| o.is_text())
+                            .count(),
                         editor.scene.lights().count(),
                         editor.scene.cameras().count(),
                         editor.scene.armatures().count()
@@ -7635,10 +7859,11 @@ fn tree_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.painter().with_clip_rect(clip).text(
                         pos2(rect.left() + 12.0, rect.center().y),
                         Align2::LEFT_CENTER,
-                        if kind == ObjectKind::Armature {
-                            format!("{name} · Armature")
-                        } else {
-                            name.clone()
+                        match kind {
+                            ObjectKind::Armature => format!("{name} · Armature"),
+                            ObjectKind::Curve => format!("{name} · Curve"),
+                            ObjectKind::Text => format!("{name} · Text"),
+                            _ => name.clone(),
                         },
                         FontId::proportional(14.5),
                         if selected {
@@ -7821,6 +8046,8 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                         ui.add_space(10.0);
                         parent_picker(ui, editor, id);
                     }
+                    ObjectKind::Curve => curve_props(ui, editor, id),
+                    ObjectKind::Text => text_props(ui, editor, id),
                     ObjectKind::Armature => {
                         let bone_count = editor
                             .scene
@@ -7868,10 +8095,10 @@ fn props_panel(ui: &mut egui::Ui, editor: &mut Editor) {
 fn mods_panel(ui: &mut egui::Ui, editor: &mut Editor) {
     right_panel_slot(ui, "ainforge_mods", |ui| {
         panel_title(ui, "Modifiers");
-        let Some(id) = editor.selected_mesh() else {
+        let Some(id) = editor.selected_geometry() else {
             ui.label(
                 egui::RichText::new(
-                    "Select a mesh object to add modifiers. \\
+                    "Select a mesh, curve or text object to add modifiers. \\
                          Camera and Sun have none.",
                 )
                 .color(MUTED),
@@ -8317,8 +8544,8 @@ fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 None
             };
 
-            // -- slots on the selected mesh --
-            match editor.selected_mesh() {
+            // -- slots on the selected geometry --
+            match editor.selected_geometry() {
                 Some(mesh_id) => {
                     let (name, slots) = editor
                         .scene
@@ -8388,7 +8615,7 @@ fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                         ui,
                         "Assign slot to selected faces",
                         ui.available_width(),
-                        editor.mode == Mode::Edit,
+                        editor.mode == Mode::Edit && editor.selected_mesh().is_some(),
                         false,
                     )
                     .clicked()
@@ -8407,7 +8634,7 @@ fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 None => {
                     ui.label(
                         egui::RichText::new(
-                            "Select a mesh to see its material slots. \
+                            "Select a mesh, curve or text to see its material slots. \
                                  The library below still edits.",
                         )
                         .size(12.5)
@@ -8488,7 +8715,7 @@ fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 ui,
                 "Use in active slot",
                 ui.available_width(),
-                editor.selected_mesh().is_some(),
+                editor.selected_geometry().is_some(),
                 false,
             )
             .clicked()
@@ -8531,6 +8758,37 @@ fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     .material(material_id)
                     .map(|m| m.name.clone())
                     .unwrap_or_default();
+            }
+
+            // Node graph entry: full-screen canvas. When a
+            // graph is on, it drives shading and the flat
+            // fields below are the fallback / bake source.
+            ui.add_space(8.0);
+            let nodes_on = material.node_graph.is_some();
+            if button(
+                ui,
+                if nodes_on {
+                    "Nodes: On — Edit"
+                } else {
+                    "Nodes: Off — Create"
+                },
+                ui.available_width(),
+                true,
+                nodes_on,
+            )
+            .clicked()
+            {
+                editor.open_node_editor(material_id);
+                return;
+            }
+            if nodes_on {
+                ui.label(
+                    egui::RichText::new(
+                        "Node graph drives shading. Flat fields below are the fallback if the graph breaks; GLB/OBJ bake a sample of the graph.",
+                    )
+                    .size(12.0)
+                    .color(MUTED),
+                );
             }
 
             // Local copies; write back on change so the
@@ -9308,7 +9566,9 @@ fn parent_picker(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId) {
     let excluded = editor.scene.subtree_ids(id);
     let mut options: Vec<(Option<ObjectId>, String)> = vec![(None, "None".to_string())];
     for candidate in editor.scene.objects() {
-        if candidate.is_mesh() && !excluded.contains(&candidate.id) {
+        if (candidate.has_geometry() || candidate.is_armature())
+            && !excluded.contains(&candidate.id)
+        {
             options.push((Some(candidate.id), candidate.name.clone()));
         }
     }
@@ -10160,6 +10420,7 @@ fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
             draw_light_icons(ui, editor);
             draw_camera_frustums(ui, editor);
             draw_bones(ui, editor);
+            draw_curve_overlay(ui, editor);
             draw_gizmo(ui, editor);
             draw_sculpt_cursor(ui, editor);
             draw_viewcube(ui, editor);
@@ -10456,6 +10717,12 @@ fn menu_panel(ctx: &egui::Context, editor: &mut Editor) {
                             .size(12.5)
                             .color(MUTED),
                         );
+                        if (editor.selected_curve().is_some() || editor.selected_text().is_some())
+                            && menu_button(ui, "Convert to Mesh").clicked()
+                        {
+                            editor.convert_selected_to_mesh();
+                            editor.show_menu = false;
+                        }
                         ui.add_space(10.0);
                         panel_title(ui, &format!("Quality — {}", editor.quality.label()));
                         ui.horizontal(|ui| {
@@ -10693,7 +10960,8 @@ fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
         .show(ctx, |ui| {
             floating_frame().show(ui, |ui| {
                 panel_title(ui, "Add Object");
-                let at_cap = editor.mesh_count() >= forge_render::MAX_RENDERABLE_OBJECTS;
+                let at_cap =
+                    editor.geometry_count() >= forge_render::MAX_RENDERABLE_OBJECTS;
                 for row in PrimitiveKind::ALL.chunks(3) {
                     ui.horizontal(|ui| {
                         for kind in row {
@@ -10711,6 +10979,27 @@ fn add_panel(ctx: &egui::Context, editor: &mut Editor) {
                 if button(ui, "Sculpt Sphere (dense)", 244.0, !at_cap, false).clicked() {
                     editor.add_sculpt_sphere();
                 }
+                ui.add_space(10.0);
+                panel_title(ui, "Curve & Text");
+                ui.horizontal(|ui| {
+                    for preset in CurvePreset::ALL {
+                        if button(ui, preset.label(), 118.0, !at_cap, false).clicked() {
+                            editor.add_curve_action(preset);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if button(ui, "Text", 118.0, !at_cap, false).clicked() {
+                        editor.add_text_action();
+                    }
+                });
+                ui.label(
+                    egui::RichText::new(
+                        "Curves edit points in Edit mode; text uses a stroke font (lowercase shows as uppercase).",
+                    )
+                    .size(12.5)
+                    .color(MUTED),
+                );
                 ui.add_space(10.0);
                 panel_title(ui, "Lights");
                 ui.horizontal(|ui| {
@@ -12360,5 +12649,108 @@ mod tests {
         assert_eq!(editor.scene.cameras().count(), 2);
         editor.undo();
         assert_eq!(editor.scene.cameras().count(), 3);
+    }
+    #[test]
+    fn curve_text_add_edit_convert_and_undo() {
+        let mut editor = Editor::new(None);
+        editor.add_curve_action(CurvePreset::Circle);
+        let curve = editor.selected_curve().expect("curve selected");
+        assert_eq!(editor.geometry_count(), 2);
+        // Frame scene carries it as dynamic geometry.
+        let frame = editor.frame_scene();
+        assert!(frame
+            .objects
+            .iter()
+            .any(|object| object.kind.is_none() && object.mesh.is_some()));
+        editor.set_mode(Mode::Edit);
+        assert!(editor.curve_edit_active());
+        assert_eq!(editor.curve_point, Some(0));
+        editor.curve_add_point();
+        let points = editor
+            .scene
+            .get(curve)
+            .and_then(|o| o.curve.as_ref())
+            .map(|c| c.points.len())
+            .unwrap();
+        assert_eq!(points, 5);
+        editor.curve_delete_point();
+        editor.curve_cycle_handle();
+        editor.curve_toggle_cyclic();
+        assert!(
+            !editor
+                .scene
+                .get(curve)
+                .and_then(|o| o.curve.as_ref())
+                .unwrap()
+                .cyclic
+        );
+        editor.convert_selected_to_mesh();
+        assert!(editor.scene.get(curve).unwrap().is_mesh());
+        assert_eq!(editor.mode, Mode::Object);
+        editor.undo();
+        assert!(editor.scene.get(curve).unwrap().is_curve());
+
+        editor.add_text_action();
+        let text = editor.selected_text().expect("text selected");
+        editor.open_text_dialog(text);
+        editor.text_edit_body = "Hi".to_string();
+        editor.apply_text_dialog();
+        assert_eq!(
+            editor
+                .scene
+                .get(text)
+                .and_then(|o| o.text.as_ref())
+                .unwrap()
+                .body,
+            "Hi"
+        );
+        // Edit mode on text explains instead of entering.
+        editor.set_mode(Mode::Edit);
+        assert_eq!(editor.mode, Mode::Object);
+        editor.convert_selected_to_mesh();
+        assert!(editor.scene.get(text).unwrap().is_mesh());
+    }
+
+    #[test]
+    fn node_editor_session_is_one_undo_entry() {
+        let mut editor = Editor::new(None);
+        let material = editor.active_material_id().unwrap();
+        editor.open_node_editor(material);
+        assert!(editor
+            .scene
+            .material(material)
+            .unwrap()
+            .node_graph
+            .is_some());
+        // Edit inside the session, then close: one entry.
+        if let Some(graph) = editor.node_graph_mut() {
+            let _ = graph.add_node(
+                forge_core::NodeKind::Noise {
+                    scale: 2.0,
+                    detail: 2.0,
+                },
+                [0.0, 0.0],
+            );
+        }
+        editor.node_graph_changed();
+        editor.close_node_editor();
+        assert!(editor.history.can_undo());
+        editor.undo();
+        assert!(
+            editor
+                .scene
+                .material(material)
+                .unwrap()
+                .node_graph
+                .is_none(),
+            "one undo removes the whole session"
+        );
+        editor.redo();
+        assert!(editor
+            .scene
+            .material(material)
+            .unwrap()
+            .node_graph
+            .is_some());
     }
 }

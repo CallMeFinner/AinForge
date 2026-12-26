@@ -838,7 +838,7 @@ mod tests {
         let want = scene.get(ObjectId(0)).unwrap().edited_mesh.clone();
         let text = save_json("Sculpted", &scene, &OrbitCamera::starter()).expect("saves");
         assert!(
-            text.contains(r#""version": 5"#),
+            text.contains(r#""version": 6"#),
             "current version: {text:.80}"
         );
         let (_, loaded, _) = load_json(&text).expect("loads");

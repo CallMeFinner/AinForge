@@ -1,4 +1,5 @@
-//! Scene objects: primitives, lights, and camera objects,
+//! Scene objects: primitives, curves, text, lights, and
+//! camera objects,
 //! plus the scene-level material library and the keyframe
 //! animation (see [`crate::animation`]).
 //!
@@ -6,7 +7,8 @@
 //! local to its parent; world transforms compose up the parent
 //! chain. Meshes, lights, and cameras can be parented under
 //! meshes (a lamp or camera bolted to a moving object); only
-//! meshes can have children. A scene may hold several cameras
+//! geometry objects (meshes, curves, text) and armatures can
+//! have children. A scene may hold several cameras
 //! (or none — render then falls back to the viewport camera).
 
 use std::collections::{HashMap, HashSet};
@@ -15,6 +17,7 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 
 use crate::animation::Animation;
 use crate::camera::{ray_aabb, CameraSettings, Ray};
+use crate::curve::CurveData;
 use crate::edit_mesh::{EditError, EditMesh};
 use crate::material::{Light, LightKind, Material, MaterialId};
 use crate::modifiers::{evaluate, Modifier};
@@ -22,6 +25,7 @@ use crate::rig::{
     normalize_all_weights, normalize_influences, Armature, ArmatureBinding, BoneId, ShapeKey,
     VertexGroup, MAX_DEFORM_VERTICES, MAX_SHAPE_KEYS, MAX_VERTEX_GROUPS,
 };
+use crate::text::TextData;
 
 /// Most material slots one object may hold. Face material
 /// indices are `u16`, so this is a UI sanity cap, not a format
@@ -82,12 +86,44 @@ impl PrimitiveKind {
     }
 }
 
+/// The curve shapes the Add menu offers (Phase 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurvePreset {
+    Curve,
+    Circle,
+    Spiral,
+}
+
+impl CurvePreset {
+    pub const ALL: [Self; 3] = [Self::Curve, Self::Circle, Self::Spiral];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Curve => "Curve",
+            Self::Circle => "Circle Curve",
+            Self::Spiral => "Spiral",
+        }
+    }
+
+    pub fn data(&self) -> CurveData {
+        match self {
+            Self::Curve => CurveData::preset_curve(),
+            Self::Circle => CurveData::preset_circle(),
+            Self::Spiral => CurveData::preset_spiral(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObjectKind {
     Mesh(PrimitiveKind),
     Camera,
     Light(LightKind),
     Armature,
+    /// Bezier curve; data in [`SceneObject::curve`].
+    Curve,
+    /// Stroke-font text; data in [`SceneObject::text`].
+    Text,
 }
 
 /// Local transform. Rotation is Euler XYZ in degrees because that
@@ -160,8 +196,9 @@ pub struct SceneObject {
     /// mesh (edited mesh if present, else the primitive).
     pub modifiers: Vec<Modifier>,
     /// Material slots: indices into the scene material library.
-    /// Meshes always hold at least one; edit-mesh faces name a
-    /// slot by index. Empty for camera and lights.
+    /// Geometry objects (mesh/curve/text) always hold at least
+    /// one; edit-mesh faces name a slot by index. Empty for
+    /// camera, lights and armatures.
     pub material_slots: Vec<MaterialId>,
     /// Light parameters, present exactly when `kind` is
     /// [`ObjectKind::Light`].
@@ -180,6 +217,12 @@ pub struct SceneObject {
     pub vertex_groups: Vec<VertexGroup>,
     /// Armature binding (meshes only, Phase 5).
     pub armature_binding: Option<ArmatureBinding>,
+    /// Curve data, present exactly when `kind` is
+    /// [`ObjectKind::Curve`] (Phase 6).
+    pub curve: Option<CurveData>,
+    /// Text data, present exactly when `kind` is
+    /// [`ObjectKind::Text`] (Phase 6).
+    pub text: Option<TextData>,
 }
 
 impl SceneObject {
@@ -197,6 +240,21 @@ impl SceneObject {
 
     pub fn is_armature(&self) -> bool {
         matches!(self.kind, ObjectKind::Armature)
+    }
+
+    pub fn is_curve(&self) -> bool {
+        matches!(self.kind, ObjectKind::Curve)
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self.kind, ObjectKind::Text)
+    }
+
+    /// True when the object draws real geometry with material
+    /// slots: a mesh, a curve, or text. Fixtures (camera,
+    /// light, armature) have none.
+    pub fn has_geometry(&self) -> bool {
+        self.is_mesh() || self.is_curve() || self.is_text()
     }
 
     /// True when shape keys or an armature binding can deform
@@ -230,9 +288,18 @@ impl SceneObject {
         self.modifiers.iter().any(|m| m.enabled)
     }
 
-    /// The mesh modifiers evaluate over: the edited mesh, or the
-    /// primitive converted. `None` for fixtures.
+    /// The mesh modifiers evaluate over: the edited mesh, the
+    /// primitive converted, or the curve/text evaluation.
+    /// This is the one evaluated-geometry path viewport,
+    /// render, export, picking bounds and thumbnails share.
+    /// `None` for fixtures.
     pub fn base_mesh(&self) -> Option<EditMesh> {
+        if let Some(curve) = &self.curve {
+            return Some(curve.evaluate_mesh());
+        }
+        if let Some(text) = &self.text {
+            return Some(text.evaluate_mesh());
+        }
         let kind = self.primitive()?;
         Some(match &self.edited_mesh {
             Some(mesh) => mesh.clone(),
@@ -254,17 +321,25 @@ impl SceneObject {
     /// extruded or arrayed object bounds where it actually is.
     /// Falls back to the primitive bounds if evaluation fails.
     pub fn local_bounds(&self) -> Option<(Vec3, Vec3)> {
-        let kind = self.primitive()?;
-        if self.is_edited() || self.has_active_modifiers() {
-            if let Some(Ok(mesh)) = self.evaluated_mesh() {
-                if let Some((center, half)) = mesh.center_half_extents() {
-                    // A flat edited plane still needs pickable
-                    // thickness, same as the primitive bound.
-                    return Some((center, half.max(Vec3::splat(0.01))));
-                }
+        if !self.has_geometry() {
+            return None;
+        }
+        if self.is_mesh() && !self.is_edited() && !self.has_active_modifiers() {
+            // Pristine primitive: fixed bounds, no evaluation.
+            let kind = self.primitive()?;
+            return Some((Vec3::ZERO, kind.half_extents()));
+        }
+        if let Some(Ok(mesh)) = self.evaluated_mesh() {
+            if let Some((center, half)) = mesh.center_half_extents() {
+                // A flat edited plane (or flat text) still
+                // needs pickable thickness.
+                return Some((center, half.max(Vec3::splat(0.01))));
             }
         }
-        Some((Vec3::ZERO, kind.half_extents()))
+        // Empty geometry (blank text) or a failed modifier
+        // stack: a small pickable box at the origin so the
+        // object can still be selected and fixed.
+        Some((Vec3::ZERO, Vec3::new(0.5, 0.5, 0.05)))
     }
 }
 
@@ -409,6 +484,8 @@ impl Scene {
                 shape_keys: Vec::new(),
                 vertex_groups: Vec::new(),
                 armature_binding: None,
+                curve: None,
+                text: None,
             },
             SceneObject {
                 id: ObjectId(1),
@@ -426,6 +503,8 @@ impl Scene {
                 shape_keys: Vec::new(),
                 vertex_groups: Vec::new(),
                 armature_binding: None,
+                curve: None,
+                text: None,
             },
             SceneObject {
                 id: ObjectId(2),
@@ -443,6 +522,8 @@ impl Scene {
                 shape_keys: Vec::new(),
                 vertex_groups: Vec::new(),
                 armature_binding: None,
+                curve: None,
+                text: None,
             },
         ];
         Self {
@@ -561,7 +642,7 @@ impl Scene {
             return false;
         }
         match self.get_mut(object) {
-            Some(object) if object.is_mesh() && slot < object.material_slots.len() => {
+            Some(object) if object.has_geometry() && slot < object.material_slots.len() => {
                 object.material_slots[slot] = material;
                 true
             }
@@ -573,7 +654,7 @@ impl Scene {
     pub fn add_material_slot(&mut self, object: ObjectId, material: MaterialId) -> Option<usize> {
         self.material(material)?;
         let object = self.get_mut(object)?;
-        if !object.is_mesh() || object.material_slots.len() >= MAX_MATERIAL_SLOTS {
+        if !object.has_geometry() || object.material_slots.len() >= MAX_MATERIAL_SLOTS {
             return None;
         }
         object.material_slots.push(material);
@@ -587,7 +668,7 @@ impl Scene {
         let Some(object) = self.get_mut(object) else {
             return false;
         };
-        if !object.is_mesh()
+        if !object.has_geometry()
             || object.material_slots.len() <= 1
             || slot >= object.material_slots.len()
         {
@@ -817,6 +898,8 @@ impl Scene {
             shape_keys: Vec::new(),
             vertex_groups: Vec::new(),
             armature_binding: None,
+            curve: None,
+            text: None,
         });
         self.selected = Some(id);
         id
@@ -849,6 +932,8 @@ impl Scene {
             shape_keys: Vec::new(),
             vertex_groups: Vec::new(),
             armature_binding: None,
+            curve: None,
+            text: None,
         });
         self.selected = Some(id);
         id
@@ -878,6 +963,8 @@ impl Scene {
             shape_keys: Vec::new(),
             vertex_groups: Vec::new(),
             armature_binding: None,
+            curve: None,
+            text: None,
         });
         self.selected = Some(id);
         id
@@ -905,6 +992,8 @@ impl Scene {
             shape_keys: Vec::new(),
             vertex_groups: Vec::new(),
             armature_binding: None,
+            curve: None,
+            text: None,
         });
         self.selected = Some(id);
         id
@@ -912,6 +1001,103 @@ impl Scene {
 
     pub fn armatures(&self) -> impl Iterator<Item = &SceneObject> {
         self.objects.iter().filter(|o| o.is_armature())
+    }
+
+    fn first_material(&self) -> MaterialId {
+        self.materials
+            .first()
+            .map(|m| m.id)
+            .unwrap_or(MaterialId(0))
+    }
+
+    /// Add a curve preset in the XY plane at z = 1, selected,
+    /// on the first library material (slot 0).
+    pub fn add_curve(&mut self, preset: CurvePreset) -> ObjectId {
+        let id = self.fresh_id();
+        let name = self.unique_name(preset.label());
+        let material = self.first_material();
+        self.objects.push(SceneObject {
+            id,
+            name,
+            kind: ObjectKind::Curve,
+            transform: Transform::at(Vec3::new(0.0, 0.0, 1.0)),
+            visible: true,
+            parent: None,
+            edited_mesh: None,
+            modifiers: Vec::new(),
+            material_slots: vec![material],
+            light: None,
+            camera: None,
+            armature: None,
+            shape_keys: Vec::new(),
+            vertex_groups: Vec::new(),
+            armature_binding: None,
+            curve: Some(preset.data()),
+            text: None,
+        });
+        self.selected = Some(id);
+        id
+    }
+
+    /// Add a text object ("Text", stroke font), selected, on
+    /// the first library material. The offset roughly centers
+    /// the default word on the origin.
+    pub fn add_text(&mut self) -> ObjectId {
+        let id = self.fresh_id();
+        let name = self.unique_name("Text");
+        let material = self.first_material();
+        self.objects.push(SceneObject {
+            id,
+            name,
+            kind: ObjectKind::Text,
+            transform: Transform::at(Vec3::new(-1.4, -0.5, 1.0)),
+            visible: true,
+            parent: None,
+            edited_mesh: None,
+            modifiers: Vec::new(),
+            material_slots: vec![material],
+            light: None,
+            camera: None,
+            armature: None,
+            shape_keys: Vec::new(),
+            vertex_groups: Vec::new(),
+            armature_binding: None,
+            curve: None,
+            text: Some(TextData::default()),
+        });
+        self.selected = Some(id);
+        id
+    }
+
+    /// Convert a curve or text object to an editable mesh:
+    /// the evaluated geometry becomes the edited mesh and the
+    /// curve/text data goes away. The modifier stack stays and
+    /// now evaluates over the baked mesh, exactly as it did
+    /// over the curve/text evaluation, so the shape on screen
+    /// does not change. The primitive kind becomes Cube as a
+    /// placeholder (the edited mesh is the real shape; the
+    /// kind only names the Roblox Part placeholder). Refused
+    /// (false, unchanged) for non-curve/text objects and for
+    /// empty geometry (blank text). The caller records undo.
+    pub fn convert_to_mesh(&mut self, id: ObjectId) -> bool {
+        let Some(object) = self.get(id) else {
+            return false;
+        };
+        if !object.is_curve() && !object.is_text() {
+            return false;
+        }
+        let Some(mesh) = object.base_mesh() else {
+            return false;
+        };
+        if mesh.faces.is_empty() || mesh.validate().is_err() {
+            return false;
+        }
+        let object = self.get_mut(id).expect("object still exists");
+        object.kind = ObjectKind::Mesh(PrimitiveKind::Cube);
+        object.edited_mesh = Some(mesh);
+        object.curve = None;
+        object.text = None;
+        true
     }
 
     /// Root first, then descendants in scene order (depth-first).
@@ -1161,14 +1347,21 @@ impl Scene {
         let Some(object) = self.get(id) else {
             return Ok(false);
         };
-        if !object.is_mesh() || object.modifiers.is_empty() {
+        if !object.has_geometry() || object.modifiers.is_empty() {
             return Ok(false);
         }
         let evaluated = object
             .evaluated_mesh()
-            .expect("mesh object has a base mesh")?;
+            .expect("geometry object has a base mesh")?;
         let vertex_count = evaluated.vertices.len();
         let object = self.get_mut(id).expect("object still exists");
+        if object.is_curve() || object.is_text() {
+            // Baking a curve/text stack converts it to a mesh,
+            // same placeholder-kind rule as convert_to_mesh.
+            object.kind = ObjectKind::Mesh(PrimitiveKind::Cube);
+            object.curve = None;
+            object.text = None;
+        }
         object.edited_mesh = Some(evaluated);
         object.modifiers.clear();
         // Shape deltas and weights were parallel to the old
@@ -1200,12 +1393,13 @@ impl Scene {
         true
     }
 
-    /// Every effectively-visible mesh with its world matrix, in
+    /// Every effectively-visible geometry object (mesh, curve,
+    /// text) with its world matrix, in
     /// one tree walk. The frame loop uses this instead of calling
     /// `effectively_visible` + `world_matrix` per object, which
     /// re-walked the parent chain (with fresh HashSet/Vec
     /// allocations) for every object every frame.
-    pub fn visible_mesh_world_matrices(&self) -> Vec<(ObjectId, PrimitiveKind, Mat4)> {
+    pub fn visible_mesh_world_matrices(&self) -> Vec<(ObjectId, Option<PrimitiveKind>, Mat4)> {
         self.visible_mesh_world_matrices_at(None)
     }
 
@@ -1214,7 +1408,7 @@ impl Scene {
     pub fn visible_mesh_world_matrices_at(
         &self,
         frame: Option<f32>,
-    ) -> Vec<(ObjectId, PrimitiveKind, Mat4)> {
+    ) -> Vec<(ObjectId, Option<PrimitiveKind>, Mat4)> {
         let mut children: HashMap<Option<ObjectId>, Vec<&SceneObject>> = HashMap::new();
         for object in &self.objects {
             children.entry(object.parent).or_default().push(object);
@@ -1242,10 +1436,10 @@ impl Scene {
             };
             let world = parent_world * local.matrix();
             let visible = ancestors_visible && object.visible;
-            if visible {
-                if let Some(kind) = object.primitive() {
-                    out.push((object.id, kind, world));
-                }
+            if visible && object.has_geometry() {
+                // Kind is Some only for meshes; curve/text
+                // always draw their evaluated mesh.
+                out.push((object.id, object.primitive(), world));
             }
             if let Some(kids) = children.get(&Some(object.id)) {
                 for kid in kids.iter().rev() {
@@ -1258,7 +1452,8 @@ impl Scene {
 
     /// Reparent (or unparent with `None`) keeping the world
     /// transform, so the object does not jump on screen. Only
-    /// meshes can be parents; meshes, lights, and cameras can
+    /// geometry objects and armatures can be parents; meshes,
+    /// curves, text, lights, and cameras can
     /// all be children. Rejects self-parenting and cycles. Also
     /// rejects a parent whose world matrix is singular (a zero or
     /// near-zero scale axis in its chain): keeping the world
@@ -1271,7 +1466,7 @@ impl Scene {
         }
         if let Some(parent_id) = parent {
             match self.get(parent_id) {
-                Some(object) if object.is_mesh() || object.is_armature() => {}
+                Some(object) if object.has_geometry() || object.is_armature() => {}
                 _ => return false,
             }
             if self.subtree_ids(id).contains(&parent_id) {
@@ -2396,5 +2591,56 @@ mod tests {
         scene.get_mut(armature).unwrap().transform.location = Vec3::new(3.0, 0.0, 0.0);
         let moved = scene.deformed_mesh_at(cube, None).unwrap().unwrap();
         assert!(close(moved.vertices[index], Vec3::new(4.0, 1.0, 1.0)));
+    }
+    #[test]
+    fn curve_and_text_objects_evaluate_pick_and_convert() {
+        let mut scene = Scene::starter();
+        let curve = scene.add_curve(CurvePreset::Circle);
+        let object = scene.get(curve).unwrap();
+        assert!(object.is_curve() && object.has_geometry());
+        assert_eq!(object.material_slots, vec![MaterialId(0)]);
+        let mesh = object.evaluated_mesh().unwrap().unwrap();
+        assert!(!mesh.faces.is_empty());
+        assert!(object.local_bounds().is_some());
+        // Visible list carries it with no primitive kind.
+        assert!(scene
+            .visible_mesh_world_matrices()
+            .iter()
+            .any(|(id, kind, _)| *id == curve && kind.is_none()));
+        // Picking through the bounds finds it (starter cube
+        // hidden so it does not win the ray).
+        scene.get_mut(ObjectId(0)).unwrap().visible = false;
+        let ray = Ray {
+            origin: Vec3::new(1.0, 0.0, 6.0),
+            dir: Vec3::new(0.0, 0.0, -1.0),
+        };
+        assert_eq!(scene.pick(ray), Some(curve));
+        // Slots work on curve/text.
+        let material = scene.add_material();
+        assert!(scene.set_slot_material(curve, 0, material));
+        // Convert keeps slots, drops curve data, keeps shape.
+        let before_faces = mesh.faces.len();
+        assert!(scene.convert_to_mesh(curve));
+        let object = scene.get(curve).unwrap();
+        assert!(object.is_mesh() && object.curve.is_none());
+        assert_eq!(
+            object.edited_mesh.as_ref().unwrap().faces.len(),
+            before_faces
+        );
+        assert_eq!(object.material_slots, vec![material]);
+        assert!(!scene.convert_to_mesh(curve), "already a mesh");
+
+        let text = scene.add_text();
+        let object = scene.get(text).unwrap();
+        assert!(object.is_text());
+        assert!(!object.base_mesh().unwrap().faces.is_empty());
+        // Blank text refuses conversion (no geometry to bake)
+        // but still has pickable bounds.
+        scene.get_mut(text).unwrap().text.as_mut().unwrap().body = " ".to_string();
+        assert!(scene.get(text).unwrap().local_bounds().is_some());
+        assert!(!scene.convert_to_mesh(text));
+        // Parenting under a curve works like under a mesh.
+        let spiral = scene.add_curve(CurvePreset::Spiral);
+        assert!(scene.set_parent(text, Some(spiral)));
     }
 }

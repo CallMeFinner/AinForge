@@ -1,4 +1,4 @@
-//! `.aforge` project files: JSON, format version 5.
+//! `.aforge` project files: JSON, format version 6.
 //!
 //! Shape: `{"format":"aforge","version":4,"name":...,"camera":
 //! {target,yaw,pitch,distance},"selected":id|null,"next_id":n,
@@ -25,13 +25,15 @@
 //! meshes, keyframed like anything else — or none at all.
 //! Version 5 adds armature objects (bones, pose), vertex
 //! groups, armature bindings, shape keys, and bone/shape
-//! animation tracks.
+//! animation tracks. Version 6 adds curve and text objects
+//! and per-material node graphs.
 //! Older files still load: their `"SunLight"` fixture migrates
 //! to a real sun light with the old fixed direction, every mesh
 //! gets slot 0 of a fresh default material, the single camera
 //! fixture gets default lens settings and is aimed at the saved
 //! viewport target (its old rotation meant nothing), animation
-//! starts empty at 24 fps, and saving always writes version 5.
+//! starts empty at 24 fps, node graphs start absent
+//! (flat materials), and saving always writes version 6.
 //! Fields from a newer version in an older file are rejected
 //! rather than half-read.
 //!
@@ -60,8 +62,10 @@ use crate::animation::{
     Animation, BoneTrack, Interpolation, Keyframe, ObjectAnimation, ShapeTrack,
 };
 use crate::camera::{CameraSettings, OrbitCamera, MAX_DISTANCE, MAX_PITCH, MIN_DISTANCE};
+use crate::curve::{CurveData, CurvePoint, HandleType};
 use crate::edit_mesh::EditMesh;
 use crate::material::{Light, LightKind, Material, MaterialId, TextureData, TextureFormat};
+use crate::material_nodes::{Connection, MathOp, Node, NodeGraph, NodeId, NodeKind};
 use crate::modifiers::{Axis, Modifier, ModifierKind};
 use crate::rig::{
     Armature, ArmatureBinding, Bone, BoneId, ShapeKey, VertexGroup, MAX_BONES, MAX_SHAPE_KEYS,
@@ -71,12 +75,13 @@ use crate::scene::{
     camera_transform_at, ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform,
     MAX_MATERIAL_SLOTS,
 };
+use crate::text::{TextAlign, TextData};
 
 const FORMAT_NAME: &str = "aforge";
 /// Written by save. Load also accepts versions 1 (pre-edit-mode),
-/// 2 (pre-materials), 3 (pre-animation/cameras), and 4
-/// (pre-rigging), migrating.
-const FORMAT_VERSION: u32 = 5;
+/// 2 (pre-materials), 3 (pre-animation/cameras), 4
+/// (pre-rigging), and 5 (pre-curve/text/nodes), migrating.
+const FORMAT_VERSION: u32 = 6;
 const OLDEST_SUPPORTED_VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile file from exhausting the
 /// phone: a cloud project is at most 1 MiB, so a mesh past these
@@ -88,6 +93,8 @@ const MAX_MATERIALS: usize = 256;
 const MAX_LIGHTS: usize = 64;
 const MAX_CAMERAS: usize = 64;
 const MAX_ARMATURES: usize = 64;
+const MAX_CURVES: usize = 64;
+const MAX_TEXTS: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 struct ProjectFile {
@@ -249,6 +256,190 @@ struct MaterialFile {
     emissive_strength: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     texture: Option<TextureFile>,
+    /// Version 6 material node graph; absent = flat material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_graph: Option<NodeGraphFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NodeGraphFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nodes: Vec<NodeFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    connections: Vec<ConnectionFile>,
+    #[serde(default)]
+    next_id: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NodeFile {
+    id: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    pos: [f32; 2],
+    #[serde(flatten)]
+    kind: NodeKindFile,
+}
+
+/// One node kind in the file. The `type` tag names the kind;
+/// parameters sit beside it so the file stays readable.
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum NodeKindFile {
+    Output,
+    Color {
+        rgba: [f32; 4],
+    },
+    Value {
+        value: f32,
+    },
+    MixColor {
+        factor: f32,
+    },
+    Noise {
+        scale: f32,
+        detail: f32,
+    },
+    Gradient,
+    Checker {
+        scale: f32,
+        color_a: [f32; 4],
+        color_b: [f32; 4],
+    },
+    ImageTexture,
+    Bump {
+        strength: f32,
+    },
+    Math {
+        op: String,
+    },
+    Fresnel {
+        power: f32,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+struct ConnectionFile {
+    from_node: u32,
+    from_socket: String,
+    to_node: u32,
+    to_socket: String,
+}
+
+impl From<&NodeGraph> for NodeGraphFile {
+    fn from(graph: &NodeGraph) -> Self {
+        Self {
+            nodes: graph
+                .nodes
+                .iter()
+                .map(|node| NodeFile {
+                    id: node.id.0,
+                    name: node.name.clone(),
+                    pos: node.pos,
+                    kind: match node.kind {
+                        NodeKind::Output => NodeKindFile::Output,
+                        NodeKind::Color { rgba } => NodeKindFile::Color { rgba },
+                        NodeKind::Value { value } => NodeKindFile::Value { value },
+                        NodeKind::MixColor { factor } => NodeKindFile::MixColor { factor },
+                        NodeKind::Noise { scale, detail } => NodeKindFile::Noise { scale, detail },
+                        NodeKind::Gradient => NodeKindFile::Gradient,
+                        NodeKind::Checker {
+                            scale,
+                            color_a,
+                            color_b,
+                        } => NodeKindFile::Checker {
+                            scale,
+                            color_a,
+                            color_b,
+                        },
+                        NodeKind::ImageTexture => NodeKindFile::ImageTexture,
+                        NodeKind::Bump { strength } => NodeKindFile::Bump { strength },
+                        NodeKind::Math { op } => NodeKindFile::Math {
+                            op: op.label().to_string(),
+                        },
+                        NodeKind::Fresnel { power } => NodeKindFile::Fresnel { power },
+                    },
+                })
+                .collect(),
+            connections: graph
+                .connections
+                .iter()
+                .map(|connection| ConnectionFile {
+                    from_node: connection.from_node.0,
+                    from_socket: connection.from_socket.clone(),
+                    to_node: connection.to_node.0,
+                    to_socket: connection.to_socket.clone(),
+                })
+                .collect(),
+            next_id: graph.next_id,
+        }
+    }
+}
+
+impl TryFrom<&NodeGraphFile> for NodeGraph {
+    type Error = String;
+
+    fn try_from(file: &NodeGraphFile) -> Result<Self, String> {
+        let mut nodes = Vec::with_capacity(file.nodes.len());
+        for node in &file.nodes {
+            let kind = match &node.kind {
+                NodeKindFile::Output => NodeKind::Output,
+                NodeKindFile::Color { rgba } => NodeKind::Color { rgba: *rgba },
+                NodeKindFile::Value { value } => NodeKind::Value { value: *value },
+                NodeKindFile::MixColor { factor } => NodeKind::MixColor { factor: *factor },
+                NodeKindFile::Noise { scale, detail } => NodeKind::Noise {
+                    scale: *scale,
+                    detail: *detail,
+                },
+                NodeKindFile::Gradient => NodeKind::Gradient,
+                NodeKindFile::Checker {
+                    scale,
+                    color_a,
+                    color_b,
+                } => NodeKind::Checker {
+                    scale: *scale,
+                    color_a: *color_a,
+                    color_b: *color_b,
+                },
+                NodeKindFile::ImageTexture => NodeKind::ImageTexture,
+                NodeKindFile::Bump { strength } => NodeKind::Bump {
+                    strength: *strength,
+                },
+                NodeKindFile::Math { op } => NodeKind::Math {
+                    op: MathOp::from_label(op)
+                        .ok_or_else(|| format!("unknown math op {op:?} in project"))?,
+                },
+                NodeKindFile::Fresnel { power } => NodeKind::Fresnel { power: *power },
+            };
+            nodes.push(Node {
+                id: NodeId(node.id),
+                kind,
+                pos: node.pos,
+                name: if node.name.is_empty() {
+                    kind.label().to_string()
+                } else {
+                    node.name.clone()
+                },
+            });
+        }
+        let graph = NodeGraph {
+            nodes,
+            connections: file
+                .connections
+                .iter()
+                .map(|connection| Connection {
+                    from_node: NodeId(connection.from_node),
+                    from_socket: connection.from_socket.clone(),
+                    to_node: NodeId(connection.to_node),
+                    to_socket: connection.to_socket.clone(),
+                })
+                .collect(),
+            next_id: file.next_id,
+        };
+        graph.validate()?;
+        Ok(graph)
+    }
 }
 
 fn default_base_color() -> [f32; 4] {
@@ -377,6 +568,72 @@ struct ObjectFile {
     /// Version 5 armature binding (meshes only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     armature_binding: Option<BindingFile>,
+    /// Version 6 curve data (curve objects only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    curve: Option<CurveFile>,
+    /// Version 6 text data (text objects only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text: Option<TextFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CurveFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    points: Vec<CurvePointFile>,
+    #[serde(default)]
+    cyclic: bool,
+    #[serde(default = "default_curve_resolution")]
+    resolution: u32,
+    #[serde(default)]
+    bevel_depth: f32,
+    #[serde(default)]
+    bevel_resolution: u32,
+    #[serde(default)]
+    extrude: f32,
+    #[serde(default = "default_visible_f32")]
+    taper: f32,
+}
+
+fn default_curve_resolution() -> u32 {
+    12
+}
+
+#[derive(Serialize, Deserialize)]
+struct CurvePointFile {
+    co: [f32; 3],
+    #[serde(default)]
+    handle_left: [f32; 3],
+    #[serde(default)]
+    handle_right: [f32; 3],
+    #[serde(default = "default_handle_type")]
+    handle_type: String,
+}
+
+fn default_handle_type() -> String {
+    HandleType::Auto.label().to_string()
+}
+
+#[derive(Serialize, Deserialize)]
+struct TextFile {
+    #[serde(default)]
+    body: String,
+    #[serde(default = "default_visible_f32")]
+    size: f32,
+    #[serde(default)]
+    extrude: f32,
+    #[serde(default)]
+    bevel: f32,
+    #[serde(default = "default_text_align")]
+    align: String,
+    #[serde(default = "default_line_spacing")]
+    line_spacing: f32,
+}
+
+fn default_text_align() -> String {
+    TextAlign::Left.label().to_string()
+}
+fn default_line_spacing() -> f32 {
+    1.25
 }
 
 #[derive(Serialize, Deserialize)]
@@ -553,6 +810,8 @@ fn validate_objects(
     let mut cameras = 0;
     let mut lights = 0;
     let mut armatures = 0;
+    let mut curves = 0;
+    let mut texts = 0;
     for object in objects {
         if !seen_ids.insert(object.id) {
             return Err(format!("duplicate object id {} in project", object.id.0));
@@ -565,6 +824,8 @@ fn validate_objects(
             ObjectKind::Light(_) => lights += 1,
             ObjectKind::Mesh(_) => {}
             ObjectKind::Armature => armatures += 1,
+            ObjectKind::Curve => curves += 1,
+            ObjectKind::Text => texts += 1,
         }
         let transform = &object.transform;
         if !transform.location.is_finite()
@@ -588,15 +849,49 @@ fn validate_objects(
         }
         if !object.is_mesh()
             && (object.edited_mesh.is_some()
-                || !object.modifiers.is_empty()
                 || !object.shape_keys.is_empty()
                 || !object.vertex_groups.is_empty()
                 || object.armature_binding.is_some())
         {
             return Err(format!(
-                "non-mesh object {} ({:?}) must not have an edited mesh, modifiers, shape keys, vertex groups, or an armature binding in project",
+                "non-mesh object {} ({:?}) must not have an edited mesh, shape keys, vertex groups, or an armature binding in project",
                 object.id.0, object.name
             ));
+        }
+        if !object.has_geometry() && !object.modifiers.is_empty() {
+            return Err(format!(
+                "fixture object {} ({:?}) must not have modifiers in project",
+                object.id.0, object.name
+            ));
+        }
+        // Curve/text data exactly on its kind, inside its caps.
+        match (object.is_curve(), &object.curve) {
+            (true, Some(curve)) => {
+                curve.validate().map_err(|error| {
+                    format!("curve object {} ({:?}): {error}", object.id.0, object.name)
+                })?;
+            }
+            (false, None) => {}
+            _ => {
+                return Err(format!(
+                    "object {} ({:?}) curve data does not match its kind in project",
+                    object.id.0, object.name
+                ));
+            }
+        }
+        match (object.is_text(), &object.text) {
+            (true, Some(text)) => {
+                text.validate().map_err(|error| {
+                    format!("text object {} ({:?}): {error}", object.id.0, object.name)
+                })?;
+            }
+            (false, None) => {}
+            _ => {
+                return Err(format!(
+                    "object {} ({:?}) text data does not match its kind in project",
+                    object.id.0, object.name
+                ));
+            }
         }
         // Bones exactly on armature objects, valid chain.
         match (object.is_armature(), &object.armature) {
@@ -692,13 +987,13 @@ fn validate_objects(
                 }
             }
         }
-        // Material slots: meshes hold 1..=cap real materials,
-        // everything else holds none.
-        if object.is_mesh() {
+        // Material slots: geometry holds 1..=cap real
+        // materials, everything else holds none.
+        if object.has_geometry() {
             if object.material_slots.is_empty() || object.material_slots.len() > MAX_MATERIAL_SLOTS
             {
                 return Err(format!(
-                    "mesh object {} ({:?}) must have 1 to {MAX_MATERIAL_SLOTS} material slots in project",
+                    "geometry object {} ({:?}) must have 1 to {MAX_MATERIAL_SLOTS} material slots in project",
                     object.id.0, object.name
                 ));
             }
@@ -712,7 +1007,7 @@ fn validate_objects(
             }
         } else if !object.material_slots.is_empty() {
             return Err(format!(
-                "non-mesh object {} ({:?}) must not have material slots in project",
+                "fixture object {} ({:?}) must not have material slots in project",
                 object.id.0, object.name
             ));
         }
@@ -788,6 +1083,16 @@ fn validate_objects(
             "project has {armatures} armatures, over the {MAX_ARMATURES} cap"
         ));
     }
+    if curves > MAX_CURVES {
+        return Err(format!(
+            "project has {curves} curves, over the {MAX_CURVES} cap"
+        ));
+    }
+    if texts > MAX_TEXTS {
+        return Err(format!(
+            "project has {texts} text objects, over the {MAX_TEXTS} cap"
+        ));
+    }
     if lights > MAX_LIGHTS {
         return Err(format!(
             "project has {lights} lights, over the {MAX_LIGHTS} cap"
@@ -806,10 +1111,12 @@ fn validate_objects(
             }
             seen.push(parent_id);
             match objects.iter().find(|o| o.id == parent_id) {
-                Some(parent) if parent.is_mesh() || parent.is_armature() => current = parent.parent,
+                Some(parent) if parent.has_geometry() || parent.is_armature() => {
+                    current = parent.parent
+                }
                 Some(parent) => {
                     return Err(format!(
-                        "object {} is parented under non-mesh/armature {} ({:?}) in project",
+                        "object {} is parented under fixture {} ({:?}) in project",
                         object.id.0, parent.id.0, parent.name
                     ))
                 }
@@ -945,6 +1252,7 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     format: texture.format.label().to_string(),
                     data: base64::engine::general_purpose::STANDARD.encode(&texture.encoded),
                 }),
+                node_graph: material.node_graph.as_ref().map(NodeGraphFile::from),
             })
             .collect(),
         next_material_id: scene.next_material_id(),
@@ -959,6 +1267,8 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     ObjectKind::Camera => "Camera".to_string(),
                     ObjectKind::Light(_) => "Light".to_string(),
                     ObjectKind::Armature => "Armature".to_string(),
+                    ObjectKind::Curve => "Curve".to_string(),
+                    ObjectKind::Text => "Text".to_string(),
                 },
                 location: object.transform.location.to_array(),
                 rotation_deg: object.transform.rotation_deg.to_array(),
@@ -1022,6 +1332,32 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     armature: binding.armature.0,
                     bind_mesh_world: binding.bind_mesh_world.to_cols_array(),
                     bind_armature_world: binding.bind_armature_world.to_cols_array(),
+                }),
+                curve: object.curve.as_ref().map(|curve| CurveFile {
+                    points: curve
+                        .points
+                        .iter()
+                        .map(|point| CurvePointFile {
+                            co: point.co.to_array(),
+                            handle_left: point.handle_left.to_array(),
+                            handle_right: point.handle_right.to_array(),
+                            handle_type: point.handle_type.label().to_string(),
+                        })
+                        .collect(),
+                    cyclic: curve.cyclic,
+                    resolution: curve.resolution,
+                    bevel_depth: curve.bevel_depth,
+                    bevel_resolution: curve.bevel_resolution,
+                    extrude: curve.extrude,
+                    taper: curve.taper,
+                }),
+                text: object.text.as_ref().map(|text| TextFile {
+                    body: text.body.clone(),
+                    size: text.size,
+                    extrude: text.extrude,
+                    bevel: text.bevel,
+                    align: text.align.label().to_string(),
+                    line_spacing: text.line_spacing,
                 }),
             })
             .collect(),
@@ -1106,6 +1442,23 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             return Err(format!("project has rigging data but is version {version}"));
         }
     }
+    if version < 6 {
+        let has_phase6 = file
+            .materials
+            .iter()
+            .any(|material| material.node_graph.is_some())
+            || file.objects.iter().any(|object| {
+                object.curve.is_some()
+                    || object.text.is_some()
+                    || object.kind == "Curve"
+                    || object.kind == "Text"
+            });
+        if has_phase6 {
+            return Err(format!(
+                "project has curve/text/node data but is version {version}"
+            ));
+        }
+    }
     // Material library. Versions 1/2 predate materials: they
     // migrate to one default material every mesh slots into.
     // A version 3 file must carry its library.
@@ -1135,6 +1488,13 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             }
             None => None,
         };
+        let node_graph = match &material.node_graph {
+            Some(graph) => Some(
+                NodeGraph::try_from(graph)
+                    .map_err(|error| format!("material {:?} node graph: {error}", material.name))?,
+            ),
+            None => None,
+        };
         materials.push(Material {
             id: MaterialId(material.id),
             name: if material.name.is_empty() {
@@ -1148,6 +1508,7 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             emissive: material.emissive,
             emissive_strength: material.emissive_strength,
             texture,
+            node_graph,
         });
     }
     if version < 3 {
@@ -1165,6 +1526,8 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
         let kind = match object.kind.as_str() {
             "Camera" => ObjectKind::Camera,
             "Armature" => ObjectKind::Armature,
+            "Curve" => ObjectKind::Curve,
+            "Text" => ObjectKind::Text,
             "SunLight" => ObjectKind::Light(LightKind::Sun),
             "Light" => {
                 let light = object.light.as_ref().ok_or_else(|| {
@@ -1221,7 +1584,10 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
         for modifier in &object.modifiers {
             modifiers.push(Modifier::try_from(modifier)?);
         }
-        let material_slots: Vec<MaterialId> = if matches!(kind, ObjectKind::Mesh(_)) {
+        let material_slots: Vec<MaterialId> = if matches!(
+            kind,
+            ObjectKind::Mesh(_) | ObjectKind::Curve | ObjectKind::Text
+        ) {
             if object.material_slots.is_empty() {
                 // Pre-material file (or a hand-edited v3 mesh):
                 // slot into the first library material.
@@ -1350,6 +1716,55 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
                 bind_mesh_world: Mat4::from_cols_array(&binding.bind_mesh_world),
                 bind_armature_world: Mat4::from_cols_array(&binding.bind_armature_world),
             });
+        // Curve/text data rides through as written so
+        // validation can reject it on the wrong kind; a curve
+        // or text object without data (hand-edited) gets the
+        // preset/default so it still opens as something real.
+        let curve = match &object.curve {
+            Some(file_curve) => {
+                let mut points = Vec::with_capacity(file_curve.points.len());
+                for point in &file_curve.points {
+                    points.push(CurvePoint {
+                        co: Vec3::from_array(point.co),
+                        handle_left: Vec3::from_array(point.handle_left),
+                        handle_right: Vec3::from_array(point.handle_right),
+                        handle_type: HandleType::from_label(&point.handle_type).ok_or_else(
+                            || {
+                                format!(
+                                    "unknown curve handle type {:?} in project",
+                                    point.handle_type
+                                )
+                            },
+                        )?,
+                    });
+                }
+                Some(CurveData {
+                    points,
+                    cyclic: file_curve.cyclic,
+                    resolution: file_curve.resolution,
+                    bevel_depth: file_curve.bevel_depth,
+                    bevel_resolution: file_curve.bevel_resolution,
+                    extrude: file_curve.extrude,
+                    taper: file_curve.taper,
+                })
+            }
+            None if kind == ObjectKind::Curve => Some(CurveData::preset_curve()),
+            None => None,
+        };
+        let text = match &object.text {
+            Some(file_text) => Some(TextData {
+                body: file_text.body.clone(),
+                size: file_text.size,
+                extrude: file_text.extrude,
+                bevel: file_text.bevel,
+                align: TextAlign::from_label(&file_text.align).ok_or_else(|| {
+                    format!("unknown text align {:?} in project", file_text.align)
+                })?,
+                line_spacing: file_text.line_spacing,
+            }),
+            None if kind == ObjectKind::Text => Some(TextData::default()),
+            None => None,
+        };
         objects.push(SceneObject {
             id: ObjectId(object.id),
             name: if object.name.is_empty() {
@@ -1370,6 +1785,8 @@ pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
             shape_keys,
             vertex_groups,
             armature_binding,
+            curve,
+            text,
         });
     }
     let animation = match &file.animation {
@@ -1753,7 +2170,7 @@ mod tests {
         object.modifiers.push(Modifier::solidify(-0.2));
 
         let text = save_json("Edited", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 5"#), "{text}");
+        assert!(text.contains(r#""version": 6"#), "{text}");
         assert!(text.contains(r#""edited_mesh""#));
         assert!(text.contains(r#""type": "Mirror""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
@@ -1796,7 +2213,7 @@ mod tests {
         assert!((direction + toward_sun).length() < 1e-4, "dir {direction}");
         // Re-saving upgrades to version 4 and still loads.
         let saved = save_json(&name, &scene, &OrbitCamera::starter()).expect("resaves");
-        assert!(saved.contains(r#""version": 5"#));
+        assert!(saved.contains(r#""version": 6"#));
         assert!(load_json(&saved).is_ok());
         // Pristine objects omit the edit-mode fields entirely.
         assert!(!saved.contains("edited_mesh"));
@@ -1910,7 +2327,7 @@ mod tests {
         assert!(scene.set_parent(spot, Some(ObjectId(0))));
 
         let text = save_json("V3", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 5"#));
+        assert!(text.contains(r#""version": 6"#));
         assert!(text.contains(r#""face_materials""#));
         assert!(text.contains(r#""kind": "Light""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
@@ -2030,7 +2447,7 @@ mod tests {
         assert!(scene.set_parent(second, Some(ObjectId(0))));
 
         let text = save_json("Anim", &scene, &OrbitCamera::starter()).expect("saves");
-        assert!(text.contains(r#""version": 5"#));
+        assert!(text.contains(r#""version": 6"#));
         assert!(text.contains(r#""animation""#));
         let (_, loaded, _) = load_json(&text).expect("loads");
         assert_eq!(loaded.animation, scene.animation, "animation round trip");
@@ -2070,7 +2487,7 @@ mod tests {
         assert!((forward - to_target).length() < 1e-4, "aim {forward}");
         // Re-saving writes v4 and still loads.
         let saved = save_json("Old", &scene, &OrbitCamera::starter()).expect("resaves");
-        assert!(saved.contains(r#""version": 5"#));
+        assert!(saved.contains(r#""version": 6"#));
         assert!(load_json(&saved).is_ok());
     }
 
@@ -2165,7 +2582,7 @@ mod tests {
             crate::animation::Interpolation::Linear,
         );
         let text = save_json("Rigged", &scene, &OrbitCamera::starter()).unwrap();
-        assert!(text.contains(r#""version": 5"#));
+        assert!(text.contains(r#""version": 6"#));
         let (_, loaded, _) = load_json(&text).unwrap();
         let loaded_cube = loaded.get(cube).unwrap();
         assert_eq!(loaded_cube.shape_keys.len(), 1);
@@ -2210,12 +2627,91 @@ mod tests {
         assert!(scene.armatures().next().is_none());
         assert!(scene.get(ObjectId(0)).unwrap().shape_keys.is_empty());
         let saved = save_json("Old", &scene, &OrbitCamera::starter()).unwrap();
-        assert!(saved.contains(r#""version": 5"#));
+        assert!(saved.contains(r#""version": 6"#));
         // Rig data in a v4 file is rejected, not half-read.
         let bad = text.replace(
             r#"{"id":0,"kind":"Cube","material_slots":[0]}"#,
             r#"{"id":0,"kind":"Cube","material_slots":[0],"shape_keys":[{"name":"K","value":0.5,"deltas":[]}]}"#,
         );
         assert!(load_json(&bad).is_err());
+    }
+    #[test]
+    fn v6_curve_text_and_node_graph_round_trip() {
+        use crate::material_nodes::NodeGraph;
+        use crate::scene::CurvePreset;
+        let mut scene = Scene::starter();
+        let curve = scene.add_curve(CurvePreset::Spiral);
+        scene.get_mut(curve).unwrap().curve.as_mut().unwrap().cyclic = false;
+        let text = scene.add_text();
+        {
+            let data = scene.get_mut(text).unwrap().text.as_mut().unwrap();
+            data.body = "Hi\nYo".to_string();
+            data.align = crate::text::TextAlign::Center;
+            data.extrude = 0.25;
+        }
+        scene.material_mut(MaterialId(0)).unwrap().node_graph = Some(NodeGraph::preset_marble());
+        let saved = save_json("P6", &scene, &OrbitCamera::starter()).unwrap();
+        assert!(saved.contains(r#""version": 6"#), "{saved}");
+        let (_, loaded, _) = load_json(&saved).unwrap();
+        assert_eq!(
+            loaded.get(curve).unwrap().curve,
+            scene.get(curve).unwrap().curve
+        );
+        assert_eq!(
+            loaded.get(text).unwrap().text,
+            scene.get(text).unwrap().text
+        );
+        assert_eq!(
+            loaded.material(MaterialId(0)).unwrap().node_graph,
+            scene.material(MaterialId(0)).unwrap().node_graph
+        );
+        // Phase 6 data in a v5 file is rejected, not half-read.
+        let old = saved.replace(r#""version": 6"#, r#""version": 5"#);
+        assert!(load_json(&old).is_err());
+    }
+
+    #[test]
+    fn v5_file_loads_with_flat_materials() {
+        let text = r#"{"format":"aforge","version":5,"name":"Old",
+            "materials":[{"id":0,"name":"Material"}],
+            "objects":[
+                {"id":0,"kind":"Cube","material_slots":[0]},
+                {"id":1,"kind":"Camera"},
+                {"id":2,"kind":"Light","light":{"kind":"Sun"}}
+            ]}"#;
+        let (_, scene, _) = load_json(text).unwrap();
+        assert!(scene.material(MaterialId(0)).unwrap().node_graph.is_none());
+        let saved = save_json("Old", &scene, &OrbitCamera::starter()).unwrap();
+        assert!(saved.contains(r#""version": 6"#));
+    }
+
+    #[test]
+    fn invalid_curve_text_and_graph_rejected_on_load() {
+        // Curve resolution past the cap.
+        let bad_curve = r#"{"format":"aforge","version":6,
+            "materials":[{"id":0,"name":"Material"}],
+            "objects":[{"id":0,"kind":"Curve","material_slots":[0],
+              "curve":{"points":[{"co":[0,0,0]},{"co":[1,0,0]}],
+                       "resolution":99}}]}"#;
+        assert!(load_json(bad_curve).is_err());
+        // Text size past the cap.
+        let bad_text = r#"{"format":"aforge","version":6,
+            "materials":[{"id":0,"name":"Material"}],
+            "objects":[{"id":0,"kind":"Text","material_slots":[0],
+              "text":{"body":"Hi","size":99}}]}"#;
+        assert!(load_json(bad_text).is_err());
+        // Node graph with no output node.
+        let bad_graph = r#"{"format":"aforge","version":6,
+            "materials":[{"id":0,"name":"Material",
+              "node_graph":{"nodes":[{"id":1,"type":"Color","rgba":[1,0,0,1]}],
+                            "connections":[],"next_id":2}}],
+            "objects":[{"id":0,"kind":"Cube","material_slots":[0]}]}"#;
+        assert!(load_json(bad_graph).is_err());
+        // Curve data on a cube.
+        let mismatched = r#"{"format":"aforge","version":6,
+            "materials":[{"id":0,"name":"Material"}],
+            "objects":[{"id":0,"kind":"Cube","material_slots":[0],
+              "curve":{"points":[{"co":[0,0,0]},{"co":[1,0,0]}]}}]}"#;
+        assert!(load_json(mismatched).is_err());
     }
 }

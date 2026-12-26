@@ -8,11 +8,12 @@
 //! for edited objects. A second file, `animated.glb`, keys a
 //! bounce on the cube and a move on the camera so the Khronos
 //! validator checks the sampled animation channels and camera
-//! node too.
+//! node too. `phase6.glb` carries a curve, a text object,
+//! and a checker node material (baked on export).
 
 use forge_core::{
-    export_glb, export_obj, export_rbxmx, Axis, Channel, Interpolation, Modifier, PrimitiveKind,
-    Scene,
+    export_glb, export_obj, export_rbxmx, Axis, Channel, CurvePreset, Interpolation, MaterialId,
+    Modifier, NodeGraph, PrimitiveKind, Scene,
 };
 use glam::Vec3;
 
@@ -138,4 +139,19 @@ fn main() {
         .insert_shape_key(cube, "Stretch", 25, 0.0, Interpolation::Linear);
     std::fs::write(format!("{out}/rigged.glb"), export_glb(&rigged)).unwrap();
     println!("wrote sample.obj/.glb/.rbxmx, animated.glb and rigged.glb to {out}");
+    // Phase 6 sample: curve + text evaluated geometry and a
+    // node material baked to flat PBR values.
+    let mut phase6 = Scene::starter();
+    phase6.add_curve(CurvePreset::Circle);
+    let text = phase6.add_text();
+    phase6.get_mut(text).unwrap().transform.location = Vec3::new(-1.4, -2.0, 1.0);
+    phase6.material_mut(MaterialId(0)).unwrap().node_graph =
+        Some(NodeGraph::preset_checker_floor());
+    std::fs::write(format!("{out}/phase6.glb"), export_glb(&phase6)).unwrap();
+    std::fs::write(format!("{out}/phase6.obj"), export_obj(&phase6)).unwrap();
+    std::fs::write(
+        format!("{out}/phase6.rbxmx"),
+        export_rbxmx(&phase6, "Phase6"),
+    )
+    .unwrap();
 }
