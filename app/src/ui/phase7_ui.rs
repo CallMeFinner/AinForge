@@ -111,6 +111,8 @@ pub(crate) struct Phase7State {
     pub(crate) constraint_picker: Option<(ObjectId, usize)>,
     pub(crate) ik_picker_open: bool,
     pub(crate) gallery_intent: GalleryDownloadIntent,
+    /// A system file picker is open; polled once per frame.
+    pub(crate) picker_waiting: Option<crate::picker::PickerKind>,
 }
 
 impl Default for Phase7State {
@@ -143,6 +145,7 @@ impl Default for Phase7State {
             constraint_picker: None,
             ik_picker_open: false,
             gallery_intent: GalleryDownloadIntent::OpenOrImport,
+            picker_waiting: None,
         }
     }
 }
@@ -163,8 +166,6 @@ impl Editor {
             dirs.push(PathBuf::from(
                 "/storage/emulated/0/Android/data/com.ainsoft.forge/files/Download/AinForge",
             ));
-            dirs.push(PathBuf::from("/storage/emulated/0/Download/AinForge"));
-            dirs.push(PathBuf::from("/storage/emulated/0/Download"));
         }
         dirs.dedup();
         dirs
@@ -180,13 +181,58 @@ impl Editor {
         self.show_render = false;
         self.refresh_import_files(false);
         self.status = match mode {
-            ImportMode::Import => {
-                "Import GLB/OBJ into the current scene — copy files to Download/AinForge".into()
-            }
+            ImportMode::Import => "Import GLB/OBJ into the current scene — tap Choose file".into(),
             ImportMode::Append => {
                 "Append .aforge, GLB, or OBJ into the current scene (one undo step)".into()
             }
         };
+    }
+
+    /// Open the Android system file picker (SAF). Scoped
+    /// storage denies typed public paths, so this is the main
+    /// import route on the phone; the folder list and typed
+    /// path remain as desktop/app-folder fallbacks.
+    pub(crate) fn open_system_picker(&mut self, kind: crate::picker::PickerKind) {
+        match crate::picker::open_picker(kind) {
+            Ok(()) => {
+                self.phase7.picker_waiting = Some(kind);
+                self.status = "Choose a file in the system picker".into();
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    /// Land a finished picker result. Called once per frame
+    /// from `show`; a no-op while nothing is waiting.
+    pub(crate) fn poll_system_picker(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.phase7.picker_waiting else {
+            return;
+        };
+        // The copy runs on a Java worker thread after the
+        // picker closes; keep frames coming until it lands.
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        match crate::picker::poll_picker() {
+            crate::picker::PickerOutcome::Waiting => {}
+            crate::picker::PickerOutcome::Cancelled => {
+                self.phase7.picker_waiting = None;
+                self.status = "File pick cancelled".into();
+            }
+            crate::picker::PickerOutcome::Failed(error) => {
+                self.phase7.picker_waiting = None;
+                self.status = format!("Import failed: {error}");
+            }
+            crate::picker::PickerOutcome::Picked(file) => {
+                self.phase7.picker_waiting = None;
+                match kind {
+                    crate::picker::PickerKind::Model => {
+                        self.import_file_path(file.path);
+                    }
+                    crate::picker::PickerKind::Texture => {
+                        self.import_texture(file.path);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn reset_phase7_transient(&mut self) {
@@ -234,8 +280,7 @@ impl Editor {
         self.phase7.import_files = files;
         if announce {
             self.status = if self.phase7.import_files.is_empty() {
-                "No import files found — copy GLB/OBJ/.aforge to Download/AinForge, then Refresh"
-                    .into()
+                "No import files in the app folder — tap Choose file to pick one".into()
             } else {
                 format!(
                     "{} file{} found — tap one to {}",
@@ -1592,6 +1637,18 @@ pub(crate) fn import_panel(ctx: &egui::Context, editor: &mut Editor) {
                     .color(MUTED),
                 );
                 ui.add_space(8.0);
+                if button(
+                    ui,
+                    "Choose file…",
+                    ui.available_width(),
+                    editor.phase7.picker_waiting.is_none(),
+                    true,
+                )
+                .clicked()
+                {
+                    editor.open_system_picker(crate::picker::PickerKind::Model);
+                }
+                ui.add_space(6.0);
                 if button(ui, "Refresh file list", ui.available_width(), true, false).clicked() {
                     editor.refresh_import_files(true);
                 }
@@ -1603,7 +1660,7 @@ pub(crate) fn import_panel(ctx: &egui::Context, editor: &mut Editor) {
                         if files.is_empty() {
                             ui.label(
                                 egui::RichText::new(
-                                    "No files found. Copy files to Download/AinForge, then Refresh.",
+                                    "No files in the app folder. Tap Choose file above to pick from Downloads or anywhere.",
                                 )
                                 .color(MUTED),
                             );
@@ -1636,7 +1693,7 @@ pub(crate) fn import_panel(ctx: &egui::Context, editor: &mut Editor) {
                 ui.add_sized(
                     [ui.available_width(), 48.0],
                     egui::TextEdit::singleline(&mut editor.phase7.import_path)
-                        .hint_text("/storage/emulated/0/Download/AinForge/model.glb"),
+                        .hint_text("Desktop/app-folder path, e.g. imports/model.glb"),
                 );
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {

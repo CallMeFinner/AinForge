@@ -1,7 +1,9 @@
 # Building AinForge
 
-AinForge is a Rust app. Android loads the Rust library through the
-built-in NativeActivity; Gradle only packages it into an APK.
+AinForge is a Rust app. Android loads the Rust library through
+`MainActivity`, a thin `NativeActivity` subclass (the one Java
+class, for the system file picker); Gradle packages both into
+an APK.
 
 ## Requirements
 

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- AinForge: a Rust app. NativeActivity is built into Android and
-     loads our Rust .so directly. There is no Java/Kotlin code. -->
+<!-- AinForge: a Rust app. MainActivity is a thin NativeActivity
+     subclass (the one Java class) that loads our Rust .so and
+     receives the system file-picker result; see MainActivity.java. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Package/namespace is declared in android/app/build.gradle;
@@ -20,10 +21,10 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:fullBackupContent="@xml/backup_rules"
         android:dataExtractionRules="@xml/data_extraction_rules"
-        android:hasCode="false">
+        android:hasCode="true">
 
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".MainActivity"
             android:exported="true"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"

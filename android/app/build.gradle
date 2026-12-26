@@ -1,6 +1,8 @@
-// The whole app is the Rust library (libainforge.so) loaded by
-// Android's built-in NativeActivity. This file only tells Android
-// how to package that library: name, versions, ABIs.
+// The app is the Rust library (libainforge.so) loaded by
+// MainActivity, a thin NativeActivity subclass whose only job
+// is the system file picker (scoped storage forbids reading
+// user files by path). This file tells Android how to package
+// the library and that one Java class: name, versions, ABIs.
 plugins {
     id "com.android.application"
 }
@@ -36,6 +38,11 @@ android {
         release {
             minifyEnabled false
         }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 
     packaging {

@@ -4925,12 +4925,11 @@ impl Editor {
         }
     }
 
-    /// Folders the texture list reads. NativeActivity has no
-    /// Java code (hasCode=false), so ACTION_OPEN_DOCUMENT has
-    /// no result callback to receive the picked image; the
-    /// honest route is a folder the user copies images into
-    /// plus a typed path. The app-specific external folder is
-    /// reachable from any file manager without permissions.
+    /// Folders the texture list reads (fallback route; the
+    /// main route is the system picker, see picker.rs — scoped
+    /// storage denies public Download paths). The app-specific
+    /// external folder is reachable from a file manager without
+    /// permissions.
     fn texture_dirs(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
         if let Some(dir) = &self.data_dir {
@@ -4941,9 +4940,6 @@ impl Editor {
         {
             dirs.push(PathBuf::from(
                 "/storage/emulated/0/Android/data/com.ainsoft.forge/files/Download/AinForge/textures",
-            ));
-            dirs.push(PathBuf::from(
-                "/storage/emulated/0/Download/AinForge/textures",
             ));
         }
         dirs.dedup();
@@ -4977,8 +4973,7 @@ impl Editor {
         self.texture_files = files;
         if announce {
             self.status = if self.texture_files.is_empty() {
-                "No images found — copy PNG/JPG files into Download/AinForge/textures, then Refresh"
-                    .to_string()
+                "No images in the app folder — tap Choose image to pick one".to_string()
             } else {
                 format!(
                     "{} image{} found — tap one to use it",
@@ -4993,7 +4988,7 @@ impl Editor {
         }
     }
 
-    fn import_texture(&mut self, path: PathBuf) {
+    pub(crate) fn import_texture(&mut self, path: PathBuf) {
         self.commit_pending_edits();
         let Some(material_id) = self.active_material_id() else {
             return;
@@ -6977,6 +6972,7 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     // Finished background cloud work lands before layout, so
     // panels never draw one frame of stale account state.
     editor.poll_cloud(ctx);
+    editor.poll_system_picker(ctx);
     editor.ensure_avatar();
     editor.floating_rects.clear();
     ctx.root_ui(|ui| {
@@ -9273,14 +9269,25 @@ fn mat_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                 None => {
                     ui.label(
                         egui::RichText::new(
-                            "No texture. Copy PNG/JPG into \
-                                 Download/AinForge/textures, then Refresh and tap it. \
+                            "No texture. Tap Choose image and pick a PNG/JPG. \
                                  Max 1024px, 1 MiB embedded.",
                         )
                         .size(12.0)
                         .color(MUTED),
                     );
                 }
+            }
+            ui.add_space(4.0);
+            if button(
+                ui,
+                "Choose image…",
+                ui.available_width(),
+                editor.phase7.picker_waiting.is_none(),
+                true,
+            )
+            .clicked()
+            {
+                editor.open_system_picker(crate::picker::PickerKind::Texture);
             }
             ui.add_space(4.0);
             if button(ui, "Refresh image list", ui.available_width(), true, false).clicked() {

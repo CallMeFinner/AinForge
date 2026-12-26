@@ -11,6 +11,7 @@ mod browser;
 mod cloud;
 mod downloads;
 mod gpu;
+mod picker;
 mod quality;
 mod ui;
 mod zoom;
@@ -86,6 +87,8 @@ fn android_main(app: winit::platform::android::activity::AndroidApp) {
     // Same pointers for the ACTION_VIEW browser intent used by
     // Discord sign-in (see browser.rs).
     browser::init_android(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
+    // Same pointers for the system file picker (see picker.rs).
+    picker::init_android(app.vm_as_ptr() as usize, app.activity_as_ptr() as usize);
     // Private app storage: projects/ lives here, no storage
     // permission needed.
     let data_dir = app.internal_data_path();
