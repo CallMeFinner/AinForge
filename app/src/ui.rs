@@ -15,6 +15,7 @@
 mod node_editor;
 mod phase6_ui;
 mod rig_ui;
+mod timeline;
 
 use node_editor::node_editor_overlay;
 use phase6_ui::{
@@ -25,6 +26,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use timeline::{timeline_strip, TimelineState};
 
 use egui::{pos2, vec2, Align2, Color32, FontId, Frame, Pos2, Rect, Sense, Stroke, StrokeKind};
 use forge_core::history::History;
@@ -72,7 +74,7 @@ const BOTTOM_STRIP_H: f32 = 64.0;
 /// Timeline panel height: two 48-point control rows plus
 /// padding. The bottom slot grows only when the timeline
 /// opens/closes — never while scrubbing or playing.
-const TIMELINE_H: f32 = 144.0;
+const TIMELINE_H: f32 = 264.0;
 const LEFT_RAIL_W: f32 = 92.0;
 const RIGHT_RAIL_W: f32 = 68.0;
 /// Every right panel shares this slot width and padding.
@@ -587,6 +589,8 @@ pub struct Editor {
     /// On by default so a posed bounce sticks; the toggle in
     /// the timeline turns it off for pose-then-Insert-Key.
     autokey: bool,
+    /// View state of the dope sheet and graph.
+    timeline: TimelineState,
     /// Easing for the next inserted key, and for keys at the
     /// current frame when the toggle is tapped on them.
     key_interpolation: Interpolation,
@@ -840,6 +844,7 @@ impl Editor {
             playing: false,
             current_frame: 1.0,
             autokey: true,
+            timeline: TimelineState::default(),
             key_interpolation: Interpolation::EaseInOut,
             posed_unkeyed: None,
             look_through: None,
@@ -5063,7 +5068,10 @@ impl Editor {
             return;
         }
         self.current_frame += dt.max(0.0) * animation.fps as f32;
-        if self.current_frame > end {
+        if self.current_frame > end && self.timeline.play_once {
+            self.current_frame = end;
+            self.playing = false;
+        } else if self.current_frame > end {
             // Loop: frame end+1 is frame start again.
             let span = end - start + 1.0;
             self.current_frame = start + (self.current_frame - start) % span;
@@ -5080,7 +5088,7 @@ impl Editor {
                 self.current_frame = animation.frame_start as f32;
             }
             self.status = format!(
-                "Playing {}–{} at {} fps (loops)",
+                "Playing {}–{} at {} fps",
                 animation.frame_start, animation.frame_end, animation.fps
             );
         } else {
@@ -7184,227 +7192,6 @@ fn shading_toggle(ui: &mut egui::Ui, rect: Rect, editor: &mut Editor) {
             editor.shading = shading;
         }
     }
-}
-
-/// Timeline panel in the bottom slot (Object mode): transport,
-/// scrub slider, frame range, fps, insert/delete key, easing,
-/// autokey, and the dope-sheet-lite key list for the selected
-/// object (tap a key chip to jump to that frame). Insert Key
-/// keys the whole pose; autokey keys the channel you drag.
-fn timeline_strip(ui: &mut egui::Ui, editor: &mut Editor) {
-    let animation = editor.scene.animation.clone();
-    let (start, end) = (animation.frame_start, animation.frame_end);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-        // Scrubber: orange progress fill, round thumb. egui
-        // sliders size from spacing.slider_width, not the
-        // add_sized rect, which is why the scrubber stayed
-        // tiny inside its wide slot.
-        let visuals = ui.visuals_mut();
-        visuals.selection.bg_fill = ORANGE;
-        visuals.slider_trailing_fill = true;
-        visuals.handle_shape = egui::style::HandleShape::Circle;
-        // Row 1: transport + scrub + range + fps.
-        egui::Frame::new()
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(12.0)
-            .inner_margin(3.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    let play_label = if editor.playing { "Pause" } else { "Play" };
-                    if button(ui, play_label, 96.0, true, editor.playing).clicked() {
-                        let playing = !editor.playing;
-                        editor.set_playing(playing);
-                    }
-                    // Stepper, never a text field: tapping a DragValue
-                    // popped the phone keyboard over the timeline.
-                    if button(ui, "−", 48.0, true, false).clicked() {
-                        editor.playing = false;
-                        editor.posed_unkeyed = None;
-                        editor.current_frame = (editor.key_frame() - 1).clamp(start, end) as f32;
-                    }
-                    ui.add_sized(
-                        [72.0, 48.0],
-                        egui::Label::new(
-                            egui::RichText::new(format!("F {}", editor.key_frame()))
-                                .size(16.0)
-                                .strong()
-                                .color(TEXT),
-                        ),
-                    );
-                    if button(ui, "+", 48.0, true, false).clicked() {
-                        editor.playing = false;
-                        editor.posed_unkeyed = None;
-                        editor.current_frame = (editor.key_frame() + 1).clamp(start, end) as f32;
-                    }
-                    // Scrub slider takes the flexible middle.
-                    let slider_w = (ui.available_width() - 490.0).max(220.0);
-                    ui.spacing_mut().slider_width = slider_w - 16.0;
-                    let mut scrub = editor.current_frame;
-                    let scrub_response = ui.add_sized(
-                        [slider_w, 48.0],
-                        egui::Slider::new(&mut scrub, start as f32..=end as f32).show_value(false),
-                    );
-                    if scrub_response.changed() {
-                        editor.playing = false;
-                        editor.posed_unkeyed = None;
-                        editor.current_frame = scrub;
-                    }
-                    // Range steppers (no keyboard): S/E labels with
-                    // −/+ taps, range clamped ordered + capped.
-                    for (label, value, is_start) in [("S", start, true), ("E", end, false)] {
-                        ui.label(
-                            egui::RichText::new(format!("{label} {value}"))
-                                .size(14.0)
-                                .color(MUTED),
-                        );
-                        for delta in [-10, 10] {
-                            if button(ui, if delta < 0 { "−" } else { "+" }, 48.0, true, false)
-                                .clicked()
-                            {
-                                let (mut ns, mut ne) = (start, end);
-                                if is_start {
-                                    ns += delta
-                                } else {
-                                    ne += delta
-                                }
-                                let ns = ns.clamp(-3600, 3600).min(ne);
-                                let ne = ne
-                                    .clamp(-3600, 3600)
-                                    .max(ns)
-                                    .min(ns + forge_core::animation::MAX_ANIMATION_FRAMES);
-                                editor.set_frame_range(ns, ne);
-                            }
-                        }
-                    }
-                    for fps in ANIMATION_FPS_CHOICES {
-                        if button(ui, &format!("{fps}"), 56.0, true, animation.fps == fps).clicked()
-                        {
-                            editor.set_animation_fps(fps);
-                        }
-                    }
-                    ui.label(egui::RichText::new("fps").size(13.0).color(MUTED));
-                });
-            });
-        // Row 2: key actions + easing + autokey + key list.
-        egui::Frame::new()
-            .stroke(Stroke::new(1.0, LINE))
-            .corner_radius(12.0)
-            .inner_margin(3.0)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    let selected = editor.scene.selected;
-                    if button(ui, "Insert Key", 128.0, true, false).clicked() {
-                        editor.insert_key();
-                    }
-                    let frame = editor.key_frame();
-                    let has_key = selected.is_some_and(|id| {
-                        editor
-                            .scene
-                            .animation
-                            .track(id)
-                            .is_some_and(|track| track.has_key_at(frame))
-                            || editor.scene.animation.rig_key_frames(id).contains(&frame)
-                    });
-                    if button(ui, "Delete Key", 118.0, has_key, false).clicked() && has_key {
-                        editor.delete_key();
-                    }
-                    let active_easing = selected
-                        .and_then(|id| editor.scene.animation.interpolation_at(id, frame))
-                        .unwrap_or(editor.key_interpolation);
-                    for interpolation in Interpolation::ALL {
-                        if button(
-                            ui,
-                            interpolation.short_label(),
-                            92.0,
-                            true,
-                            active_easing == interpolation,
-                        )
-                        .clicked()
-                        {
-                            editor.set_key_interpolation(interpolation);
-                        }
-                    }
-                    if button(ui, "Auto Key", 108.0, true, editor.autokey).clicked() {
-                        editor.autokey = !editor.autokey;
-                        editor.status = if editor.autokey {
-                            "Auto Key on — dragging keys the channel at this frame".to_string()
-                        } else {
-                            "Auto Key off — pose, then Insert Key".to_string()
-                        };
-                    }
-                    // Dope-sheet-lite: the selected object's key frames
-                    // as tappable chips, orange at the current frame.
-                    let key_frames: Vec<i32> = selected
-                        .map(|id| {
-                            let mut frames = editor
-                                .scene
-                                .animation
-                                .track(id)
-                                .map(|track| track.key_frames())
-                                .unwrap_or_default();
-                            frames.extend(editor.scene.animation.rig_key_frames(id));
-                            frames.sort_unstable();
-                            frames.dedup();
-                            frames
-                        })
-                        .unwrap_or_default();
-                    // Status stays visible with the timeline open: it
-                    // gets the right end of row 2, chips scroll in the
-                    // space left of it.
-                    let remaining = ui.available_width();
-                    let status_w = if remaining > 560.0 { 360.0 } else { 0.0 };
-                    if key_frames.is_empty() {
-                        ui.label(
-                            egui::RichText::new(
-                                "1 Pose  ·  2 Insert Key  ·  3 Move frame  ·  4 Pose again",
-                            )
-                            .size(15.5)
-                            .strong()
-                            .color(ORANGE),
-                        );
-                    } else {
-                        egui::ScrollArea::horizontal()
-                            .id_salt("ainforge_timeline_keys")
-                            .max_width((remaining - status_w - 8.0).max(80.0))
-                            .auto_shrink([false, false])
-                            .scroll_source(egui::scroll_area::ScrollSource::ALL)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    for key_frame in key_frames {
-                                        if button(
-                                            ui,
-                                            &format!("F {key_frame}"),
-                                            84.0,
-                                            true,
-                                            key_frame == frame,
-                                        )
-                                        .clicked()
-                                        {
-                                            editor.playing = false;
-                                            editor.posed_unkeyed = None;
-                                            editor.current_frame = key_frame as f32;
-                                        }
-                                    }
-                                });
-                            });
-                    }
-                    if status_w > 0.0 {
-                        ui.add_sized(
-                            [status_w, 48.0],
-                            egui::Label::new(
-                                egui::RichText::new(truncate(&editor.status, 52))
-                                    .size(13.5)
-                                    .color(TEXT),
-                            )
-                            .truncate(),
-                        );
-                    }
-                });
-            });
-    });
 }
 
 fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
@@ -13027,5 +12814,49 @@ mod tests {
             .unwrap()
             .node_graph
             .is_some());
+    }
+
+    #[test]
+    fn dragging_a_dope_sheet_key_moves_only_that_row() {
+        use forge_core::animation::KeyGroup;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(None);
+        let cube = editor.selected_mesh().expect("cube");
+        editor.show_timeline = true;
+        editor.current_frame = 20.0;
+        editor.insert_key();
+        let run = |editor: &mut Editor, events: Vec<egui::Event>| {
+            ctx.begin_pass(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1540.0, 720.0))),
+                events,
+                ..Default::default()
+            });
+            show(&ctx, editor, 60.0);
+            ctx.end_pass().textures_delta.clear();
+        };
+        let press = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        // Track geometry at 1540x720: frames 1..60 span x 104..1528,
+        // and the Location row is centred near y 619.
+        let x = |frame: i32| 104.0 + (frame - 1) as f32 * (1424.0 / 59.0);
+        let (from, to) = (pos2(x(20), 619.0), pos2(x(30), 619.0));
+        run(&mut editor, vec![]);
+        run(&mut editor, vec![egui::Event::PointerMoved(from)]);
+        run(&mut editor, vec![press(from, true)]);
+        run(&mut editor, vec![egui::Event::PointerMoved(to)]);
+        run(&mut editor, vec![press(to, false)]);
+        let location = KeyGroup::Channel(Channel::Location);
+        let animation = &editor.scene.animation;
+        assert_eq!(animation.group_frames(cube, location), vec![30]);
+        assert_eq!(animation.group_frames(cube, KeyGroup::All), vec![20, 30]);
+        editor.undo();
+        assert_eq!(
+            editor.scene.animation.group_frames(cube, location),
+            vec![20]
+        );
     }
 }

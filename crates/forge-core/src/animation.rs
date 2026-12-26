@@ -282,6 +282,47 @@ fn remove_keyframe(keys: &mut Vec<Keyframe>, frame: i32) -> bool {
     }
 }
 
+/// Which keys of one object a dope-sheet row covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyGroup {
+    /// Summary row: every key the object owns.
+    All,
+    Channel(Channel),
+    Bones,
+    Shapes,
+}
+
+impl KeyGroup {
+    fn covers_channel(&self, channel: Channel) -> bool {
+        *self == Self::All || *self == Self::Channel(channel)
+    }
+}
+
+/// Move (or copy) the key at `from` to `to`, replacing any key
+/// already there. Returns 1 when a key existed at `from`.
+fn transfer_keyframe(keys: &mut Vec<Keyframe>, from: i32, to: i32, keep: bool) -> usize {
+    let Ok(index) = keys.binary_search_by_key(&from, |key| key.frame) else {
+        return 0;
+    };
+    if from == to {
+        return 0;
+    }
+    let mut key = keys[index];
+    // A copy into a full channel would be dropped; report it.
+    if keep
+        && keys.len() >= MAX_KEYS_PER_CHANNEL
+        && keys.binary_search_by_key(&to, |k| k.frame).is_err()
+    {
+        return 0;
+    }
+    if !keep {
+        keys.remove(index);
+    }
+    key.frame = to;
+    insert_keyframe(keys, key);
+    1
+}
+
 /// The scene's animation: timeline range, frame rate, tracks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Animation {
@@ -564,6 +605,83 @@ impl Animation {
                 .find(|key| key.frame == frame)
                 .map(|key| key.interpolation)
         })
+    }
+
+    /// Ascending key frames of one dope-sheet row.
+    pub fn group_frames(&self, object: ObjectId, group: KeyGroup) -> Vec<i32> {
+        let mut frames = Vec::new();
+        if let Some(track) = self.track(object) {
+            for channel in Channel::ALL {
+                if group.covers_channel(channel) {
+                    frames.extend(track.channel(channel).iter().map(|key| key.frame));
+                }
+            }
+        }
+        if matches!(group, KeyGroup::All | KeyGroup::Bones) {
+            for track in self.bone_tracks.iter().filter(|t| t.armature == object) {
+                frames.extend(track.rotation.iter().map(|key| key.frame));
+            }
+        }
+        if matches!(group, KeyGroup::All | KeyGroup::Shapes) {
+            for track in self.shape_tracks.iter().filter(|t| t.object == object) {
+                frames.extend(track.values.iter().map(|key| key.frame));
+            }
+        }
+        frames.sort_unstable();
+        frames.dedup();
+        frames
+    }
+
+    /// Move a row's keys from one frame to another, or copy
+    /// them when `keep` is set. Returns how many keys went.
+    pub fn transfer_keys(
+        &mut self,
+        object: ObjectId,
+        group: KeyGroup,
+        from: i32,
+        to: i32,
+        keep: bool,
+    ) -> usize {
+        let mut count = 0;
+        if let Some(track) = self.tracks.iter_mut().find(|t| t.object == object) {
+            for channel in Channel::ALL {
+                if group.covers_channel(channel) {
+                    count += transfer_keyframe(track.channel_mut(channel), from, to, keep);
+                }
+            }
+        }
+        if matches!(group, KeyGroup::All | KeyGroup::Bones) {
+            for track in self.bone_tracks.iter_mut().filter(|t| t.armature == object) {
+                count += transfer_keyframe(&mut track.rotation, from, to, keep);
+            }
+        }
+        if matches!(group, KeyGroup::All | KeyGroup::Shapes) {
+            for track in self.shape_tracks.iter_mut().filter(|t| t.object == object) {
+                count += transfer_keyframe(&mut track.values, from, to, keep);
+            }
+        }
+        count
+    }
+
+    /// Delete one row's keys at `frame`; emptied tracks go.
+    pub fn delete_group_at(&mut self, object: ObjectId, group: KeyGroup, frame: i32) -> usize {
+        match group {
+            KeyGroup::All => {
+                self.delete_keys_at(object, frame)
+                    + self.delete_bone_keys_at(object, frame)
+                    + self.delete_shape_keys_at(object, frame)
+            }
+            KeyGroup::Bones => self.delete_bone_keys_at(object, frame),
+            KeyGroup::Shapes => self.delete_shape_keys_at(object, frame),
+            KeyGroup::Channel(channel) => {
+                let Some(track) = self.tracks.iter_mut().find(|t| t.object == object) else {
+                    return 0;
+                };
+                let removed = usize::from(track.remove_at(channel, frame));
+                self.tracks.retain(|track| !track.is_empty());
+                removed
+            }
+        }
     }
 
     /// Drop tracks for objects that no longer exist (delete).
@@ -958,5 +1076,27 @@ mod tests {
         assert_eq!(animation.rig_key_frames(armature), vec![1, 13]);
         assert_eq!(animation.delete_bone_keys_at(armature, 1), 1);
         assert!(animation.validate(|_| true).is_ok());
+    }
+
+    #[test]
+    fn rows_move_copy_and_delete_keys() {
+        let mut animation = Animation::default();
+        let id = ObjectId(0);
+        animation.insert_keys(
+            id,
+            1,
+            &Transform::default(),
+            &Channel::ALL,
+            Interpolation::Linear,
+        );
+        let location = KeyGroup::Channel(Channel::Location);
+        assert_eq!(animation.transfer_keys(id, location, 1, 9, false), 1);
+        assert_eq!(animation.group_frames(id, location), vec![9]);
+        assert_eq!(animation.group_frames(id, KeyGroup::All), vec![1, 9]);
+        assert_eq!(animation.transfer_keys(id, KeyGroup::All, 1, 20, true), 2);
+        assert_eq!(animation.group_frames(id, KeyGroup::All), vec![1, 9, 20]);
+        assert_eq!(animation.delete_group_at(id, location, 9), 1);
+        assert!(animation.group_frames(id, location).is_empty());
+        assert_eq!(animation.transfer_keys(id, KeyGroup::All, 5, 6, false), 0);
     }
 }
