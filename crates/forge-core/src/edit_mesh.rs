@@ -674,10 +674,32 @@ impl EditMesh {
     /// Export keeps the flat version; this is viewport/render.
     pub fn to_mesh_data_smooth_by_angle(&self, angle_degrees: f32) -> MeshData {
         let face_normals: Vec<Vec3> = (0..self.faces.len()).map(|f| self.face_normal(f)).collect();
-        let mut incident: Vec<Vec<usize>> = vec![Vec::new(); self.vertices.len()];
+        // Incident faces are grouped by position, not vertex
+        // index: imported meshes split vertices at UV seams,
+        // and index-grouped normals shade those seams as dark
+        // cracks. The angle limit still keeps sharp creases.
+        let mut order: Vec<u32> = (0..self.vertices.len() as u32).collect();
+        let key = |vertex: u32| {
+            let p = self.vertices[vertex as usize];
+            [
+                (p.x + 0.0).to_bits(),
+                (p.y + 0.0).to_bits(),
+                (p.z + 0.0).to_bits(),
+            ]
+        };
+        order.sort_unstable_by_key(|&vertex| key(vertex));
+        let mut group_of = vec![0u32; self.vertices.len()];
+        let mut groups = 0u32;
+        for (i, &vertex) in order.iter().enumerate() {
+            if i > 0 && key(vertex) != key(order[i - 1]) {
+                groups += 1;
+            }
+            group_of[vertex as usize] = groups;
+        }
+        let mut incident: Vec<Vec<usize>> = vec![Vec::new(); groups as usize + 1];
         for (index, face) in self.faces.iter().enumerate() {
             for &vertex in face {
-                incident[vertex as usize].push(index);
+                incident[group_of[vertex as usize] as usize].push(index);
             }
         }
         let cos_limit = angle_degrees.to_radians().cos();
@@ -688,15 +710,22 @@ impl EditMesh {
             for (corner, &vertex) in face.iter().enumerate() {
                 let position = self.vertices[vertex as usize];
                 let mut normal = Vec3::ZERO;
-                for &other in &incident[vertex as usize] {
-                    if face_normals[other].dot(face_normal) >= cos_limit {
+                for &other in &incident[group_of[vertex as usize] as usize] {
+                    // A degenerate face has no normal of its own;
+                    // borrow its neighbours' instead of emitting
+                    // a zero normal (black in the shader).
+                    if face_normal == Vec3::ZERO
+                        || face_normals[other].dot(face_normal) >= cos_limit
+                    {
                         normal += face_normals[other];
                     }
                 }
                 let normal = if normal.length_squared() > 1e-12 {
                     normal.normalize()
-                } else {
+                } else if face_normal != Vec3::ZERO {
                     face_normal
+                } else {
+                    Vec3::Z
                 };
                 mesh.positions.push(position);
                 mesh.normals.push(normal);
@@ -2476,6 +2505,44 @@ mod tests {
         );
         let data = plane.to_mesh_data_smooth_by_angle(50.0);
         assert!(data.normals.iter().all(|n| *n == Vec3::Z));
+    }
+
+    #[test]
+    fn smooth_normals_weld_split_seam_vertices() {
+        // Two triangles at a shallow angle sharing an edge, but
+        // with duplicated seam vertices like an imported GLB:
+        // both sides of the seam must get the same normal.
+        let a = Vec3::new(0.0, 0.0, 0.0);
+        let b = Vec3::new(0.0, 1.0, 0.0);
+        let mesh = EditMesh::new(
+            vec![
+                a,
+                b,
+                Vec3::new(-1.0, 0.5, 0.2),
+                a,
+                b,
+                Vec3::new(1.0, 0.5, 0.2),
+            ],
+            vec![vec![0, 1, 2], vec![4, 3, 5]],
+        );
+        let data = mesh.to_mesh_data_smooth_by_angle(50.0);
+        assert_eq!(data.normals[0], data.normals[4], "seam at a");
+        assert_eq!(data.normals[1], data.normals[3], "seam at b");
+        assert!(data.normals.iter().all(|n| n.length() > 0.99));
+    }
+
+    #[test]
+    fn smooth_normals_never_zero_for_degenerate_face() {
+        let mesh = EditMesh::new(
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ZERO],
+            vec![vec![0, 1, 2], vec![0, 3, 1]],
+        );
+        let data = mesh.to_mesh_data_smooth_by_angle(50.0);
+        assert!(
+            data.normals.iter().all(|n| n.length() > 0.99),
+            "no zero normals: {:?}",
+            data.normals
+        );
     }
 
     #[test]

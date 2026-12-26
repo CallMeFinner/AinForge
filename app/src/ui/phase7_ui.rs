@@ -344,8 +344,12 @@ impl Editor {
                     self.status = format!("{name} contained no objects to import");
                     return;
                 }
+                let hint = self.place_imported(&report.objects);
                 self.record(&format!("Import {name}"), before);
                 self.status = report.summary(name);
+                if let Some(hint) = hint {
+                    self.status = format!("{} · {hint}", self.status);
+                }
                 if let Some(warning) = self.cap_warning() {
                     self.status = format!("{} · {warning}", self.status);
                 }
@@ -355,6 +359,54 @@ impl Editor {
                 self.status = format!("Import failed: {error}");
             }
         }
+    }
+
+    /// Stand a static import on the floor, and when it arrives
+    /// as several mesh parts under one root, select that root so
+    /// a move carries the whole model. Rigged or animated imports
+    /// keep their authored placement: their bind matrices and
+    /// keys refer to it.
+    fn place_imported(&mut self, ids: &[ObjectId]) -> Option<&'static str> {
+        let roots: Vec<ObjectId> = ids
+            .iter()
+            .copied()
+            .filter(|&id| self.scene.get(id).is_some_and(|o| o.parent.is_none()))
+            .collect();
+        let posed = ids.iter().any(|&id| {
+            self.scene
+                .get(id)
+                .is_some_and(|o| o.armature.is_some() || o.armature_binding.is_some())
+                || self.scene.animation.tracks.iter().any(|t| t.object == id)
+        });
+        let mut lowest = f32::INFINITY;
+        let mut parts = 0;
+        for &id in ids {
+            let Some((center, half)) = self.scene.get(id).and_then(|o| o.local_bounds()) else {
+                continue;
+            };
+            parts += 1;
+            let world = self.scene.world_matrix(id);
+            for corner in 0..8 {
+                let sign = Vec3::new(
+                    if corner & 1 == 0 { -1.0 } else { 1.0 },
+                    if corner & 2 == 0 { -1.0 } else { 1.0 },
+                    if corner & 4 == 0 { -1.0 } else { 1.0 },
+                );
+                lowest = lowest.min(world.transform_point3(center + half * sign).z);
+            }
+        }
+        if !posed && lowest.is_finite() && lowest < -1e-3 {
+            for &id in &roots {
+                if let Some(object) = self.scene.get_mut(id) {
+                    object.transform.location.z -= lowest;
+                }
+            }
+        }
+        if roots.len() == 1 && parts > 1 {
+            self.scene.selected = Some(roots[0]);
+            return Some("whole model selected");
+        }
+        None
     }
 
     pub(crate) fn import_gallery_glb(&mut self, title: &str, bytes: &[u8]) {
@@ -1021,7 +1073,7 @@ impl Editor {
                 let seams = result.seams.len();
                 self.mutate("Smart UV unwrap", |scene| {
                     if let Some(object) = scene.get_mut(id) {
-                        object.uv_map = Some(result.uv);
+                        object.uv_map = Some(std::sync::Arc::new(result.uv));
                         object.uv_seams = result.seams;
                     }
                 });
@@ -1051,7 +1103,7 @@ impl Editor {
                 let islands = result.islands.len();
                 self.mutate("UV unwrap with seams", |scene| {
                     if let Some(object) = scene.get_mut(id) {
-                        object.uv_map = Some(result.uv);
+                        object.uv_map = Some(std::sync::Arc::new(result.uv));
                         object.uv_seams = result.seams;
                     }
                 });

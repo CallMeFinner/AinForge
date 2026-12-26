@@ -10,7 +10,8 @@
 //! far less error-prone than inverse commands for every edit
 //! type.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use crate::scene::Scene;
 
@@ -29,25 +30,38 @@ const MAX_SNAPSHOT_BYTES: usize = 96 * 1024 * 1024;
 /// Rough heap size of a scene snapshot: edited meshes dominate
 /// (vertices plus per-face vectors). Pristine primitives and
 /// Arc-shared textures clone cheap and are not counted.
-fn estimated_bytes(scene: &Scene) -> usize {
+fn estimated_bytes(scene: &Scene, counted: &mut HashSet<usize>) -> usize {
+    // Snapshots share mesh and UV data until one of them edits it,
+    // so each shared block counts once across the whole stack.
     // Keyframes are small (frame + Vec3 + easing) but a dense
     // track set still counts against the budget.
-    let animation_bytes = scene.animation.key_count() * 24;
-    animation_bytes
-        + scene
-            .objects()
-            .iter()
-            .filter_map(|object| object.edited_mesh.as_ref())
-            .map(|mesh| {
-                mesh.vertices.len() * 12
+    let mut bytes = scene.animation.key_count() * 24;
+    for object in scene.objects() {
+        if let Some(mesh) = &object.edited_mesh {
+            if counted.insert(Arc::as_ptr(mesh) as usize) {
+                bytes += mesh.vertices.len() * 12
                     + mesh
                         .faces
                         .iter()
                         .map(|face| 24 + face.len() * 4)
                         .sum::<usize>()
-                    + mesh.face_materials.len() * 2
-            })
-            .sum::<usize>()
+                    + mesh.face_materials.len() * 2;
+            }
+        }
+        if let Some(uv) = &object.uv_map {
+            if counted.insert(Arc::as_ptr(uv) as usize) {
+                bytes += uv
+                    .corners
+                    .iter()
+                    .map(|face| 24 + face.len() * 8)
+                    .sum::<usize>();
+            }
+        }
+        if let Some(colors) = &object.vertex_colors {
+            bytes += colors.colors.len() * 16;
+        }
+    }
+    bytes
 }
 
 struct Entry {
@@ -126,14 +140,21 @@ impl History {
     /// fits the budget. The newest entry always stays, even
     /// if it alone is over budget: one exact undo beats none.
     fn trim_to_budget(&mut self) {
-        let mut total: usize = self
-            .undo_stack
-            .iter()
-            .map(|entry| estimated_bytes(&entry.before) + estimated_bytes(&entry.after))
-            .sum();
-        while self.undo_stack.len() > 1 && total > MAX_SNAPSHOT_BYTES {
-            let dropped = self.undo_stack.pop_front().expect("len checked");
-            total -= estimated_bytes(&dropped.before) + estimated_bytes(&dropped.after);
+        // Newest first, so shared data is charged to the entries
+        // that survive longest.
+        let mut counted = HashSet::new();
+        let mut total = 0;
+        let mut keep = 0;
+        for entry in self.undo_stack.iter().rev() {
+            total += estimated_bytes(&entry.before, &mut counted)
+                + estimated_bytes(&entry.after, &mut counted);
+            if keep > 0 && total > MAX_SNAPSHOT_BYTES {
+                break;
+            }
+            keep += 1;
+        }
+        while self.undo_stack.len() > keep {
+            self.undo_stack.pop_front();
         }
     }
 
@@ -215,18 +236,12 @@ mod tests {
             vec![glam::Vec3::ZERO; 50_000],
             (0..49_998).map(|i| vec![i, i + 1, i + 2]).collect(),
         );
-        scene.get_mut(ObjectId(0)).unwrap().edited_mesh = Some(big);
+        scene.get_mut(ObjectId(0)).unwrap().edited_mesh = Some(big.into());
         let mut history = History::new();
-        for n in 0..40 {
+        for n in 0..80 {
             let before = scene.clone();
-            scene
-                .get_mut(ObjectId(0))
-                .unwrap()
-                .edited_mesh
-                .as_mut()
-                .unwrap()
-                .vertices[0]
-                .x = n as f32;
+            let object = scene.get_mut(ObjectId(0)).unwrap();
+            Arc::make_mut(object.edited_mesh.as_mut().unwrap()).vertices[0].x = n as f32;
             history.record(&format!("Sculpt {n}"), before, scene.clone());
         }
         let mut undos = 0;
@@ -234,7 +249,12 @@ mod tests {
             undos += 1;
         }
         assert!(undos >= 1, "newest entry always kept");
-        assert!(undos < 40, "budget trimmed old entries, kept {undos}");
+        // Consecutive snapshots share a mesh, so about 40 distinct
+        // ones fit in the budget.
+        assert!(
+            (30..=42).contains(&undos),
+            "budget trimmed old entries, kept {undos}"
+        );
     }
 
     #[test]

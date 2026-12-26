@@ -372,7 +372,7 @@ impl Editor {
         let Some(object) = self.scene.get_mut(mesh) else {
             return;
         };
-        let Some(edited) = object.edited_mesh.as_mut() else {
+        let Some(edited) = object.edited_mesh.as_mut().map(std::sync::Arc::make_mut) else {
             return;
         };
         if edited.vertices.len() == basis.len() {

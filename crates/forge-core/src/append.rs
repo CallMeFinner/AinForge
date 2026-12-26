@@ -29,6 +29,7 @@
 //!   exist (the timeline holds one); the rest are warned.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 
@@ -458,7 +459,7 @@ impl Scene {
                     // move to the object fields (single source).
                     edit.vertex_colors.clear();
                     edit.uv_corners.clear();
-                    object.edited_mesh = Some(edit);
+                    object.edited_mesh = Some(Arc::new(edit));
                     object.material_slots = if mesh.material_slots.is_empty() {
                         vec![default_material]
                     } else {
@@ -493,7 +494,7 @@ impl Scene {
                                     .collect::<Vec<_>>()
                             })
                             .collect();
-                        object.uv_map = Some(UvMap::new(corners));
+                        object.uv_map = Some(Arc::new(UvMap::new(corners)));
                     }
                     // Morph targets -> shape keys.
                     let weights = if !node.morph_weights.is_empty() {
@@ -1005,7 +1006,7 @@ mod tests {
             .unwrap();
         let object = scene.get_mut(cube).unwrap();
         object.geometry_nodes = Some(graph);
-        object.uv_map = Some(unwrap.uv);
+        object.uv_map = Some(Arc::new(unwrap.uv));
         object.uv_seams.mark(seam.0, seam.1);
         object.vertex_colors = Some(VertexColors::new(base.vertices.len(), [1.0, 0.0, 0.0, 1.0]));
         object.constraints.push(ObjectConstraint::new(

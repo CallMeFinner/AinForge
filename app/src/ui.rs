@@ -37,9 +37,9 @@ use forge_core::mesh::MeshData;
 use forge_core::{
     sculpt_density_hint, sculpt_refusal, weight_color, Axis, BoneId, Channel, CurvePreset,
     EditMesh, Interpolation, LightKind, MaterialId, MergeMode, Modifier, ModifierKind, ObjectId,
-    ObjectKind, OrbitCamera, PrimitiveKind, Scene, SculptBrush, SculptDab, SculptStroke,
-    SculptSymmetry, TextureData, Transform, ViewCamera, ANIMATION_FPS_CHOICES, MATERIAL_PRESETS,
-    MAX_BONES, MAX_DEFORM_VERTICES, MAX_SCULPT_VERTICES, MAX_SHAPE_KEYS,
+    ObjectKind, OrbitCamera, PrimitiveKind, Scene, SceneObject, SculptBrush, SculptDab,
+    SculptStroke, SculptSymmetry, TextureData, Transform, ViewCamera, ANIMATION_FPS_CHOICES,
+    MATERIAL_PRESETS, MAX_BONES, MAX_DEFORM_VERTICES, MAX_SCULPT_VERTICES, MAX_SHAPE_KEYS,
 };
 use forge_render::{
     DrawObject, DynamicMesh, EditOverlay, FrameScene, RenderLight, RenderMaterial, Shading,
@@ -112,6 +112,9 @@ const GIZMO_PICK_PT: f32 = 32.0;
 /// cannot be dragged sensibly, so it is not pickable until the
 /// user orbits a little.
 const GIZMO_MIN_SCREEN_PT: f32 = 18.0;
+/// Above this many edited faces, autosave runs off the UI thread.
+const BACKGROUND_AUTOSAVE_FACES: usize = 20_000;
+const AUTOSAVE_RETRY: Duration = Duration::from_secs(30);
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(1000);
 /// Warn in the UI when this many object slots remain under
 /// `forge_render::MAX_RENDERABLE_OBJECTS` (the shared cap).
@@ -369,7 +372,43 @@ struct OpRedo {
 /// re-evaluates modifiers or rebuilds GPU buffers per frame.
 type EdgeLines = (Arc<Vec<(u32, u32)>>, Vec<(Vec3, Vec3)>);
 
+/// The object fields an evaluated mesh is built from, for
+/// objects without deformation.
+struct GeometrySource {
+    object: SceneObject,
+}
+
+impl GeometrySource {
+    fn of(object: &SceneObject) -> Self {
+        Self {
+            object: object.clone(),
+        }
+    }
+
+    fn matches(&self, now: &SceneObject) -> bool {
+        fn same<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        let then = &self.object;
+        !now.has_deformation()
+            && then.kind == now.kind
+            && same(&then.edited_mesh, &now.edited_mesh)
+            && same(&then.uv_map, &now.uv_map)
+            && then.modifiers == now.modifiers
+            && then.vertex_colors == now.vertex_colors
+            && then.geometry_nodes == now.geometry_nodes
+            && then.curve == now.curve
+            && then.text == now.text
+    }
+}
+
 struct CachedMesh {
+    /// None for cages and deformed objects: never reused.
+    source: Option<GeometrySource>,
     revision: u64,
     /// True when this is the base mesh shown in edit mode
     /// rather than the modifier-evaluated mesh.
@@ -641,6 +680,7 @@ pub struct Editor {
     name_edit_for: Option<ObjectId>,
     parent_picker_open: bool,
     dirty_since: Option<Instant>,
+    autosave_job: Option<std::thread::JoinHandle<Result<(), AutosaveError>>>,
     /// Scene differs from the last explicit project Save (or was
     /// restored from autosave). Autosaving does not clear this;
     /// New/Open ask for confirmation while it is set.
@@ -875,6 +915,7 @@ impl Editor {
             name_edit_for: None,
             parent_picker_open: false,
             dirty_since: None,
+            autosave_job: None,
             unsaved: false,
             saved_file: None,
             confirm: None,
@@ -1373,9 +1414,20 @@ impl Editor {
             // basis+delta; autosaving it would double-apply.
             return;
         }
+        if let Some(job) = &self.autosave_job {
+            // One writer at a time; newer edits stay dirty.
+            if !job.is_finished() {
+                return;
+            }
+            self.finish_autosave_job(true);
+        }
         if let Some(since) = self.dirty_since {
             if since.elapsed() >= AUTOSAVE_DEBOUNCE {
-                self.write_autosave(true);
+                if scene_face_count(&self.scene) > BACKGROUND_AUTOSAVE_FACES {
+                    self.start_autosave_job();
+                } else {
+                    self.write_autosave(true);
+                }
             }
         }
     }
@@ -1396,6 +1448,9 @@ impl Editor {
         self.box_cancel();
         self.commit_pending_edits();
         self.commit_shape_edit();
+        // Suspend and project switches need the file on disk
+        // before they continue.
+        self.finish_autosave_job(false);
         if self.dirty_since.is_some() {
             self.write_autosave(false);
         }
@@ -1407,43 +1462,79 @@ impl Editor {
             // saved) but there is nothing to retry against.
             return;
         };
-        let text =
-            match forge_core::project::save_json(&self.project_name, &self.scene, &self.camera) {
-                Ok(text) => text,
-                Err(error) => {
-                    self.status = format!("Autosave failed: {error}");
-                    self.dirty_since = Instant::now().checked_sub(AUTOSAVE_DEBOUNCE);
-                    return;
-                }
-            };
-        // Removed first: a crash in between must lose the link,
-        // never attach it to a different scene.
-        let link = dir.join(CLOUD_LINK_FILE);
-        let _ = std::fs::remove_file(&link);
-        let result = std::fs::create_dir_all(&dir)
-            .and_then(|()| write_atomic(&dir.join("autosave.aforge"), text.as_bytes()));
+        let link = match (&self.current_cloud_id, &self.session) {
+            (Some(id), Some(session)) => Some(serde_json::json!({
+                "user": session.user.id,
+                "id": id,
+                "version": self.current_cloud_version,
+            })),
+            _ => None,
+        };
+        let result =
+            write_autosave_files(&dir, &self.project_name, &self.scene, &self.camera, link);
+        // Cleared here; a failure below marks the work dirty again.
+        self.dirty_since = None;
+        self.apply_autosave_result(result, announce);
+    }
+
+    /// Large scenes take long enough to serialize that doing it
+    /// on the UI thread would freeze the app after every edit.
+    fn start_autosave_job(&mut self) {
+        let Some(dir) = self.projects_dir() else {
+            return;
+        };
+        let link = match (&self.current_cloud_id, &self.session) {
+            (Some(id), Some(session)) => Some(serde_json::json!({
+                "user": session.user.id,
+                "id": id,
+                "version": self.current_cloud_version,
+            })),
+            _ => None,
+        };
+        // Cheap: mesh and UV data are shared, not copied.
+        let (name, scene, camera) = (self.project_name.clone(), self.scene.clone(), self.camera);
+        let job = std::thread::Builder::new()
+            .name("ainforge-autosave".into())
+            .spawn(move || write_autosave_files(&dir, &name, &scene, &camera, link));
+        match job {
+            Ok(job) => {
+                self.autosave_job = Some(job);
+                self.dirty_since = None;
+            }
+            Err(_) => self.write_autosave(true),
+        }
+    }
+
+    /// Waits for a background autosave, if one is running.
+    fn finish_autosave_job(&mut self, announce: bool) {
+        if let Some(job) = self.autosave_job.take() {
+            let result = job
+                .join()
+                .unwrap_or_else(|_| Err(AutosaveError::Write("the save thread stopped".into())));
+            self.apply_autosave_result(result, announce);
+        }
+    }
+
+    fn apply_autosave_result(&mut self, result: Result<(), AutosaveError>, announce: bool) {
+        // Edits made while a background job ran are not in the
+        // file it wrote: they stay dirty on their own timestamp,
+        // and its result must not claim they are saved or push
+        // their retry out.
+        let newer_edits = self.dirty_since.is_some();
         match result {
             Ok(()) => {
-                if let (Some(id), Some(session)) = (&self.current_cloud_id, &self.session) {
-                    let value = serde_json::json!({
-                        "user": session.user.id,
-                        "id": id,
-                        "version": self.current_cloud_version,
-                    });
-                    let _ = write_atomic(&link, value.to_string().as_bytes());
-                }
-                // Cleared only on success; a failed write keeps
-                // the work marked dirty for a retry.
-                self.dirty_since = None;
-                if announce {
+                if announce && !newer_edits {
                     self.status = "Autosaved".to_string();
                 }
             }
-            Err(error) => {
+            Err(AutosaveError::Scene(error) | AutosaveError::Write(error)) => {
                 self.status = format!("Autosave failed: {error}");
-                // Backdate so the next frame retries instead of
-                // waiting out another debounce interval.
-                self.dirty_since = Instant::now().checked_sub(AUTOSAVE_DEBOUNCE);
+                if !newer_edits {
+                    // Retrying at once would re-serialize a heavy
+                    // scene in a loop; wait, unless a new edit or
+                    // a suspend flush asks sooner.
+                    self.dirty_since = Some(Instant::now() + AUTOSAVE_RETRY);
+                }
             }
         }
     }
@@ -3199,7 +3290,7 @@ impl Editor {
         if let Some(id) = self.selected_mesh() {
             let pristine = self.scene.get(id).is_some_and(|object| {
                 match (object.primitive(), &object.edited_mesh) {
-                    (Some(kind), Some(mesh)) => *mesh == EditMesh::from_primitive(kind),
+                    (Some(kind), Some(mesh)) => **mesh == EditMesh::from_primitive(kind),
                     _ => false,
                 }
             });
@@ -3294,7 +3385,7 @@ impl Editor {
             .get(id)
             .and_then(|o| o.edited_mesh.clone())
             .map(|base| {
-                let mut mesh = base;
+                let mut mesh = Arc::unwrap_or_clone(base);
                 let mut levels = 0;
                 while mesh.vertices.len() < 500 && levels < 4 {
                     mesh = forge_core::simple_subdivide(&mesh, 1)?;
@@ -3306,7 +3397,7 @@ impl Editor {
             Some(Ok(mesh)) => {
                 let after = mesh.vertices.len();
                 if let Some(object) = self.scene.get_mut(id) {
-                    object.edited_mesh = Some(mesh);
+                    object.edited_mesh = Some(Arc::new(mesh));
                 }
                 self.record("Make sculptable", before);
                 self.revision += 1;
@@ -4311,6 +4402,7 @@ impl Editor {
                 || object.has_deformation()
                 || overlay_stamp != 0;
             if !needs_dynamic {
+                self.eval_cache.remove(&id);
                 objects.push(DrawObject {
                     kind,
                     model,
@@ -4329,6 +4421,7 @@ impl Editor {
             }
             let edges_wanted =
                 self.scene.selected == Some(id) || self.shading == Shading::Wireframe;
+            self.reuse_unchanged_mesh(id, cage, overlay_stamp);
             let stale = self.eval_cache.get(&id).is_none_or(|cached| {
                 cached.revision != self.revision
                     || cached.edit_cage != cage
@@ -4484,6 +4577,28 @@ impl Editor {
         }
     }
 
+    /// A revision bump only says that something in the scene
+    /// changed. When this object's geometry inputs did not (a
+    /// move, a light edit, another object), keep its buffers
+    /// instead of rebuilding them.
+    fn reuse_unchanged_mesh(&mut self, id: ObjectId, cage: bool, overlay_stamp: u64) {
+        let (Some(object), Some(cached)) = (self.scene.get(id), self.eval_cache.get_mut(&id))
+        else {
+            return;
+        };
+        if !cage
+            && !cached.edit_cage
+            && overlay_stamp == 0
+            && cached.revision != self.revision
+            && cached
+                .source
+                .as_ref()
+                .is_some_and(|source| source.matches(object))
+        {
+            cached.revision = self.revision;
+        }
+    }
+
     fn build_cached_mesh(
         &mut self,
         id: ObjectId,
@@ -4590,6 +4705,7 @@ impl Editor {
             Vec::new()
         };
         CachedMesh {
+            source: (!cage && !object.has_deformation()).then(|| GeometrySource::of(object)),
             revision: self.revision,
             edit_cage: cage,
             key: buffer_key,
@@ -5671,6 +5787,43 @@ fn free_spawn_spot(scene: &Scene, base: Vec3, ignore: ObjectId) -> Vec3 {
 /// or power loss mid-write leaves the old file intact instead
 /// of a truncated one.
 const CLOUD_LINK_FILE: &str = "autosave.cloud.json";
+
+enum AutosaveError {
+    /// The scene itself cannot be saved.
+    Scene(String),
+    /// Storage failed.
+    Write(String),
+}
+
+fn scene_face_count(scene: &Scene) -> usize {
+    scene
+        .objects()
+        .iter()
+        .filter_map(|object| object.edited_mesh.as_ref())
+        .map(|mesh| mesh.faces.len())
+        .sum()
+}
+
+fn write_autosave_files(
+    dir: &std::path::Path,
+    name: &str,
+    scene: &Scene,
+    camera: &OrbitCamera,
+    link_value: Option<serde_json::Value>,
+) -> Result<(), AutosaveError> {
+    let text = forge_core::project::save_json(name, scene, camera).map_err(AutosaveError::Scene)?;
+    // Removed first: a crash in between must lose the link,
+    // never attach it to a different scene.
+    let link = dir.join(CLOUD_LINK_FILE);
+    let _ = std::fs::remove_file(&link);
+    std::fs::create_dir_all(dir)
+        .and_then(|()| write_atomic(&dir.join("autosave.aforge"), text.as_bytes()))
+        .map_err(|error| AutosaveError::Write(error.to_string()))?;
+    if let Some(value) = link_value {
+        let _ = write_atomic(&link, value.to_string().as_bytes());
+    }
+    Ok(())
+}
 
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -12614,10 +12767,10 @@ mod tests {
         let mut editor = Editor::new(None);
         editor.viewport_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 594.0));
         let id = editor.selected_mesh().unwrap();
-        editor.scene.get_mut(id).unwrap().edited_mesh = Some(EditMesh::new(
+        editor.scene.get_mut(id).unwrap().edited_mesh = Some(std::sync::Arc::new(EditMesh::new(
             vec![Vec3::ZERO; MAX_SCULPT_VERTICES + 1],
             Vec::new(),
-        ));
+        )));
         editor.enter_sculpt();
         assert_eq!(editor.mode, Mode::Sculpt);
         assert!(editor.status.contains("sculpt cap"), "{}", editor.status);
@@ -13279,5 +13432,77 @@ mod tests {
         reopened.undo();
         assert_eq!(reopened.scene.objects().len(), before);
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+
+    /// A grid with more faces than the old 100k project cap,
+    /// standing half below the floor.
+    fn dense_obj() -> Vec<u8> {
+        let side = 240;
+        let mut obj = String::new();
+        for y in 0..=side {
+            for x in 0..=side {
+                obj += &format!(
+                    "v {} {} 0\n",
+                    x as f32 / 120.0 - 1.0,
+                    y as f32 / 120.0 - 1.0
+                );
+            }
+        }
+        for y in 0..side {
+            for x in 0..side {
+                let a = y * (side + 1) + x + 1;
+                let b = a + side + 1;
+                obj += &format!("f {a} {} {}\nf {a} {} {b}\n", a + 1, b + 1, b + 1);
+            }
+        }
+        obj.into_bytes()
+    }
+
+    #[test]
+    fn dense_import_stands_on_floor_autosaves_and_keeps_buffers_on_move() {
+        let dir = std::env::temp_dir().join(format!("ainforge-dense-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut editor = Editor::new(Some(dir.clone()));
+        editor.import_bytes_undoable(&dense_obj(), "Dense", true, None);
+        let id = editor.scene.selected.expect("selected import");
+        let (center, half) = editor.scene.get(id).unwrap().local_bounds().unwrap();
+        let world = editor.scene.world_matrix(id);
+        let low = world.transform_point3(center - half).z;
+        let high = world.transform_point3(center + half).z;
+        assert!(low.min(high) > -1e-3, "rests on the floor: {low} {high}");
+
+        let key = |frame: FrameScene| {
+            frame
+                .objects
+                .iter()
+                .filter_map(|object| object.mesh.as_ref())
+                .map(|mesh| mesh.key)
+                .collect::<Vec<_>>()
+        };
+        let before_move = key(editor.frame_scene());
+        let before = editor.scene.clone();
+        editor.scene.get_mut(id).unwrap().transform.location.x += 1.0;
+        editor.record("Move", before);
+        editor.revision += 1;
+        assert_eq!(
+            key(editor.frame_scene()),
+            before_move,
+            "a move rebuilds nothing"
+        );
+
+        // The background path the frame loop takes.
+        editor.dirty_since = Instant::now().checked_sub(AUTOSAVE_DEBOUNCE);
+        editor.tick_autosave();
+        assert!(editor.autosave_job.is_some(), "{}", editor.status);
+        editor.flush_autosave();
+        assert!(editor.dirty_since.is_none(), "{}", editor.status);
+        let restored = Editor::new(Some(dir.clone()));
+        assert_eq!(restored.scene.objects().len(), editor.scene.objects().len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -98,8 +98,12 @@ const OLDEST_SUPPORTED_VERSION: u32 = 1;
 /// Caps that keep a damaged or hostile file from exhausting the
 /// phone: a cloud project is at most 1 MiB, so a mesh past these
 /// counts cannot be a real save from this app.
-const MAX_MESH_VERTICES: usize = 100_000;
-const MAX_MESH_FACES: usize = 100_000;
+/// Anything the importer accepts must also save, or autosave
+/// stops working for the whole scene.
+/// Projects with more edited faces than this are written compactly.
+const COMPACT_ABOVE_FACES: usize = 20_000;
+const MAX_MESH_VERTICES: usize = crate::import::MAX_IMPORT_VERTICES;
+const MAX_MESH_FACES: usize = crate::import::MAX_IMPORT_INDICES / 3;
 const MAX_MODIFIERS_PER_OBJECT: usize = 16;
 const MAX_MATERIALS: usize = 256;
 const MAX_LIGHTS: usize = 64;
@@ -1680,7 +1684,7 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                     font: text.font.label().to_string(),
                 }),
                 geometry_nodes: object.geometry_nodes.clone(),
-                uv_map: object.uv_map.clone(),
+                uv_map: object.uv_map.as_deref().cloned(),
                 uv_seams: if object.uv_seams.is_empty() {
                     None
                 } else {
@@ -1731,7 +1735,21 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
                 .collect(),
         }),
     };
-    serde_json::to_string_pretty(&file).map_err(|e| format!("could not serialize project: {e}"))
+    // Indenting puts every coordinate on its own line, which
+    // multiplies a heavy mesh's file size, so those stay compact.
+    let heavy = scene
+        .objects()
+        .iter()
+        .filter_map(|object| object.edited_mesh.as_ref())
+        .map(|mesh| mesh.faces.len())
+        .sum::<usize>()
+        > COMPACT_ABOVE_FACES;
+    let write = if heavy {
+        serde_json::to_string
+    } else {
+        serde_json::to_string_pretty
+    };
+    write(&file).map_err(|e| format!("could not serialize project: {e}"))
 }
 
 pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
@@ -2183,7 +2201,7 @@ fn load_json_inner(
             transform,
             visible: object.visible,
             parent: object.parent.map(ObjectId),
-            edited_mesh,
+            edited_mesh: edited_mesh.map(std::sync::Arc::new),
             modifiers,
             material_slots,
             light,
@@ -2195,7 +2213,7 @@ fn load_json_inner(
             curve,
             text,
             geometry_nodes: object.geometry_nodes.clone(),
-            uv_map: object.uv_map.clone(),
+            uv_map: object.uv_map.clone().map(std::sync::Arc::new),
             uv_seams: object.uv_seams.clone().unwrap_or_default(),
             vertex_colors: object.vertex_colors.clone(),
             constraints,
@@ -2560,6 +2578,31 @@ mod tests {
         assert!(text.contains(r#""format": "aforge""#));
         assert!(load_json(&text).is_ok());
     }
+
+    #[test]
+    fn heavy_mesh_saves_compact_and_round_trips() {
+        // Past the compact threshold the file drops indentation
+        // (a heavy import's pretty file is several times larger)
+        // and still loads back exactly.
+        let mut scene = Scene::starter();
+        let faces = COMPACT_ABOVE_FACES + 1;
+        scene.get_mut(ObjectId(0)).unwrap().edited_mesh =
+            Some(std::sync::Arc::new(crate::edit_mesh::EditMesh::new(
+                vec![Vec3::ZERO, Vec3::X, Vec3::Y],
+                vec![vec![0, 1, 2]; faces],
+            )));
+        let text = save_json("Heavy", &scene, &OrbitCamera::starter()).expect("heavy saves");
+        assert!(!text.contains('\n'), "compact: no indentation lines");
+        let (_, loaded, _) = load_json(&text).expect("compact loads");
+        let mesh = loaded
+            .get(ObjectId(0))
+            .unwrap()
+            .edited_mesh
+            .as_ref()
+            .unwrap();
+        assert_eq!(mesh.faces.len(), faces);
+        assert_eq!(mesh.vertices.len(), 3);
+    }
     #[test]
     fn edited_mesh_and_modifiers_round_trip() {
         use crate::modifiers::{Axis, Modifier, ModifierKind};
@@ -2700,9 +2743,8 @@ mod tests {
         assert_eq!(scene.objects(), before.objects());
         // Saving a scene with an invalid edited mesh also errors
         // instead of writing a file load would reject.
-        scene.get_mut(ObjectId(0)).unwrap().edited_mesh = Some(crate::edit_mesh::EditMesh::new(
-            vec![Vec3::ZERO],
-            vec![vec![0, 1, 2]],
+        scene.get_mut(ObjectId(0)).unwrap().edited_mesh = Some(std::sync::Arc::new(
+            crate::edit_mesh::EditMesh::new(vec![Vec3::ZERO], vec![vec![0, 1, 2]]),
         ));
         assert!(save_json("Bad", &scene, &OrbitCamera::starter()).is_err());
     }

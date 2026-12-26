@@ -12,6 +12,7 @@
 //! (or none — render then falls back to the viewport camera).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
@@ -203,7 +204,7 @@ pub struct SceneObject {
     /// RBXMX native-Part export and shared render buffers
     /// possible. Entering edit mode converts the primitive into
     /// an [`EditMesh`] here (see `Scene::ensure_editable`).
-    pub edited_mesh: Option<EditMesh>,
+    pub edited_mesh: Option<Arc<EditMesh>>,
     /// Non-destructive modifier stack, evaluated over the base
     /// mesh (edited mesh if present, else the primitive).
     pub modifiers: Vec<Modifier>,
@@ -240,7 +241,7 @@ pub struct SceneObject {
     pub geometry_nodes: Option<GeometryNodeGraph>,
     /// Authored UV map (Phase 7), parallel to base faces.
     /// `None` = box-projected UVs.
-    pub uv_map: Option<UvMap>,
+    pub uv_map: Option<Arc<UvMap>>,
     /// Authored UV seam edges (Phase 7), base-mesh vertex pairs.
     pub uv_seams: SeamEdges,
     /// Vertex colors (Phase 7), parallel to base vertices.
@@ -344,7 +345,7 @@ impl SceneObject {
         } else {
             let kind = self.primitive()?;
             match &self.edited_mesh {
-                Some(mesh) => mesh.clone(),
+                Some(mesh) => EditMesh::clone(mesh),
                 None => EditMesh::from_primitive(kind),
             }
         };
@@ -784,7 +785,7 @@ impl Scene {
             return false;
         }
         object.material_slots.remove(slot);
-        if let Some(mesh) = &mut object.edited_mesh {
+        if let Some(mesh) = object.edited_mesh.as_mut().map(Arc::make_mut) {
             for face_slot in &mut mesh.face_materials {
                 let index = *face_slot as usize;
                 *face_slot = if index == slot {
@@ -1195,12 +1196,12 @@ impl Scene {
             });
         }
         if !mesh.uv_corners.is_empty() && object.uv_map.is_none() {
-            object.uv_map = Some(UvMap::new(mesh.uv_corners.clone()));
+            object.uv_map = Some(Arc::new(UvMap::new(mesh.uv_corners.clone())));
         }
         let mut mesh = mesh;
         mesh.vertex_colors.clear();
         mesh.uv_corners.clear();
-        object.edited_mesh = Some(mesh);
+        object.edited_mesh = Some(Arc::new(mesh));
         object.curve = None;
         object.text = None;
         true
@@ -1485,11 +1486,9 @@ impl Scene {
     pub fn ensure_editable(&mut self, id: ObjectId) -> Option<&mut EditMesh> {
         let object = self.get_mut(id)?;
         let kind = object.primitive()?;
-        Some(
-            object
-                .edited_mesh
-                .get_or_insert_with(|| EditMesh::from_primitive(kind)),
-        )
+        Some(Arc::make_mut(object.edited_mesh.get_or_insert_with(|| {
+            Arc::new(EditMesh::from_primitive(kind))
+        })))
     }
 
     /// Replace an object's edited mesh, validating it first. A
@@ -1499,7 +1498,7 @@ impl Scene {
         match self.get_mut(id) {
             Some(object) if object.is_mesh() => {
                 let vertex_count = mesh.vertices.len();
-                object.edited_mesh = Some(mesh);
+                object.edited_mesh = Some(Arc::new(mesh));
                 for key in &mut object.shape_keys {
                     key.resize(vertex_count);
                 }
@@ -1550,7 +1549,7 @@ impl Scene {
             object.curve = None;
             object.text = None;
         }
-        object.edited_mesh = Some(evaluated);
+        object.edited_mesh = Some(Arc::new(evaluated));
         object.modifiers.clear();
         // Shape deltas and weights were parallel to the old
         // base; resize to the baked base (new vertices start
