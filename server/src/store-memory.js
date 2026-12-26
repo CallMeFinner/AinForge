@@ -18,7 +18,7 @@ export function createMemoryStore() {
   return {
     // --- login codes ---
     async createLogin(row) {
-      logins.set(row.code_hash, { state_hash: null, status: "pending", session_token: null, user_id: null, username: null, avatar: null, ...row });
+      logins.set(row.code_hash, { state_hash: null, status: "pending", session_token: null, user_id: null, username: null, avatar: null, confirm_hash: null, confirm_attempts: 0, ...row });
     },
     async getLoginByCodeHash(codeHash) {
       return clone(logins.get(codeHash));
@@ -32,14 +32,37 @@ export function createMemoryStore() {
     async setLoginState(codeHash, stateHash) {
       const row = logins.get(codeHash);
       if (!row || row.status !== "pending") return false;
-      row.state_hash = stateHash;
+      Object.assign(row, { state_hash: stateHash, confirm_hash: null, user_id: null, username: null, avatar: null });
       return true;
     },
-    async completeLogin(codeHash, fields) {
+    async setPendingIdentity(codeHash, confirmHash, fields) {
       const row = logins.get(codeHash);
       if (!row || row.status !== "pending") return false;
-      Object.assign(row, fields, { status: "complete", state_hash: null });
+      Object.assign(row, fields, { state_hash: null, confirm_hash: confirmHash });
       return true;
+    },
+    async getLoginByConfirmHash(confirmHash) {
+      for (const row of logins.values()) {
+        if (row.confirm_hash === confirmHash) return clone(row);
+      }
+      return null;
+    },
+    async addConfirmAttempt(codeHash) {
+      const row = logins.get(codeHash);
+      return row ? ++row.confirm_attempts : Infinity;
+    },
+    async completeLogin(codeHash, confirmHash, sessionToken) {
+      const row = logins.get(codeHash);
+      if (!row || row.status !== "pending" || row.confirm_hash !== confirmHash) return false;
+      Object.assign(row, { status: "complete", confirm_hash: null, session_token: sessionToken });
+      return true;
+    },
+    async purgeExpired(now) {
+      for (const [k, v] of logins) if (v.expires_at <= now) logins.delete(k);
+      for (const [k, v] of sessions) if (v.expires_at <= now) sessions.delete(k);
+    },
+    async countLoginsByIpSince(ipHash, since) {
+      return [...logins.values()].filter((r) => r.ip_hash === ipHash && r.created_at > since).length;
     },
     async consumeLogin(codeHash) {
       const row = logins.get(codeHash);
@@ -88,9 +111,10 @@ export function createMemoryStore() {
       const row = projects.get(id);
       return row && row.user_id === userId ? clone(row) : null;
     },
-    async updateProject(userId, id, fields) {
+    async updateProject(userId, id, fields, baseVersion = null) {
       const row = projects.get(id);
       if (!row || row.user_id !== userId) return null;
+      if (baseVersion !== null && baseVersion !== row.current_version) return "conflict";
       const version = row.current_version + 1;
       Object.assign(row, fields, { current_version: version });
       versions.set(`${id}:${version}`, {
@@ -143,7 +167,7 @@ export function createMemoryStore() {
     },
     async listGallery(viewerId, limit, offset) {
       const visible = [...galleryItems.values()]
-        .filter((item) => item.status === "visible")
+        .filter((item) => item.status === "visible" && !item.deleted_at)
         .filter((item) => !viewerId || !blocks.has(`${viewerId}:${item.creator_id}`))
         .sort((a, b) => b.created_at - a.created_at || b._seq - a._seq);
       return {
@@ -153,19 +177,21 @@ export function createMemoryStore() {
     },
     async getGalleryItem(id, viewerId) {
       const item = galleryItems.get(id);
-      return item ? galleryRow(item, viewerId) : null;
+      return item && !item.deleted_at ? galleryRow(item, viewerId) : null;
     },
-    async deleteGalleryItem(userId, id) {
+    async deleteGalleryItem(userId, id, deletedAt) {
       const item = galleryItems.get(id);
       if (!item || item.creator_id !== userId) return false;
-      galleryItems.delete(id);
+      Object.assign(item, {
+        status: "removed", deleted_at: deletedAt, updated_at: deletedAt,
+        payload_base64: "", payload_size: 0, thumbnail_png_base64: "", thumbnail_size: 0,
+      });
       for (const [key, like] of [...likes]) if (like.item_id === id) likes.delete(key);
-      for (const [key, report] of [...reports]) if (report.item_id === id) reports.delete(key);
       return true;
     },
     async setGalleryItemStatus(id, status, updatedAt) {
       const item = galleryItems.get(id);
-      if (!item) return false;
+      if (!item || item.deleted_at) return false;
       item.status = status;
       item.updated_at = updatedAt;
       if (status === "removed") {

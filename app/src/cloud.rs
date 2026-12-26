@@ -157,6 +157,8 @@ pub struct DownloadedProject {
     pub id: String,
     pub name: String,
     pub data: String,
+    /// Server version of `data`; sent back when saving over it.
+    pub version: Option<u64>,
 }
 
 /// Public gallery creator. Username/avatar only — the server
@@ -281,6 +283,11 @@ impl CloudError {
     pub fn is_not_found(&self) -> bool {
         matches!(self, CloudError::Http { status: 404, .. })
     }
+
+    /// The cloud copy changed since this device last read it.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, CloudError::Http { status: 409, message } if message == "version_conflict")
+    }
 }
 
 /// IDs and timestamps may arrive as JSON strings or numbers
@@ -352,6 +359,7 @@ pub fn is_https_url(url: &str) -> bool {
 #[derive(Debug, PartialEq, Eq)]
 struct LoginCode {
     code: String,
+    user_code: String,
     login_url: String,
     expires_in: u64,
 }
@@ -360,6 +368,8 @@ fn parse_login_code(body: &str) -> Result<LoginCode, CloudError> {
     #[derive(Deserialize)]
     struct Raw {
         code: String,
+        #[serde(default)]
+        user_code: String,
         login_url: String,
         #[serde(default)]
         expires_in: u64,
@@ -371,6 +381,7 @@ fn parse_login_code(body: &str) -> Result<LoginCode, CloudError> {
     }
     Ok(LoginCode {
         code: raw.code,
+        user_code: raw.user_code,
         login_url: raw.login_url,
         // A missing/zero expiry still gets a sane polling window.
         expires_in: if raw.expires_in == 0 {
@@ -477,6 +488,8 @@ fn parse_project(body: &str) -> Result<DownloadedProject, CloudError> {
         id: String,
         name: String,
         data: serde_json::Value,
+        #[serde(default)]
+        version: Option<u64>,
     }
     let raw: Raw = serde_json::from_str(body)
         .map_err(|_| bad_response("The server sent an unexpected project reply."))?;
@@ -491,6 +504,7 @@ fn parse_project(body: &str) -> Result<DownloadedProject, CloudError> {
         id: raw.id,
         name: raw.name,
         data,
+        version: raw.version,
     })
 }
 
@@ -516,6 +530,14 @@ fn parse_created_id(body: &str) -> Result<String, CloudError> {
     serde_json::from_str::<Raw>(body)
         .map(|raw| raw.id)
         .map_err(|_| bad_response("The server saved the project but sent no id back."))
+}
+
+/// The `version` field of a create/update reply, if any.
+fn parse_version(body: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()?
+        .get("version")?
+        .as_u64()
 }
 
 fn bad_response(message: &str) -> CloudError {
@@ -955,14 +977,19 @@ impl Client {
         parse_project_list(&body)
     }
 
-    fn create_project(&self, token: &str, name: &str, data: &str) -> Result<String, CloudError> {
+    fn create_project(
+        &self,
+        token: &str,
+        name: &str,
+        data: &str,
+    ) -> Result<(String, Option<u64>), CloudError> {
         let body = self.request_ok(
             "POST",
             "/api/projects",
             Some(token),
             Some(serde_json::json!({ "name": name, "data": data })),
         )?;
-        parse_created_id(&body)
+        Ok((parse_created_id(&body)?, parse_version(&body)))
     }
 
     fn update_project(
@@ -971,14 +998,15 @@ impl Client {
         id: &str,
         name: &str,
         data: &str,
-    ) -> Result<(), CloudError> {
-        self.request_ok(
+        base_version: Option<u64>,
+    ) -> Result<Option<u64>, CloudError> {
+        let body = self.request_ok(
             "PUT",
             &project_path(id),
             Some(token),
-            Some(serde_json::json!({ "name": name, "data": data })),
+            Some(serde_json::json!({ "name": name, "data": data, "base_version": base_version })),
         )?;
-        Ok(())
+        Ok(parse_version(&body))
     }
 
     fn get_project(&self, token: &str, id: &str) -> Result<DownloadedProject, CloudError> {
@@ -1422,6 +1450,8 @@ pub enum CloudEvent {
     /// Open this URL in the system browser; polling has started.
     LoginUrl {
         generation: u64,
+        /// Typed into the browser page to finish signing in.
+        user_code: String,
         url: String,
         expires_in: u64,
     },
@@ -1503,6 +1533,7 @@ pub struct SavedProject {
     pub name: String,
     pub size: u64,
     pub created: bool,
+    pub version: Option<u64>,
 }
 
 /// Owns the result channel and spawns one short-lived thread per
@@ -1615,6 +1646,7 @@ impl CloudService {
             let _ = sender.send(CloudEvent::LoginUrl {
                 generation,
                 url: code.login_url.clone(),
+                user_code: code.user_code.clone(),
                 expires_in: code.expires_in,
             });
             let deadline = Instant::now() + Duration::from_secs(code.expires_in);
@@ -1700,23 +1732,30 @@ impl CloudService {
 
     /// Creates when `id` is None, updates the linked cloud
     /// project otherwise.
-    pub fn save_project(&self, token: String, id: Option<String>, name: String, data: String) {
+    pub fn save_project(
+        &self,
+        token: String,
+        id: Option<String>,
+        base_version: Option<u64>,
+        name: String,
+        data: String,
+    ) {
         self.spawn(move |client, sender| {
             let size = data.len() as u64;
             let result = match &id {
-                Some(id) => {
-                    client
-                        .update_project(&token, id, &name, &data)
-                        .map(|()| SavedProject {
-                            id: id.clone(),
-                            name: name.clone(),
-                            size,
-                            created: false,
-                        })
-                }
+                Some(id) => client
+                    .update_project(&token, id, &name, &data, base_version)
+                    .map(|version| SavedProject {
+                        version,
+                        id: id.clone(),
+                        name: name.clone(),
+                        size,
+                        created: false,
+                    }),
                 None => client
                     .create_project(&token, &name, &data)
-                    .map(|id| SavedProject {
+                    .map(|(id, version)| SavedProject {
+                        version,
                         id,
                         name: name.clone(),
                         size,

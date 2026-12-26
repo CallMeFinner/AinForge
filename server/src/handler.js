@@ -25,6 +25,10 @@ const MAX_TITLE_CHARS = 80;
 const MAX_DESCRIPTION_CHARS = 500;
 const MAX_REASON_CHARS = 500;
 const MAX_PUBLISHES_PER_DAY = 5; // rolling 24 h, counted from item rows
+const MAX_LOGIN_CODES_PER_IP = 20; // per LOGIN_TTL window
+const MAX_CONFIRM_ATTEMPTS = 5;
+// No 0/O, 1/I/L: the code is typed by hand.
+const USER_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const MAX_REPORTS_PER_DAY = 10; // rolling 24 h, counted from report rows
 const DAY_SECONDS = 24 * 60 * 60;
 const DEFAULT_PAGE_LIMIT = 20;
@@ -53,6 +57,8 @@ export function createHandler(options = {}) {
     try {
       return await route(ctx);
     } catch (err) {
+      // Malformed percent-escapes in a path are a client error.
+      if (err instanceof URIError) return json({ error: "invalid_path" }, 400);
       // Never leak internals (or secrets) to the client.
       console.error("unhandled error", err?.message ?? err);
       return json({ error: "internal_error" }, 500);
@@ -67,6 +73,7 @@ async function route(ctx) {
   if (pathname === "/auth/code" && method === "POST") return authCode(ctx);
   if (pathname === "/auth/start" && method === "GET") return authStart(ctx);
   if (pathname === "/auth/discord/callback" && method === "GET") return authCallback(ctx);
+  if (pathname === "/auth/confirm" && method === "POST") return authConfirm(ctx);
   if (pathname === "/auth/poll" && method === "POST") return authPoll(ctx);
   if (pathname === "/auth/logout" && method === "POST") return authLogout(ctx);
   if (pathname === "/api/me" && method === "GET") return apiMe(ctx);
@@ -158,13 +165,26 @@ async function route(ctx) {
 async function authCode(ctx) {
   const code = randomHex(32); // 64 hex chars
   const t = ctx.now();
+  await ctx.store.purgeExpired(t);
+  const ip = ctx.request.headers.get("CF-Connecting-IP");
+  const ipHash = ip ? await sha256Hex(ip) : null;
+  if (ipHash &&
+      (await ctx.store.countLoginsByIpSince(ipHash, t - LOGIN_TTL_SECONDS)) >= MAX_LOGIN_CODES_PER_IP) {
+    return json({ error: "rate_limited" }, 429);
+  }
+  // Shown only inside the app that asked. The browser page must get it
+  // back before the sign-in completes, so a forwarded link is not enough.
+  const userCode = randomUserCode();
   await ctx.store.createLogin({
+    user_code_hash: await sha256Hex(userCode),
+    ip_hash: ipHash,
     code_hash: await sha256Hex(code),
     expires_at: t + LOGIN_TTL_SECONDS,
     created_at: t,
   });
   return json({
     code,
+    user_code: userCode,
     login_url: `${ctx.url.origin}/auth/start?code=${code}`,
     expires_in: LOGIN_TTL_SECONDS,
   });
@@ -258,41 +278,58 @@ async function authCallback(ctx) {
   if (!me || typeof me.id !== "string" || typeof me.username !== "string") {
     return signInFailed(502);
   }
-  const user = { id: me.id, username: me.username, avatar: me.avatar ?? null };
+  // Identity is only parked on the login row here. No session exists
+  // until this same browser submits the code shown in the app.
+  const confirmToken = randomHex(32);
+  const stored = await ctx.store.setPendingIdentity(login.code_hash, await sha256Hex(confirmToken), {
+    user_id: me.id,
+    username: me.username,
+    avatar: me.avatar ?? null,
+  });
+  if (!stored) return signInFailed(410);
+  return htmlPage(confirmHtml(confirmToken, false), 200);
+}
+
+async function authConfirm(ctx) {
+  const form = new URLSearchParams(await ctx.request.text());
+  const token = form.get("token") ?? "";
+  const typed = (form.get("user_code") ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (!token) return signInFailed(400);
+  const login = await ctx.store.getLoginByConfirmHash(await sha256Hex(token));
+  if (!login || login.status !== "pending") return signInFailed(400);
+  if (login.expires_at <= ctx.now()) {
+    await ctx.store.deleteLogin(login.code_hash);
+    return signInFailed(410);
+  }
+  // Count first, so parallel guesses cannot get extra tries.
+  const attempts = await ctx.store.addConfirmAttempt(login.code_hash);
+  if (attempts > MAX_CONFIRM_ATTEMPTS) {
+    await ctx.store.deleteLogin(login.code_hash);
+    return signInFailed(410);
+  }
+  if ((await sha256Hex(typed)) !== login.user_code_hash) {
+    return htmlPage(confirmHtml(token, true), 400);
+  }
 
   const t = ctx.now();
   const sessionToken = randomHex(32);
   const tokenHash = await sha256Hex(sessionToken);
   await ctx.store.createSession({
     token_hash: tokenHash,
-    user_id: user.id,
-    username: user.username,
-    avatar: user.avatar,
+    user_id: login.user_id,
+    username: login.username,
+    avatar: login.avatar ?? null,
     expires_at: t + SESSION_TTL_SECONDS,
     created_at: t,
   });
   // The plaintext token sits on the login row only until the app polls
   // once; the session itself is stored hashed. Consuming clears it.
-  const completed = await ctx.store.completeLogin(login.code_hash, {
-    session_token: sessionToken,
-    user_id: user.id,
-    username: user.username,
-    avatar: user.avatar,
-  });
+  const completed = await ctx.store.completeLogin(login.code_hash, login.confirm_hash, sessionToken);
   if (!completed) {
     await ctx.store.deleteSession(tokenHash);
     return signInFailed(410);
   }
-
-  return new Response(SIGNED_IN_HTML, {
-    status: 200,
-    headers: {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+  return htmlPage(SIGNED_IN_HTML, 200);
 }
 
 async function authPoll(ctx) {
@@ -398,11 +435,17 @@ async function updateProject(ctx, id) {
   const valid = validateProjectBody(body);
   if (valid.error) return valid.error;
 
+  // Optional so older app builds keep working.
+  const base = body.base_version ?? null;
+  if (base !== null && (!Number.isInteger(base) || base < 1)) {
+    return json({ error: "invalid_version" }, 400);
+  }
   const t = ctx.now();
   const version = await ctx.store.updateProject(session.user_id, id, {
     name: valid.name, data: valid.data, size: valid.size, updated_at: t,
-  });
+  }, base);
   if (version === null) return json({ error: "not_found" }, 404);
+  if (version === "conflict") return json({ error: "version_conflict" }, 409);
   return json({ id, name: valid.name, size: valid.size, updated_at: t, version });
 }
 
@@ -439,6 +482,7 @@ async function restoreProject(ctx, id) {
     name: target.name, data: target.data, size: target.size, updated_at: t,
   });
   if (version === null) return json({ error: "not_found" }, 404);
+  if (version === "conflict") return json({ error: "version_conflict" }, 409);
   return json({
     id, name: target.name, data: target.data,
     size: target.size, updated_at: t, version,
@@ -571,7 +615,7 @@ async function deleteGalleryItem(ctx, id) {
   const row = await ctx.store.getGalleryItem(id, session.user_id);
   if (!row) return json({ error: "not_found" }, 404);
   if (row.creator_id !== session.user_id) return json({ error: "forbidden" }, 403);
-  await ctx.store.deleteGalleryItem(session.user_id, id);
+  await ctx.store.deleteGalleryItem(session.user_id, id, ctx.now());
   return json({ ok: true });
 }
 
@@ -928,15 +972,45 @@ async function sha256Hex(text) {
 }
 
 function signInFailed(status) {
-  return new Response(SIGN_IN_FAILED_HTML, {
+  return htmlPage(SIGN_IN_FAILED_HTML, status);
+}
+
+function htmlPage(body, status) {
+  return new Response(body, {
     status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'",
+      "Content-Security-Policy":
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
       "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+function randomUserCode() {
+  const limit = 256 - (256 % USER_CODE_ALPHABET.length); // no modulo bias
+  let out = "";
+  while (out.length < 6) {
+    const [b] = crypto.getRandomValues(new Uint8Array(1));
+    if (b < limit) out += USER_CODE_ALPHABET[b % USER_CODE_ALPHABET.length];
+  }
+  return out;
+}
+
+// `token` is server-generated hex, safe to place in an attribute.
+function confirmHtml(token, wrong) {
+  return SIGNED_IN_HTML.replace(/<main>[\s\S]*<\/main>/, `<main>
+  <h1>Enter the code from AinForge</h1>
+  <p>Only type a code shown in the app on your own device.
+     If someone sent you this link, close this page.</p>
+  ${wrong ? "<p><strong>That code does not match.</strong></p>" : ""}
+  <form method="post" action="/auth/confirm">
+    <input type="hidden" name="token" value="${token}">
+    <p><input name="user_code" maxlength="8" autocomplete="off" autocapitalize="characters" required></p>
+    <p><button type="submit">Finish sign-in</button></p>
+  </form>
+</main>`);
 }
 
 const SIGN_IN_FAILED_HTML = `<!doctype html>

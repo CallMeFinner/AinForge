@@ -191,12 +191,35 @@ pub fn evaluate(base: &EditMesh, stack: &[Modifier]) -> Result<EditMesh, EditErr
             continue;
         }
         modifier.kind.validate()?;
+        // Refuse BEFORE building: a stack of arrays would otherwise
+        // allocate gigabytes only to be rejected afterwards.
+        // Mirror and Solidify each build a second shell.
+        if matches!(
+            modifier.kind,
+            ModifierKind::Mirror { .. } | ModifierKind::Solidify { .. }
+        ) && (mesh.vertices.len() > MAX_EVALUATED_VERTICES / 2
+            || mesh.faces.len() > MAX_EVALUATED_VERTICES / 2)
+        {
+            return Err(past_cap());
+        }
+        if let ModifierKind::Array { count, .. } = modifier.kind {
+            let fits = |n: usize| {
+                n.checked_mul(count as usize)
+                    .is_some_and(|total| total <= MAX_EVALUATED_VERTICES)
+            };
+            if !fits(mesh.vertices.len()) || !fits(mesh.faces.len()) {
+                return Err(past_cap());
+            }
+        }
         mesh = match modifier.kind {
             ModifierKind::Mirror { axis, merge, clip } => mirror(&mesh, axis, merge, clip),
             ModifierKind::Array { count, offset } => array(&mesh, count, offset),
             ModifierKind::Subdivide { levels } => {
                 let mut result = mesh;
                 for _ in 0..levels {
+                    if subdivided_vertices(&result) > MAX_EVALUATED_VERTICES {
+                        return Err(past_cap());
+                    }
                     result = subdivide(&result);
                 }
                 result
@@ -211,6 +234,17 @@ pub fn evaluate(base: &EditMesh, stack: &[Modifier]) -> Result<EditMesh, EditErr
         mesh.validate()?;
     }
     Ok(mesh)
+}
+
+fn past_cap() -> EditError {
+    EditError::Unsupported(format!(
+        "modifier stack evaluates past {MAX_EVALUATED_VERTICES} vertices"
+    ))
+}
+
+/// Exact vertex count after one subdivision level.
+fn subdivided_vertices(mesh: &EditMesh) -> usize {
+    mesh.vertices.len() + mesh.edges().len() + mesh.faces.len()
 }
 
 fn mirror(mesh: &EditMesh, axis: Axis, merge: bool, clip: bool) -> EditMesh {
@@ -351,6 +385,11 @@ pub fn simple_subdivide(mesh: &EditMesh, levels: u8) -> Result<EditMesh, EditErr
     mesh.validate()?;
     let mut result = mesh.clone();
     for _ in 0..levels {
+        if subdivided_vertices(&result) > MAX_EVALUATED_VERTICES {
+            return Err(EditError::Unsupported(format!(
+                "simple subdivision past {MAX_EVALUATED_VERTICES} vertices"
+            )));
+        }
         result = subdivide_with(&result, false);
         if result.vertices.len() > MAX_EVALUATED_VERTICES {
             return Err(EditError::Unsupported(format!(
@@ -520,6 +559,14 @@ fn solidify(mesh: &EditMesh, thickness: f32) -> EditMesh {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn huge_array_stack_is_refused_without_building_it() {
+        let cube = EditMesh::from_primitive(crate::scene::PrimitiveKind::Cube);
+        let array = Modifier::array(128, Vec3::new(3.0, 0.0, 0.0));
+        // Four arrays would be billions of vertices if built.
+        assert!(evaluate(&cube, &[array; 4]).is_err());
+    }
+
     use super::*;
     use crate::scene::PrimitiveKind;
 

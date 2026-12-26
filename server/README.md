@@ -31,8 +31,9 @@ AinForge app ──Bearer token──▶ /api/me, /api/projects[...] ──▶ D
 - `src/store-memory.js` — in-memory store with the same interface, tests only.
 - `schema.sql` — D1 tables: `login_codes`, `sessions`, `projects`,
   `project_versions`, `gallery_items`, `likes`, `follows`, `reports`,
-  `blocks`. All `CREATE TABLE IF NOT EXISTS`, so re-applying the file to
-  the live database is the migration.
+  `blocks`. For a fresh database only: re-applying it to an existing
+  database does NOT add new columns. Existing databases use the
+  one-time files in `migrations/` (see Deploy order below).
 - `test/` — `node --test` suite with mocked Discord; no network, no D1.
 
 ### Sign-in flow
@@ -262,6 +263,16 @@ application `1017696251510272060`:
 
 To redeploy after code changes, from this `server/` folder with
 Wrangler installed and logged in: `wrangler deploy`.
+
+**Deploy order for the security fixes (2026-12-26, not yet deployed):**
+the sign-in flow now requires typing the 6-character code shown in
+the app into the browser page, so older app builds cannot sign in
+after this deploy. 1) Back up the D1 database. 2) Run the migration
+once: `wrangler d1 execute ainforge --remote --file=migrations/001_security_fixes.sql`
+(ALTER TABLE adds columns; running it twice errors, and there is no
+down migration). 3) Have the new app build ready to install.
+4) `wrangler deploy`, preserving the `DISCORD_CLIENT_SECRET` binding.
+5) Install the new app and sign in with the code.
 
 **The gallery (Phase 3B) is deployed** (2026-12-26): gallery tables
 applied to the live D1 database, Worker re-uploaded with

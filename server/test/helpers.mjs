@@ -53,7 +53,7 @@ export function jsonInit(method, body, token) {
 // Runs the full login flow and returns { token, user, code }.
 export async function login(call) {
   const codeRes = await call("/auth/code", { method: "POST" });
-  const { code, login_url } = await codeRes.json();
+  const { code, user_code, login_url } = await codeRes.json();
 
   const startRes = await call(new URL(login_url).pathname + new URL(login_url).search);
   const authorize = new URL(startRes.headers.get("Location"));
@@ -63,8 +63,10 @@ export async function login(call) {
     `/auth/discord/callback?code=discord-code&state=${state}`,
   );
   if (callbackRes.status !== 200) {
-    throw new Error(`callback failed: ${callbackRes.status} ${await callbackRes.text()}`);
+    throw new Error(`callback failed: ${callbackRes.status}`);
   }
+  const confirmRes = await confirm(call, await callbackRes.text(), user_code);
+  if (confirmRes.status !== 200) throw new Error(`confirm failed: ${confirmRes.status}`);
   const pollRes = await call("/auth/poll", jsonInit("POST", { code }));
   const poll = await pollRes.json();
   if (poll.status !== "ok") throw new Error(`poll failed: ${JSON.stringify(poll)}`);
@@ -73,3 +75,12 @@ export async function login(call) {
 
 export const projectData = (label = "v1") =>
   JSON.stringify({ format: "ainforge/1", label });
+
+export function confirm(call, pageHtml, userCode) {
+  const token = pageHtml.match(/name="token" value="([0-9a-f]{64})"/)[1];
+  return call("/auth/confirm", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ token, user_code: userCode }).toString(),
+  });
+}

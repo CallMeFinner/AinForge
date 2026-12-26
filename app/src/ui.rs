@@ -663,6 +663,15 @@ pub struct Editor {
     /// Cloud project the open scene came from / was saved to.
     /// "Save to cloud" updates it; None creates a new one.
     current_cloud_id: Option<String>,
+    /// Server version the open scene is based on.
+    current_cloud_version: Option<u64>,
+    /// Bumped whenever the scene is replaced (New/Open).
+    scene_generation: u64,
+    /// (generation, revision, name) of the upload in flight.
+    pending_save: Option<(u64, u64, String)>,
+    login_user_code: String,
+    /// True only when the autosave on disk loaded into the scene.
+    autosave_restored: bool,
     pending_cloud_open: Option<DownloadedProject>,
     /// Cloud project whose version list is expanded in the
     /// Projects panel, and the versions fetched for it.
@@ -858,6 +867,11 @@ impl Editor {
             cloud_busy: false,
             cloud_status: String::new(),
             current_cloud_id: None,
+            current_cloud_version: None,
+            scene_generation: 0,
+            pending_save: None,
+            login_user_code: String::new(),
+            autosave_restored: false,
             pending_cloud_open: None,
             versions_for: None,
             cloud_versions: Vec::new(),
@@ -920,6 +934,7 @@ impl Editor {
                         // project file yet, so New/Open must ask
                         // before discarding it.
                         editor.unsaved = true;
+                        editor.autosave_restored = true;
                         if editor.geometry_count() > forge_render::MAX_RENDERABLE_OBJECTS {
                             editor.status = format!(
                                 "Restored autosave — {} objects over the {} render limit, extras will not draw",
@@ -929,7 +944,15 @@ impl Editor {
                         }
                     }
                     Err(_) => {
-                        editor.status = "Autosave was damaged, started fresh".to_string();
+                        // Move it aside so the next autosave cannot
+                        // overwrite the only copy of the work.
+                        let _ = std::fs::remove_file(dir.join(CLOUD_LINK_FILE));
+                        let stamp = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+                        let backup = format!("autosave.damaged-{stamp}.bak");
+                        editor.status = match std::fs::rename(&autosave, dir.join(&backup)) {
+                            Ok(()) => format!("Autosave was damaged, kept as {backup}"),
+                            Err(error) => format!("Autosave was damaged: {error}"),
+                        };
                     }
                 }
             }
@@ -957,6 +980,7 @@ impl Editor {
                         format!("Signed in as {} — checking session…", session.user.username);
                     editor.cloud.validate_session(session.token.clone());
                     editor.session = Some(session);
+                    editor.restore_cloud_link();
                 }
                 crate::cloud::SessionLoad::Corrupt | crate::cloud::SessionLoad::Expired { .. } => {
                     crate::cloud::clear_session(&path);
@@ -1260,10 +1284,22 @@ impl Editor {
                     return;
                 }
             };
+        // Removed first: a crash in between must lose the link,
+        // never attach it to a different scene.
+        let link = dir.join(CLOUD_LINK_FILE);
+        let _ = std::fs::remove_file(&link);
         let result = std::fs::create_dir_all(&dir)
             .and_then(|()| write_atomic(&dir.join("autosave.aforge"), text.as_bytes()));
         match result {
             Ok(()) => {
+                if let (Some(id), Some(session)) = (&self.current_cloud_id, &self.session) {
+                    let value = serde_json::json!({
+                        "user": session.user.id,
+                        "id": id,
+                        "version": self.current_cloud_version,
+                    });
+                    let _ = write_atomic(&link, value.to_string().as_bytes());
+                }
                 // Cleared only on success; a failed write keeps
                 // the work marked dirty for a retry.
                 self.dirty_since = None;
@@ -1277,6 +1313,29 @@ impl Editor {
                 // waiting out another debounce interval.
                 self.dirty_since = Instant::now().checked_sub(AUTOSAVE_DEBOUNCE);
             }
+        }
+    }
+
+    /// Reattaches the restored autosave to its cloud project, for
+    /// the same account only.
+    fn restore_cloud_link(&mut self) {
+        // Only the restored autosave scene may inherit the link; a
+        // fresh scene must never overwrite the linked cloud project.
+        if !self.autosave_restored || self.current_cloud_id.is_some() {
+            return;
+        }
+        let (Some(dir), Some(session)) = (self.projects_dir(), &self.session) else {
+            return;
+        };
+        let Some(link) = std::fs::read_to_string(dir.join(CLOUD_LINK_FILE))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        else {
+            return;
+        };
+        if link["user"] == serde_json::json!(session.user.id) {
+            self.current_cloud_id = link["id"].as_str().map(str::to_string);
+            self.current_cloud_version = link["version"].as_u64();
         }
     }
 
@@ -1427,6 +1486,9 @@ impl Editor {
         self.name_edit_for = None;
         self.saved_file = None;
         self.current_cloud_id = None;
+        self.current_cloud_version = None;
+        self.scene_generation += 1;
+        self.autosave_restored = false;
         self.unsaved = false;
         self.status = "New project".to_string();
         self.mark_dirty();
@@ -1475,6 +1537,9 @@ impl Editor {
         self.name_edit_for = None;
         self.saved_file = saved_file;
         self.current_cloud_id = cloud_id;
+        self.current_cloud_version = None;
+        self.scene_generation += 1;
+        self.autosave_restored = false;
         self.unsaved = false;
         self.status = format!("Opened {}", self.project_name);
         if self.mesh_count() > forge_render::MAX_RENDERABLE_OBJECTS {
@@ -1668,6 +1733,9 @@ impl Editor {
                     downloaded.name.clone()
                 };
                 self.apply_loaded_project(name, scene, camera, None, Some(downloaded.id));
+                self.current_cloud_version = downloaded.version;
+                self.mark_dirty();
+                self.flush_autosave();
                 self.cloud_status = format!("Opened {} from cloud", self.project_name);
             }
             Err(error) => {
@@ -1733,8 +1801,18 @@ impl Editor {
         } else {
             "Saving to cloud…".to_string()
         };
-        self.cloud
-            .save_project(token, self.current_cloud_id.clone(), name, data);
+        self.pending_save = Some((
+            self.scene_generation,
+            self.revision,
+            self.project_name.clone(),
+        ));
+        self.cloud.save_project(
+            token,
+            self.current_cloud_id.clone(),
+            self.current_cloud_version,
+            name,
+            data,
+        );
     }
 
     fn request_delete_cloud_project(&mut self, id: String, name: String) {
@@ -2218,6 +2296,7 @@ impl Editor {
             match event {
                 CloudEvent::LoginUrl {
                     generation,
+                    user_code,
                     url,
                     expires_in,
                 } => {
@@ -2238,6 +2317,7 @@ impl Editor {
                         }
                     }
                     self.login_url = Some(url);
+                    self.login_user_code = user_code;
                 }
                 CloudEvent::LoginDone { generation, result } => {
                     if generation != self.login_generation || !self.login_waiting {
@@ -2257,6 +2337,7 @@ impl Editor {
                             self.cloud_fetch_attempted = false;
                             self.reset_gallery_account_state();
                             self.persist_session();
+                            self.restore_cloud_link();
                             self.refresh_cloud_projects();
                         }
                         Err(error) => {
@@ -2332,12 +2413,30 @@ impl Editor {
                     if self.session.is_none() {
                         continue;
                     }
+                    // New/Open may have replaced the scene while the
+                    // upload ran; then the reply says nothing about
+                    // what is on screen now.
+                    let pending = self.pending_save.take();
+                    let same_scene = pending
+                        .as_ref()
+                        .is_some_and(|(generation, ..)| *generation == self.scene_generation);
                     match result {
                         Ok(saved) => {
-                            self.current_cloud_id = Some(saved.id.clone());
-                            self.project_name = saved.name.clone();
-                            self.save_as_name = saved.name.clone();
-                            self.unsaved = false;
+                            if let Some((_, revision, old_name)) =
+                                pending.as_ref().filter(|_| same_scene)
+                            {
+                                self.current_cloud_id = Some(saved.id.clone());
+                                self.current_cloud_version = saved.version;
+                                if self.project_name == *old_name {
+                                    self.project_name = saved.name.clone();
+                                    self.save_as_name = saved.name.clone();
+                                }
+                                // Edits made during the upload are
+                                // still unsaved.
+                                if self.revision == *revision && !self.pending_edit_changed {
+                                    self.unsaved = false;
+                                }
+                            }
                             self.cloud_status = if saved.created {
                                 format!("Saved {} to cloud", saved.name)
                             } else {
@@ -2363,11 +2462,24 @@ impl Editor {
                                 ),
                             }
                             self.cloud_loaded = true;
-                            self.mark_dirty();
-                            self.flush_autosave();
+                            if same_scene {
+                                self.mark_dirty();
+                                self.flush_autosave();
+                            }
                         }
                         Err(error) => {
-                            if error.is_not_found() {
+                            if !same_scene {
+                                self.handle_cloud_error(&error);
+                            } else if error.is_conflict() {
+                                // Never overwrite the newer copy.
+                                self.current_cloud_id = None;
+                                self.current_cloud_version = None;
+                                self.cloud_status = "This project changed in the cloud. \
+                                     Save to cloud again to keep yours as a new copy."
+                                    .to_string();
+                                self.status = self.cloud_status.clone();
+                                self.mark_dirty();
+                            } else if error.is_not_found() {
                                 // Linked project was deleted
                                 // elsewhere; next save creates a
                                 // fresh one instead of failing
@@ -5354,6 +5466,8 @@ fn free_spawn_spot(scene: &Scene, base: Vec3, ignore: ObjectId) -> Vec3 {
 /// flush it to storage, then rename over the target. A crash
 /// or power loss mid-write leaves the old file intact instead
 /// of a truncated one.
+const CLOUD_LINK_FILE: &str = "autosave.cloud.json";
+
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let tmp = path.with_file_name(format!(
@@ -10904,6 +11018,17 @@ fn account_panel(ctx: &egui::Context, editor: &mut Editor) {
                             egui::RichText::new(&editor.account_status)
                                 .size(13.0)
                                 .color(TEXT),
+                        );
+                        ui.add_space(8.0);
+                    }
+                    if editor.login_url.is_some() && !editor.login_user_code.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Enter this code in the browser: {}",
+                                editor.login_user_code
+                            ))
+                            .size(18.0)
+                            .color(TEXT),
                         );
                         ui.add_space(8.0);
                     }

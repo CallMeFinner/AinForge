@@ -13,8 +13,8 @@ export function createD1Store(db) {
     // --- login codes ---
     async createLogin(row) {
       await run(
-        "INSERT INTO login_codes (code_hash, status, expires_at, created_at) VALUES (?, 'pending', ?, ?)",
-        row.code_hash, row.expires_at, row.created_at,
+        "INSERT INTO login_codes (code_hash, status, user_code_hash, ip_hash, expires_at, created_at) VALUES (?, 'pending', ?, ?, ?, ?)",
+        row.code_hash, row.user_code_hash, row.ip_hash, row.expires_at, row.created_at,
       );
     },
     getLoginByCodeHash(codeHash) {
@@ -24,19 +24,51 @@ export function createD1Store(db) {
       return first("SELECT * FROM login_codes WHERE state_hash = ?", stateHash);
     },
     async setLoginState(codeHash, stateHash) {
+      // Restarting drops any parked identity, so its confirm token dies.
       return changed(await run(
-        "UPDATE login_codes SET state_hash = ? WHERE code_hash = ? AND status = 'pending'",
+        `UPDATE login_codes SET state_hash = ?, confirm_hash = NULL, user_id = NULL,
+                username = NULL, avatar = NULL
+          WHERE code_hash = ? AND status = 'pending'`,
         stateHash, codeHash,
       ));
     },
-    async completeLogin(codeHash, f) {
+    async setPendingIdentity(codeHash, confirmHash, f) {
       return changed(await run(
         `UPDATE login_codes
-            SET status = 'complete', state_hash = NULL, session_token = ?,
-                user_id = ?, username = ?, avatar = ?
+            SET state_hash = NULL, confirm_hash = ?, user_id = ?, username = ?, avatar = ?
           WHERE code_hash = ? AND status = 'pending'`,
-        f.session_token, f.user_id, f.username, f.avatar, codeHash,
+        confirmHash, f.user_id, f.username, f.avatar, codeHash,
       ));
+    },
+    getLoginByConfirmHash(confirmHash) {
+      return first("SELECT * FROM login_codes WHERE confirm_hash = ?", confirmHash);
+    },
+    async addConfirmAttempt(codeHash) {
+      const row = await first(
+        "UPDATE login_codes SET confirm_attempts = confirm_attempts + 1 WHERE code_hash = ? RETURNING confirm_attempts",
+        codeHash,
+      );
+      return row?.confirm_attempts ?? Infinity;
+    },
+    async completeLogin(codeHash, confirmHash, sessionToken) {
+      return changed(await run(
+        `UPDATE login_codes SET status = 'complete', confirm_hash = NULL, session_token = ?
+          WHERE code_hash = ? AND confirm_hash = ? AND status = 'pending'`,
+        sessionToken, codeHash, confirmHash,
+      ));
+    },
+    async purgeExpired(now) {
+      await db.batch([
+        db.prepare("DELETE FROM login_codes WHERE expires_at <= ?").bind(now),
+        db.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(now),
+      ]);
+    },
+    async countLoginsByIpSince(ipHash, since) {
+      const row = await first(
+        "SELECT COUNT(*) AS n FROM login_codes WHERE ip_hash = ? AND created_at > ?",
+        ipHash, since,
+      );
+      return row?.n ?? 0;
     },
     async consumeLogin(codeHash) {
       const row = await first(
@@ -94,18 +126,21 @@ export function createD1Store(db) {
     getProject(userId, id) {
       return first("SELECT * FROM projects WHERE id = ? AND user_id = ?", id, userId);
     },
-    async updateProject(userId, id, f) {
+    async updateProject(userId, id, f, baseVersion = null) {
       const current = await first(
         "SELECT current_version FROM projects WHERE id = ? AND user_id = ?",
         id, userId,
       );
       if (!current) return null;
+      if (baseVersion !== null && baseVersion !== current.current_version) return "conflict";
       const version = current.current_version + 1;
       // Batch is transactional in D1. The version insert is guarded on the
       // update having landed (current_version = new version), and the
       // update itself is guarded on the version we read, so a concurrent
       // write cannot produce a version row for a change that did not happen.
-      const results = await db.batch([
+      let results;
+      try {
+        results = await db.batch([
         db.prepare(
           `UPDATE projects SET name = ?, data = ?, size = ?, current_version = ?, updated_at = ?
             WHERE id = ? AND user_id = ? AND current_version = ?`,
@@ -120,8 +155,14 @@ export function createD1Store(db) {
             WHERE project_id = ?
               AND version NOT IN (SELECT version FROM project_versions WHERE project_id = ? ORDER BY version DESC LIMIT 5)`,
         ).bind(id, id),
-      ]);
-      return changed(results[0]) ? version : null;
+        ]);
+      } catch (err) {
+        // A concurrent writer took this version number first.
+        const now = await first("SELECT current_version FROM projects WHERE id = ?", id);
+        if (now && now.current_version !== current.current_version) return "conflict";
+        throw err;
+      }
+      return changed(results[0]) ? version : "conflict";
     },
     async deleteProject(userId, id) {
       const results = await db.batch([
@@ -185,7 +226,7 @@ export function createD1Store(db) {
     async listGallery(viewerId, limit, offset) {
       // Visible items only, minus creators the viewer blocked. rowid breaks
       // same-second ties in insertion order (newest publish first).
-      const where = `g.status = 'visible'
+      const where = `g.status = 'visible' AND g.deleted_at IS NULL
         AND (? IS NULL OR NOT EXISTS (
           SELECT 1 FROM blocks b
            WHERE b.blocker_id = ? AND b.blocked_id = g.creator_id))`;
@@ -206,24 +247,26 @@ export function createD1Store(db) {
     getGalleryItem(id, viewerId) {
       return first(
         `SELECT g.*, ${galleryAggregates()}
-           FROM gallery_items g WHERE g.id = ?`,
+           FROM gallery_items g WHERE g.id = ? AND g.deleted_at IS NULL`,
         viewerId, viewerId, id,
       );
     },
-    async deleteGalleryItem(userId, id) {
+    async deleteGalleryItem(userId, id, deletedAt) {
+      // Soft delete: the row still counts toward the daily publish limit
+      // and its reports survive. Model data is freed immediately.
       const results = await db.batch([
         db.prepare(
           `DELETE FROM likes WHERE item_id = ?
              AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ? AND creator_id = ?)`,
         ).bind(id, id, userId),
         db.prepare(
-          `DELETE FROM reports WHERE item_id = ?
-             AND EXISTS (SELECT 1 FROM gallery_items WHERE id = ? AND creator_id = ?)`,
-        ).bind(id, id, userId),
-        db.prepare("DELETE FROM gallery_items WHERE id = ? AND creator_id = ?")
-          .bind(id, userId),
+          `UPDATE gallery_items SET status = 'removed', deleted_at = ?, updated_at = ?,
+                  payload_base64 = '', payload_size = 0,
+                  thumbnail_png_base64 = '', thumbnail_size = 0
+            WHERE id = ? AND creator_id = ? AND deleted_at IS NULL`,
+        ).bind(deletedAt, deletedAt, id, userId),
       ]);
-      return changed(results[2]);
+      return changed(results[1]);
     },
     async setGalleryItemStatus(id, status, updatedAt) {
       // Removal is terminal: clear payload/thumbnail to free storage.
@@ -233,7 +276,7 @@ export function createD1Store(db) {
         : "";
       const statements = [
         db.prepare(
-          `UPDATE gallery_items SET status = ?, updated_at = ?${clear} WHERE id = ?`,
+          `UPDATE gallery_items SET status = ?, updated_at = ?${clear} WHERE id = ? AND deleted_at IS NULL`,
         ).bind(status, updatedAt, id),
       ];
       if (status === "hidden" || status === "removed") {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { makeServer, jsonInit, login, BASE } from "./helpers.mjs";
+import { makeServer, jsonInit, login, confirm, BASE } from "./helpers.mjs";
 
 test("POST /auth/code returns 64-hex code, login_url, expires_in 600", async () => {
   const { call } = makeServer();
@@ -37,7 +37,7 @@ test("GET /auth/start with unknown code is 410", async () => {
 
 test("poll: pending -> ok -> consumed (second poll 410)", async () => {
   const { call, discord } = makeServer();
-  const { code } = await (await call("/auth/code", { method: "POST" })).json();
+  const { code, user_code } = await (await call("/auth/code", { method: "POST" })).json();
 
   const pending = await (await call("/auth/poll", jsonInit("POST", { code }))).json();
   assert.deepEqual(pending, { status: "pending" });
@@ -47,7 +47,11 @@ test("poll: pending -> ok -> consumed (second poll 410)", async () => {
   const callback = await call(`/auth/discord/callback?code=dc&state=${state}`);
   assert.equal(callback.status, 200);
   assert.match(callback.headers.get("Content-Type"), /text\/html/);
-  assert.match(await callback.text(), /Signed in/);
+  const page = await callback.text();
+  assert.match(page, /Enter the code/);
+  // Approving on Discord alone must not sign the app in.
+  assert.deepEqual(await (await call("/auth/poll", jsonInit("POST", { code }))).json(), { status: "pending" });
+  assert.match(await (await confirm(call, page, user_code)).text(), /Signed in/);
 
   // Token exchange went to Discord form-urlencoded with the env secret.
   assert.equal(discord.tokenRequests.length, 1);

@@ -8,6 +8,10 @@
 CREATE TABLE IF NOT EXISTS login_codes (
   code_hash     TEXT PRIMARY KEY,
   state_hash    TEXT,
+  user_code_hash TEXT,
+  confirm_hash  TEXT,
+  confirm_attempts INTEGER NOT NULL DEFAULT 0,
+  ip_hash       TEXT,
   status        TEXT NOT NULL CHECK (status IN ('pending', 'complete', 'consumed')),
   session_token TEXT,
   user_id       TEXT,
@@ -17,6 +21,8 @@ CREATE TABLE IF NOT EXISTS login_codes (
   created_at    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_login_codes_state ON login_codes (state_hash);
+CREATE INDEX IF NOT EXISTS idx_login_codes_confirm ON login_codes (confirm_hash);
+CREATE INDEX IF NOT EXISTS idx_login_codes_ip ON login_codes (ip_hash, created_at);
 
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash TEXT PRIMARY KEY,
@@ -70,7 +76,8 @@ CREATE TABLE IF NOT EXISTS gallery_items (
   status                TEXT NOT NULL DEFAULT 'visible'
                         CHECK (status IN ('visible', 'hidden', 'removed')),
   created_at            INTEGER NOT NULL,
-  updated_at            INTEGER NOT NULL
+  updated_at            INTEGER NOT NULL,
+  deleted_at            INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_gallery_status_created
   ON gallery_items (status, created_at DESC);
