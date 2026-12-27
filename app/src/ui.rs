@@ -5256,6 +5256,20 @@ impl Editor {
         }
     }
 
+    /// True, with the reason on the status line, when applying
+    /// `change` would leave a scene that cannot be saved.
+    fn save_limit_blocks(&mut self, change: impl FnOnce(&mut Scene)) -> bool {
+        let mut trial = self.scene.clone();
+        change(&mut trial);
+        match forge_core::project::check_save_limits(&trial) {
+            Ok(()) => false,
+            Err(limit) => {
+                self.status = format!("{limit} — delete some first");
+                true
+            }
+        }
+    }
+
     fn add_primitive(&mut self, kind: PrimitiveKind) {
         // Object actions leave edit/sculpt mode first: the
         // selection indices and brush belong to the object
@@ -5721,6 +5735,13 @@ impl Editor {
             .get(id)
             .map(|o| o.name.clone())
             .unwrap_or_default();
+        // Trial run on a clone (mesh data is shared): a copy
+        // past a save cap would stop every later save.
+        if self.save_limit_blocks(|scene| {
+            scene.duplicate(id);
+        }) {
+            return;
+        }
         self.mutate(&format!("Duplicate {name}"), |scene| {
             if let Some(new_id) = scene.duplicate(id) {
                 // Offset the copy from the original (and from
@@ -13676,5 +13697,50 @@ mod import_tests {
         let restored = Editor::new(Some(dir.clone()));
         assert_eq!(restored.scene.objects().len(), editor.scene.objects().len());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod save_limit_tests {
+    use super::*;
+
+    fn saves(editor: &Editor) -> bool {
+        forge_core::project::save_json("p", &editor.scene, &editor.camera).is_ok()
+    }
+
+    #[test]
+    fn duplicate_and_add_stop_at_the_save_caps() {
+        for kind in ["camera", "light", "text", "curve"] {
+            let mut editor = Editor::new(None);
+            let add = |editor: &mut Editor| match kind {
+                "camera" => editor.add_camera(),
+                "light" => editor.add_light(LightKind::Point),
+                "text" => editor.add_text_action(),
+                _ => editor.add_curve_action(forge_core::CurvePreset::Circle),
+            };
+            add(&mut editor);
+            for _ in 0..80 {
+                editor.duplicate_selected();
+            }
+            assert!(saves(&editor), "{kind} duplicate");
+            for _ in 0..80 {
+                add(&mut editor);
+            }
+            assert!(saves(&editor), "{kind} add");
+            assert!(editor.status.contains("64"), "{}", editor.status);
+        }
+    }
+
+    #[test]
+    fn append_past_a_cap_changes_nothing() {
+        let mut editor = Editor::new(None);
+        while editor.append_scene_undoable(Scene::starter(), "Starter") {
+            assert!(editor.scene.objects().len() < 1000, "never refused");
+        }
+        let (objects, materials) = (editor.scene.objects().len(), editor.scene.materials().len());
+        assert!(!editor.append_scene_undoable(Scene::starter(), "Starter"));
+        assert_eq!(editor.scene.objects().len(), objects);
+        assert_eq!(editor.scene.materials().len(), materials);
+        assert!(saves(&editor), "{}", editor.status);
     }
 }

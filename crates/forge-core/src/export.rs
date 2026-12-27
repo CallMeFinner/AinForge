@@ -1749,15 +1749,33 @@ pub const ROBLOX_MAX_TRIANGLES: usize = 20_000;
 pub fn rbxmx_keeps_shape(scene: &Scene) -> bool {
     exported_objects(scene, None).iter().all(|object| {
         object.evaluated.is_none()
-            && matches!(
-                object.kind,
-                Some(
-                    PrimitiveKind::Cube
-                        | PrimitiveKind::Sphere
-                        | PrimitiveKind::Cylinder
-                        | PrimitiveKind::Plane
-                )
-            )
+            && match object.kind {
+                Some(PrimitiveKind::Cube | PrimitiveKind::Plane) => true,
+                // Studio draws a Ball at its smallest side and a
+                // Cylinder at its smaller cross-section side, so
+                // a stretched one needs the mesh export.
+                Some(PrimitiveKind::Sphere) => round_across(object.world, &[0, 1, 2]),
+                Some(PrimitiveKind::Cylinder) => round_across(object.world, &[0, 1]),
+                _ => false,
+            }
+    })
+}
+
+/// Whether the world matrix scales the given local axes equally
+/// and keeps them at right angles (no stretch or shear).
+fn round_across(world: Mat4, axes: &[usize]) -> bool {
+    const TOLERANCE: f32 = 1e-3;
+    let columns = [
+        world.x_axis.truncate(),
+        world.y_axis.truncate(),
+        world.z_axis.truncate(),
+    ];
+    let first = columns[axes[0]].length();
+    axes.iter().enumerate().all(|(i, &a)| {
+        (columns[a].length() - first).abs() <= TOLERANCE * first
+            && axes[i + 1..]
+                .iter()
+                .all(|&b| columns[a].dot(columns[b]).abs() <= TOLERANCE * first * first)
     })
 }
 
@@ -2583,6 +2601,22 @@ mod tests {
             .iter()
             .all(|p| p.2.len() == p.0.len() && p.5.len() == p.0.len()));
         assert!(pieces.iter().all(|p| p.3.len() / 3 <= ROBLOX_MAX_TRIANGLES));
+    }
+
+    #[test]
+    fn stretched_ball_and_cylinder_need_the_mesh_export() {
+        let keeps = |kind, scale| {
+            let mut scene = Scene::starter();
+            scene.delete(ObjectId(0));
+            let id = scene.add_primitive(kind);
+            scene.get_mut(id).unwrap().transform.scale = scale;
+            rbxmx_keeps_shape(&scene)
+        };
+        let (ball, cylinder) = (PrimitiveKind::Sphere, PrimitiveKind::Cylinder);
+        assert!(keeps(ball, Vec3::splat(3.0)));
+        assert!(!keeps(ball, Vec3::new(1.0, 1.0, 4.0)));
+        assert!(keeps(cylinder, Vec3::new(2.0, 2.0, 5.0)), "length is free");
+        assert!(!keeps(cylinder, Vec3::new(2.0, 1.0, 1.0)));
     }
 
     #[test]

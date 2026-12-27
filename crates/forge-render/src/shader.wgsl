@@ -90,17 +90,9 @@ struct VertexOut {
     @location(5) uv: vec2<f32>,
 };
 
-// Viewport background in linear space, matching CLEAR_COLOR in
-// lib.rs (near-black graphite, written there as display values).
-// The ground fades to exactly this so its edge never shows as a
-// gray slab against the black theme.
-const BACKGROUND_LINEAR: vec3<f32> = vec3<f32>(0.0027, 0.0031, 0.0039);
-
 // A fully shadowed surface still receives this fraction of the
 // direct light, on top of hemisphere ambient. Without a floor a
-// shadow on the dark ground is pure black — the hard black slab
-// seen on the phone — because the ground's ambient term alone
-// is nearly zero.
+// shadow on a dark surface is pure black.
 const SHADOW_FLOOR: f32 = 0.32;
 
 // Inverse-transpose direction without a full inverse: the
@@ -382,44 +374,33 @@ fn shade_pbr(in: VertexOut, front: bool) -> vec4<f32> {
     return vec4<f32>(tonemap(color), base.a);
 }
 
-// Ground (mode 5): diffuse + ambient + shadow only. No texture
-// fetch and no GGX — at roughness 0.95 the specular was a broad
-// sheen nobody could see on a near-black floor, paid on every
-// ground pixel. Fades to the background color by radius from
-// the origin, well inside the 40x40 plane edge, so the horizon
-// is the black theme itself and the shadow fades with the
-// ground it lands on.
-fn shade_ground(in: VertexOut, front: bool) -> vec4<f32> {
-    var n = normalize(in.normal);
-    if (!front) {
-        n = -n;
-    }
-    let base = u.material.rgb;
-    let hemi = mix(0.16, 0.40, n.z * 0.5 + 0.5) * scene_lights.params.z;
-    var color = base * hemi;
+// Ground (mode 5): an invisible shadow catcher. It draws no
+// floor color of its own, only the darkening where a light is
+// blocked, so it can never show as a slab against the
+// background. Fades out before the edge of the plane.
+fn shade_ground(in: VertexOut) -> vec4<f32> {
+    let n = vec3<f32>(0.0, 0.0, 1.0);
+    var blocked = 0.0;
     let count = i32(scene_lights.params.x);
     for (var i = 0; i < count; i++) {
         let light = scene_lights.lights[i];
+        let shadow_index = i32(light.spot_shadow.z);
         let lv = light_vector(light, in.world);
         let n_dot_l = max(dot(n, lv.xyz), 0.0);
-        if (n_dot_l <= 0.0 || lv.w <= 0.0) {
+        if (shadow_index < 0 || n_dot_l <= 0.0 || lv.w <= 0.0) {
             continue;
         }
-        var shadow = 1.0;
-        let shadow_index = i32(light.spot_shadow.z);
-        if (shadow_index >= 0) {
-            shadow = shadow_factor(
-                shadow_index, in.world, n, light.spot_shadow.w, n_dot_l);
-        }
-        color += light.color_strength.rgb * light.color_strength.w
-            * lv.w * shadow * base * n_dot_l;
+        let shadow = shadow_factor(
+            shadow_index, in.world, n, light.spot_shadow.w, n_dot_l);
+        blocked = max(blocked, (1.0 - shadow) * min(lv.w, 1.0));
     }
-    let radius = length(in.world.xy);
-    // Subtle studio gradient: a soft lift under the model
-    // falling to the background, never a flat black void.
-    color += base * 0.55 * (1.0 - smoothstep(0.0, 9.0, radius));
-    let horizon = smoothstep(8.0, 17.0, radius);
-    return vec4<f32>(mix(tonemap(color), BACKGROUND_LINEAR, horizon), 1.0);
+    let horizon = smoothstep(8.0, 17.0, length(in.world.xy));
+    let alpha = blocked * 0.6 * (1.0 - horizon);
+    // Unshadowed floor writes no depth either.
+    if (alpha < 0.004) {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, alpha);
 }
 
 @fragment
@@ -439,9 +420,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         return vec4<f32>(in.color.rgb * shade, 1.0);
     }
     if (mode > 4.5) {
-        return shade_ground(in, front);
+        return shade_ground(in);
     }
-    if (mode < 0.5 || mode > 3.5) {
+    if ((mode < 0.5 || mode > 3.5) && u.light.z < 0.5) {
         // Solid (0) and edit cage (4) shade with materials and
         // lights. Wireframe shading sets the unlit flag and
         // keeps the flat edge color.
@@ -466,30 +447,30 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         color.a *= 1.0 - smoothstep(0.30, 1.0, radius);
     }
     if (u.light.z > 0.5) {
-        // Grid fade in the fragment shader, per pixel: minor
-        // lines fade by distance and by screen density (world
-        // units per pixel from derivatives), so dense lines near
-        // the horizon dissolve instead of aliasing into shimmer.
-        // Major lines and axes survive longer; the horizon stays
-        // soft because every kind reaches zero by the grid edge.
-        let dist = distance(in.world.xy, u.camera.xy);
+        // Grid fade, per pixel. Distance is measured relative to
+        // how far the camera is from the origin, so the grid
+        // looks the same at any zoom. Dense lines dissolve by
+        // screen density before they alias, and every line fades
+        // out before the grid ends so there is no hard square.
+        let reach = max(length(u.camera.xyz), 8.0);
+        let dist = distance(in.world, u.camera.xyz) / reach;
         let density = max(fwidth(in.world.x), fwidth(in.world.y));
         var fade = 1.0;
         if (in.grid_kind < 1.5) {
-            // Minor lines are a close-up reference, not floor
-            // texture: half alpha even nearby, gone by 9 units
-            // or once a pixel spans 0.38 world units (lines
-            // under ~2.6 px apart), so the mid-ground reads as
-            // clean floor instead of a dense mesh.
-            fade = 0.38 * (1.0 - smoothstep(2.5, 7.0, dist))
+            fade = 0.6 * (1.0 - smoothstep(1.0, 1.8, dist))
                 * clamp((0.30 - density) / 0.22, 0.0, 1.0);
         } else if (in.grid_kind < 2.5) {
-            fade = 0.65 * (1.0 - smoothstep(6.0, 13.0, dist))
+            fade = (1.0 - smoothstep(1.4, 2.4, dist))
                 * clamp((1.1 - density) / 0.8, 0.0, 1.0);
-        } else {
-            fade = 1.0 - smoothstep(11.0, 18.0, dist);
         }
+        fade *= 1.0 - smoothstep(6.0, 10.0, length(in.world.xy));
         color.a *= fade;
+        // Lift minor and major lines clear of the gray background.
+        if (in.grid_kind < 1.5) {
+            color = vec4<f32>(color.rgb * 1.8, color.a);
+        } else if (in.grid_kind < 2.5) {
+            color = vec4<f32>(color.rgb * 1.4, color.a);
+        }
     }
     return color;
 }

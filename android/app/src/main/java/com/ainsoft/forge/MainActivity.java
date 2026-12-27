@@ -2,6 +2,7 @@ package com.ainsoft.forge;
 
 import android.app.NativeActivity;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -17,7 +18,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * The one Java class in AinForge. Everything else is Rust.
@@ -28,7 +32,7 @@ import java.util.Deque;
  * permission denial, and the folder listing comes back empty.
  * The supported route is the Storage Access Framework: fire
  * ACTION_OPEN_DOCUMENT, the system picker grants read access to
- * the one file the user taps, and the result URI arrives in
+ * the files the user taps, and the result URIs arrive in
  * onActivityResult. A plain android.app.NativeActivity has no
  * Java code to override that callback, so this subclass adds
  * exactly that and nothing else. No storage permission is
@@ -51,6 +55,9 @@ public class MainActivity extends NativeActivity {
 
     /** Matches the Rust import cap (MAX_IMPORT_FILE_BYTES). */
     private static final long MAX_PICKED_BYTES = 64L * 1024L * 1024L;
+
+    /** Matches MAX_MTL_BYTES in import_ui.rs. */
+    private static final long MAX_LIBRARY_BYTES = 16L * 1024L * 1024L;
 
     private static final Deque<String> RESULTS = new ArrayDeque<>();
 
@@ -127,6 +134,9 @@ public class MainActivity extends NativeActivity {
                             new String[]{"image/png", "image/jpeg"});
                 } else {
                     intent.setType("*/*");
+                    // An OBJ keeps its colors in a second .mtl
+                    // file, so both must be pickable at once.
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 }
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 try {
@@ -144,8 +154,8 @@ public class MainActivity extends NativeActivity {
         if (requestCode != REQUEST_PICK_DOCUMENT) {
             return;
         }
-        Uri uri = (data != null) ? data.getData() : null;
-        if (resultCode != RESULT_OK || uri == null) {
+        final List<Uri> picked = pickedUris(data);
+        if (resultCode != RESULT_OK || picked.isEmpty()) {
             queueResult("cancelled");
             return;
         }
@@ -153,13 +163,32 @@ public class MainActivity extends NativeActivity {
         // document provider can take a moment, and the grant is
         // only guaranteed while this activity lives, so the bytes
         // land in our own cache before Rust touches them.
-        final Uri picked = uri;
         new Thread(new Runnable() {
             @Override
             public void run() {
-                copyPickedFile(picked);
+                copyPickedFiles(picked);
             }
         }, "ainforge-picker-copy").start();
+    }
+
+    private static List<Uri> pickedUris(Intent data) {
+        List<Uri> uris = new ArrayList<>();
+        if (data == null) {
+            return uris;
+        }
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) {
+                    uris.add(uri);
+                }
+            }
+        }
+        if (uris.isEmpty() && data.getData() != null) {
+            uris.add(data.getData());
+        }
+        return uris;
     }
 
     /** Rust polls this; empty string means no result yet. */
@@ -176,19 +205,86 @@ public class MainActivity extends NativeActivity {
         }
     }
 
-    private void copyPickedFile(Uri uri) {
-        String displayName = queryDisplayName(uri);
-        long declaredSize = querySize(uri);
-        if (declaredSize > MAX_PICKED_BYTES) {
-            queueResult("error\nFile is over the 64 MiB import cap");
+    /**
+     * One model, optionally with the .mtl that goes with an OBJ.
+     * The .mtl is stored as "<cached obj stem>.mtl", which is
+     * where the Rust loader looks for it.
+     */
+    private void copyPickedFiles(List<Uri> uris) {
+        Uri model = null;
+        String modelName = null;
+        List<Uri> libraries = new ArrayList<>();
+        List<String> libraryNames = new ArrayList<>();
+        for (Uri uri : uris) {
+            String name = queryDisplayName(uri);
+            if (name.toLowerCase(Locale.ROOT).endsWith(".mtl")) {
+                libraries.add(uri);
+                libraryNames.add(name);
+            } else if (model == null) {
+                model = uri;
+                modelName = name;
+            } else {
+                queueResult("error\nPick one model at a time");
+                return;
+            }
+        }
+        if (model == null) {
+            queueResult("error\nPick the .obj together with its .mtl");
             return;
+        }
+        Uri library = null;
+        if (!libraries.isEmpty()) {
+            if (!modelName.toLowerCase(Locale.ROOT).endsWith(".obj")) {
+                queueResult("error\nA .mtl file only goes with an .obj");
+                return;
+            }
+            // Several libraries: take the one named like the model.
+            int match = (libraries.size() == 1) ? 0 : -1;
+            for (int i = 0; i < libraryNames.size(); i++) {
+                if (stemOf(libraryNames.get(i)).equalsIgnoreCase(stemOf(modelName))) {
+                    match = i;
+                }
+            }
+            if (match < 0) {
+                queueResult("error\nPick only the .mtl that belongs to the model");
+                return;
+            }
+            library = libraries.get(match);
         }
         File dir = new File(getCacheDir(), "picked-imports");
         if (!dir.isDirectory() && !dir.mkdirs()) {
             queueResult("error\nCould not create the import cache folder");
             return;
         }
-        File out = uniqueFile(dir, sanitizeName(displayName));
+        File out = uniqueFile(dir, sanitizeName(modelName));
+        String error = copyTo(model, out, MAX_PICKED_BYTES,
+                "File is over the 64 MiB import cap");
+        if (error == null && out.getName().toLowerCase(Locale.ROOT).endsWith(".obj")) {
+            File sidecar = new File(dir, stemOf(out.getName()) + ".mtl");
+            // A leftover from an earlier pick must not color this one.
+            //noinspection ResultOfMethodCallIgnored
+            sidecar.delete();
+            if (library != null) {
+                error = copyTo(library, sidecar, MAX_LIBRARY_BYTES,
+                        "The .mtl file is over the 16 MiB cap");
+                if (error != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    out.delete();
+                }
+            }
+        }
+        if (error != null) {
+            queueResult("error\n" + error);
+            return;
+        }
+        queueResult("ok\n" + out.getAbsolutePath() + "\n" + modelName);
+    }
+
+    /** Streams uri into out; returns null, or why it failed. */
+    private String copyTo(Uri uri, File out, long cap, String overCap) {
+        if (querySize(uri) > cap) {
+            return overCap;
+        }
         long total = 0;
         try (InputStream in = getContentResolver().openInputStream(uri);
              OutputStream stream = new FileOutputStream(out)) {
@@ -199,22 +295,25 @@ public class MainActivity extends NativeActivity {
             int read;
             while ((read = in.read(buffer)) != -1) {
                 total += read;
-                if (total > MAX_PICKED_BYTES) {
+                if (total > cap) {
                     stream.close();
                     //noinspection ResultOfMethodCallIgnored
                     out.delete();
-                    queueResult("error\nFile is over the 64 MiB import cap");
-                    return;
+                    return overCap;
                 }
                 stream.write(buffer, 0, read);
             }
         } catch (IOException | SecurityException e) {
             //noinspection ResultOfMethodCallIgnored
             out.delete();
-            queueResult("error\nCould not read the picked file: " + e.getMessage());
-            return;
+            return "Could not read the picked file: " + e.getMessage();
         }
-        queueResult("ok\n" + out.getAbsolutePath() + "\n" + displayName);
+        return null;
+    }
+
+    private static String stemOf(String name) {
+        int dot = name.lastIndexOf('.');
+        return (dot > 0) ? name.substring(0, dot) : name;
     }
 
     private String queryDisplayName(Uri uri) {

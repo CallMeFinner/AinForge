@@ -72,6 +72,13 @@ fn discard_cached(path: &std::path::Path) {
         .is_some_and(|dir| dir == "picked-imports");
     if cached {
         let _ = std::fs::remove_file(path);
+        // The picker stores an OBJ's material library beside it.
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("obj"))
+        {
+            let _ = std::fs::remove_file(path.with_extension("mtl"));
+        }
     }
 }
 
@@ -376,8 +383,8 @@ fn choose_card(ui: &mut egui::Ui, editor: &mut Editor) {
         pos2(rect.center().x, rect.top() + 108.0),
         Align2::CENTER_CENTER,
         match editor.phase7.import_mode {
-            ImportMode::Import => "GLB or OBJ  ·  up to 64 MB",
-            ImportMode::Append => "AFORGE, GLB or OBJ  ·  up to 64 MB",
+            ImportMode::Import => "GLB or OBJ (+ MTL)  ·  up to 64 MB",
+            ImportMode::Append => "AFORGE, GLB or OBJ (+ MTL)  ·  up to 64 MB",
         },
         FontId::proportional(12.5),
         MUTED,

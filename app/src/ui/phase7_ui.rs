@@ -310,6 +310,11 @@ impl Editor {
         self.paint_release();
         let before = self.scene.clone();
         let report = self.scene.append_scene(scene);
+        if let Err(limit) = forge_core::project::check_save_limits(&self.scene) {
+            self.scene = before;
+            self.status = format!("{what} not appended. {limit}");
+            return false;
+        }
         if report.objects.is_empty() {
             self.scene = before;
             self.status = format!("{what} contained no objects to append");
@@ -361,6 +366,11 @@ impl Editor {
                 if report.objects.is_empty() {
                     self.scene = before;
                     self.status = format!("{name} contained no objects to import");
+                    return false;
+                }
+                if let Err(limit) = forge_core::project::check_save_limits(&self.scene) {
+                    self.scene = before;
+                    self.status = format!("{name} not imported. {limit}");
                     return false;
                 }
                 let hint = self.place_imported(&report.objects);

@@ -1798,7 +1798,8 @@ impl Renderer {
             slot
         };
 
-        // Slot 0: grid and axes, unlit with distance fade.
+        // Slot 0: grid and axes, unlit; the grid flag (light.z)
+        // routes them past the unlit early-out to the fade below.
         push_slot(
             &mut staging,
             Mat4::IDENTITY,
@@ -1807,14 +1808,11 @@ impl Renderer {
             0.0,
             None,
         );
-        // Slot 1: ground plane (solid only). A near-black studio
-        // floor at z=-0.01 so real shadows land on something and
-        // grid lines at z=0 stay visible above it. Mode 5 shades
-        // it diffuse-only and fades it to the background color
-        // before the plane edge, so no gray slab or diagonal
-        // horizon line shows against the black theme. The base
-        // color is dark enough that even fully sunlit it stays
-        // graphite, not gray.
+        // Slot 1: ground plane (solid only) at z=-0.01, an
+        // invisible shadow catcher: mode 5 draws only the
+        // darkening where a shadow falls and discards the rest,
+        // so it can never show as a slab against the background
+        // and grid lines at z=0 stay visible above it.
         let ground_material = RenderMaterial {
             id: MaterialId(u32::MAX),
             base_color: [0.030, 0.033, 0.040, 1.0],

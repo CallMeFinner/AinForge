@@ -1501,6 +1501,45 @@ fn validate_objects(
     Ok(())
 }
 
+/// The object and material count caps a save enforces. Editor
+/// actions that add to a scene check this first: a scene past
+/// any cap can no longer be saved or autosaved at all.
+pub fn check_save_limits(scene: &Scene) -> Result<(), String> {
+    let mut counts = [0usize; 6];
+    for object in scene.objects() {
+        let index = match object.kind {
+            ObjectKind::Camera => 0,
+            ObjectKind::Light(_) => 1,
+            ObjectKind::Armature => 2,
+            ObjectKind::Curve => 3,
+            ObjectKind::Text => 4,
+            ObjectKind::Empty => 5,
+            ObjectKind::Mesh(_) => continue,
+        };
+        counts[index] += 1;
+    }
+    let limits = [
+        ("cameras", MAX_CAMERAS),
+        ("lights", MAX_LIGHTS),
+        ("armatures", MAX_ARMATURES),
+        ("curves", MAX_CURVES),
+        ("text objects", MAX_TEXTS),
+        ("empties", MAX_EMPTIES),
+    ];
+    for (count, (what, max)) in counts.into_iter().zip(limits) {
+        if count > max {
+            return Err(format!("Limit is {max} {what}"));
+        }
+    }
+    if scene.objects().len() > MAX_OBJECTS {
+        return Err(format!("Limit is {MAX_OBJECTS} objects"));
+    }
+    if scene.materials().len() > MAX_MATERIALS {
+        return Err(format!("Limit is {MAX_MATERIALS} materials"));
+    }
+    Ok(())
+}
+
 /// Edited-mesh invariants: present meshes are real geometry
 /// (at least one face), finite, indices in range, faces of at
 /// least 3 distinct vertices, within the size caps. Structural

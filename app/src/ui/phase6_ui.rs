@@ -58,6 +58,11 @@ impl Editor {
         if self.geometry_cap_reached() {
             return;
         }
+        if self.save_limit_blocks(|scene| {
+            scene.add_curve(preset);
+        }) {
+            return;
+        }
         self.mutate(&format!("Add {}", preset.label()), |scene| {
             let id = scene.add_curve(preset);
             let resting = scene.world_location(id);
@@ -81,6 +86,11 @@ impl Editor {
         }
         self.commit_pending_edits();
         if self.geometry_cap_reached() {
+            return;
+        }
+        if self.save_limit_blocks(|scene| {
+            scene.add_text();
+        }) {
             return;
         }
         self.mutate("Add Text", |scene| {
