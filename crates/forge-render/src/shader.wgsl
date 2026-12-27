@@ -157,9 +157,9 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 fn sample_shadow(index: i32, uv: vec2<f32>, depth: f32) -> f32 {
     if (index == 0) {
-        return textureSampleCompare(shadow_map_0, shadow_sampler, uv, depth);
+        return textureSampleCompareLevel(shadow_map_0, shadow_sampler, uv, depth);
     }
-    return textureSampleCompare(shadow_map_1, shadow_sampler, uv, depth);
+    return textureSampleCompareLevel(shadow_map_1, shadow_sampler, uv, depth);
 }
 
 // PCF shadow factor for one shadow map, in [SHADOW_FLOOR, 1].
@@ -198,14 +198,24 @@ fn shadow_factor(
     let texel = 1.0 / max(scene_lights.params.w, 1.0);
     var pcf = 0.0;
     if (scene_lights.params.w >= 2048.0) {
-        // High: 3x3, taps spaced 1.5 texels for a softer edge.
-        for (var dy = -1; dy <= 1; dy++) {
-            for (var dx = -1; dx <= 1; dx++) {
-                let offset = vec2<f32>(f32(dx), f32(dy)) * texel * 1.5;
-                pcf += sample_shadow(index, uv + offset, depth);
-            }
+        // High: 3x3, taps spaced 1.5 texels. The four corners go
+        // first; when they agree the pixel is not on a shadow
+        // edge and the other five fetches are skipped.
+        let step = texel * 1.5;
+        let corners = sample_shadow(index, uv + vec2<f32>(-step, -step), depth)
+            + sample_shadow(index, uv + vec2<f32>(step, -step), depth)
+            + sample_shadow(index, uv + vec2<f32>(-step, step), depth)
+            + sample_shadow(index, uv + vec2<f32>(step, step), depth);
+        if (corners <= 0.0 || corners >= 4.0) {
+            pcf = corners * 0.25;
+        } else {
+            pcf = corners + sample_shadow(index, uv, depth)
+                + sample_shadow(index, uv + vec2<f32>(-step, 0.0), depth)
+                + sample_shadow(index, uv + vec2<f32>(step, 0.0), depth)
+                + sample_shadow(index, uv + vec2<f32>(0.0, -step), depth)
+                + sample_shadow(index, uv + vec2<f32>(0.0, step), depth);
+            pcf /= 9.0;
         }
-        pcf /= 9.0;
     } else {
         // Balanced/Performance: 4-tap rotated grid.
         let r = texel * 0.75;

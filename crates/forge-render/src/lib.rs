@@ -505,6 +505,7 @@ struct PipelineSpec<'a> {
     depth_compare: wgpu::CompareFunction,
     color_write: wgpu::ColorWrites,
     label: &'a str,
+    bias: wgpu::DepthBiasState,
 }
 
 fn build_pipeline(
@@ -521,6 +522,7 @@ fn build_pipeline(
         depth_compare,
         label,
         color_write,
+        bias,
     } = spec;
     let vertex_layout = Some(wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<Vertex>() as u64,
@@ -563,7 +565,7 @@ fn build_pipeline(
             depth_write_enabled: Some(depth_write),
             depth_compare: Some(depth_compare),
             stencil: Default::default(),
-            bias: Default::default(),
+            bias,
         }),
         multisample: Default::default(),
         multiview_mask: None,
@@ -599,6 +601,10 @@ struct PrimitiveBuffers {
     /// The surface has a hole or border, so its inside can be
     /// seen and back faces must draw.
     open: bool,
+    /// Material slots whose triangle order was kept as
+    /// authored (transparent groups: blending depends on it).
+    /// A slot turning transparent later rebuilds the buffer.
+    preserved_slots: Vec<u16>,
 }
 
 /// GPU buffers for one cached [`EditOverlay`].
@@ -632,6 +638,8 @@ struct GroupDraw {
 /// means the draw does not happen.
 #[derive(Clone, Default)]
 struct Assignment {
+    /// Outside the view: its surface draws are skipped.
+    culled: bool,
     /// Wireframe-shading slot (solid uses `groups`).
     object: u32,
     groups: Vec<GroupDraw>,
@@ -701,6 +709,7 @@ pub struct Renderer {
     overlay_pipeline: wgpu::RenderPipeline,
     /// Depth-only shadow pass pipeline (shadow.wgsl).
     shadow_depth_pipeline: wgpu::RenderPipeline,
+    wire_depth_pipeline: wgpu::RenderPipeline,
     /// Reused per-frame staging so drawing allocates nothing.
     staging: Vec<u8>,
     shadow_staging: Vec<u8>,
@@ -736,6 +745,7 @@ pub struct Renderer {
     seen_overlays: HashSet<u64>,
     seen_materials: HashSet<MaterialId>,
     transparent_scratch: Vec<(usize, GroupDraw)>,
+    opaque_scratch: Vec<(usize, GroupDraw)>,
     pipeline_layout: wgpu::PipelineLayout,
     /// Node-graph pipeline sets by graph hash, LRU-capped at
     /// [`MAX_NODE_PIPELINE_SETS`]; `node_order` is the LRU
@@ -1025,6 +1035,7 @@ impl Renderer {
                     depth_compare,
                     color_write: wgpu::ColorWrites::ALL,
                     label,
+                    bias: Default::default(),
                 },
             )
         };
@@ -1045,9 +1056,31 @@ impl Renderer {
                     depth_compare,
                     color_write,
                     label,
+                    bias: Default::default(),
                 },
             )
         };
+        // Wireframe hidden-line fill: depth only, pushed slightly
+        // back so the lines on the surface still pass.
+        let wire_depth_pipeline = build_pipeline(
+            device,
+            &pipeline_layout,
+            &shader,
+            surface_format,
+            PipelineSpec {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_back_faces: false,
+                depth_write: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                color_write: wgpu::ColorWrites::empty(),
+                label: "ainforge wire depth",
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            },
+        );
         let shadow_depth_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("ainforge shadow depth"),
@@ -1176,6 +1209,7 @@ impl Renderer {
                 "ainforge edit overlay",
             ),
             shadow_depth_pipeline,
+            wire_depth_pipeline,
             staging: Vec::with_capacity(4 * SLOT as usize),
             shadow_staging: Vec::new(),
             prepared: Prepared::default(),
@@ -1196,6 +1230,7 @@ impl Renderer {
             seen_overlays: HashSet::new(),
             seen_materials: HashSet::new(),
             transparent_scratch: Vec::new(),
+            opaque_scratch: Vec::new(),
             pipeline_layout,
             node_pipelines: HashMap::new(),
             node_order: VecDeque::new(),
@@ -1219,6 +1254,57 @@ impl Renderer {
     /// frame. This is the only place mesh geometry uploads: an
     /// unchanged key costs one hash lookup per object.
     fn sync_dynamic(&mut self, scene: &FrameScene) {
+        // Transparent groups keep authored triangle order
+        // (blending depends on it), so buffer builds need to
+        // know which slots are transparent for each mesh key:
+        // explicit slot indices, plus whether an unmapped slot
+        // falls back to a transparent first material. Only
+        // computed when the library has a transparent material
+        // at all; opaque scenes pay one scan of the library.
+        let mut transparent_slots: HashMap<u64, (Vec<u16>, bool, usize)> = HashMap::new();
+        if scene
+            .materials
+            .iter()
+            .any(|material| material.is_transparent())
+        {
+            let material_of = |id: MaterialId| {
+                scene
+                    .materials
+                    .iter()
+                    .find(|material| material.id == id)
+                    .or_else(|| scene.materials.first())
+            };
+            for object in &scene.objects {
+                let Some(mesh) = &object.mesh else { continue };
+                let entry = transparent_slots
+                    .entry(mesh.key)
+                    .or_insert_with(|| (Vec::new(), false, usize::MAX));
+                entry.2 = entry.2.min(object.material_slots.len());
+                if object
+                    .material_slots
+                    .first()
+                    .and_then(|id| material_of(*id))
+                    .is_some_and(|material| material.is_transparent())
+                {
+                    entry.1 = true;
+                }
+                for (slot, id) in object.material_slots.iter().enumerate() {
+                    if material_of(*id).is_some_and(|material| material.is_transparent()) {
+                        let slot = slot as u16;
+                        if !entry.0.contains(&slot) {
+                            entry.0.push(slot);
+                        }
+                    }
+                }
+            }
+        }
+        let preserve_for = |key: u64| {
+            let (slots, first_transparent, min_slots) =
+                transparent_slots.get(&key).cloned().unwrap_or_default();
+            move |slot: u16| {
+                slots.contains(&slot) || (first_transparent && slot as usize >= min_slots)
+            }
+        };
         let mut seen_meshes = std::mem::take(&mut self.seen_meshes);
         let mut seen_overlays = std::mem::take(&mut self.seen_overlays);
         seen_meshes.clear();
@@ -1226,12 +1312,24 @@ impl Renderer {
         for object in &scene.objects {
             if let Some(mesh) = &object.mesh {
                 seen_meshes.insert(mesh.key);
-                if !self.dynamic.contains_key(&mesh.key) {
+                let preserve = preserve_for(mesh.key);
+                // A slot that turned transparent after the build
+                // may have reordered triangles; rebuild once so
+                // its authored order comes back.
+                let stale = self.dynamic.get(&mesh.key).is_some_and(|buffers| {
+                    buffers.groups.iter().any(|group| {
+                        group.count >= CACHE_OPTIMIZE_MIN_INDICES
+                            && preserve(group.slot)
+                            && !buffers.preserved_slots.contains(&group.slot)
+                    })
+                });
+                if stale || !self.dynamic.contains_key(&mesh.key) {
                     let buffers = mesh_buffers(
                         &self.device,
                         &mesh.data,
                         &mesh.edges,
                         mesh.colors.as_deref(),
+                        &preserve,
                     );
                     if buffers.too_large {
                         self.node_error = Some(
@@ -1245,7 +1343,8 @@ impl Renderer {
             if let Some(ghost) = &object.ghost {
                 seen_meshes.insert(ghost.key);
                 if !self.dynamic.contains_key(&ghost.key) {
-                    let buffers = mesh_buffers(&self.device, &ghost.data, &ghost.edges, None);
+                    let buffers =
+                        mesh_buffers(&self.device, &ghost.data, &ghost.edges, None, &|_| false);
                     if buffers.too_large {
                         self.node_error = Some(
                             "Mesh too large for this GPU, not shown. Import a lighter model."
@@ -1448,6 +1547,7 @@ impl Renderer {
                                 depth_compare: wgpu::CompareFunction::Less,
                                 color_write: wgpu::ColorWrites::ALL,
                                 label: "node solid",
+                                bias: Default::default(),
                             },
                         ),
                         solid_double_sided: build_pipeline(
@@ -1462,6 +1562,7 @@ impl Renderer {
                                 depth_compare: wgpu::CompareFunction::Less,
                                 color_write: wgpu::ColorWrites::ALL,
                                 label: "node solid double-sided",
+                                bias: Default::default(),
                             },
                         ),
                         transparent: build_pipeline(
@@ -1476,6 +1577,7 @@ impl Renderer {
                                 depth_compare: wgpu::CompareFunction::LessEqual,
                                 color_write: wgpu::ColorWrites::ALL,
                                 label: "node transparent",
+                                bias: Default::default(),
                             },
                         ),
                         transparent_double_sided: build_pipeline(
@@ -1490,6 +1592,7 @@ impl Renderer {
                                 depth_compare: wgpu::CompareFunction::LessEqual,
                                 color_write: wgpu::ColorWrites::ALL,
                                 label: "node transparent double-sided",
+                                bias: Default::default(),
                             },
                         ),
                     };
@@ -1771,6 +1874,7 @@ impl Renderer {
             };
             groups.clear();
             let mut assignment = Assignment {
+                culled: false,
                 object: u32::MAX,
                 silhouette: u32::MAX,
                 shadow: u32::MAX,
@@ -1804,6 +1908,13 @@ impl Renderer {
             } else {
                 0.0
             };
+            assignment.culled = object.overlay.is_none()
+                && object.ghost.is_none()
+                && outside_view(
+                    view_proj * object.model,
+                    object.local_center,
+                    object.half_extents,
+                );
             if solid {
                 // One slot per used material group.
                 let group_count = self.object_buffers(object).groups.len();
@@ -1849,7 +1960,7 @@ impl Renderer {
                     object.model,
                     // Wireframe flat face color (vertex colors
                     // multiply it, so paint still reads).
-                    line_tint([FACE_COLOR[0], FACE_COLOR[1], FACE_COLOR[2], 1.0]),
+                    line_tint([FACE_COLOR[0], FACE_COLOR[1], FACE_COLOR[2], 0.7]),
                     [0.0, 1.0, 0.0, object_mode],
                     0.0,
                     None,
@@ -2177,16 +2288,27 @@ impl Renderer {
                 // usual single-pass limit.
                 let mut transparent = std::mem::take(&mut self.transparent_scratch);
                 transparent.clear();
-                for (object_index, (object, assignment)) in
+                let mut opaque = std::mem::take(&mut self.opaque_scratch);
+                opaque.clear();
+                for (object_index, (_, assignment)) in
                     scene.objects.iter().zip(&assignments).enumerate()
                 {
+                    if assignment.culled {
+                        continue;
+                    }
                     for group in &assignment.groups {
                         if group.transparent {
                             transparent.push((object_index, *group));
                         } else {
-                            self.draw_group(pass, object, group);
+                            opaque.push((object_index, *group));
                         }
                     }
+                }
+                // Near to far: hidden pixels fail the depth test
+                // before the expensive material shader runs.
+                opaque.sort_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
+                for (object_index, group) in &opaque {
+                    self.draw_group(pass, &scene.objects[*object_index], group);
                 }
                 transparent.sort_by(|a, b| {
                     b.1.distance
@@ -2197,13 +2319,28 @@ impl Renderer {
                     self.draw_group(pass, &scene.objects[*object_index], group);
                 }
                 self.transparent_scratch = transparent;
+                self.opaque_scratch = opaque;
                 pass.set_bind_group(2, &self.dummy_material_bind_group, &[]);
             }
             Shading::Wireframe => {
-                for (object, assignment) in scene.objects.iter().zip(&assignments) {
-                    if assignment.object == u32::MAX {
-                        continue;
-                    }
+                let visible = || {
+                    scene
+                        .objects
+                        .iter()
+                        .zip(&assignments)
+                        .filter(|(_, a)| a.object != u32::MAX && !a.culled)
+                };
+                // Depth of every surface first, so lines behind
+                // them are hidden.
+                pass.set_pipeline(&self.wire_depth_pipeline);
+                for (object, assignment) in visible() {
+                    let buffers = self.object_buffers(object);
+                    pass.set_bind_group(0, &self.bind_group, &[assignment.object * SLOT as u32]);
+                    pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+                    pass.set_index_buffer(buffers.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..buffers.index_count, 0, 0..1);
+                }
+                for (object, assignment) in visible() {
                     let buffers = self.object_buffers(object);
                     pass.set_pipeline(&self.line_pipeline);
                     pass.set_bind_group(0, &self.bind_group, &[assignment.object * SLOT as u32]);
@@ -2269,7 +2406,9 @@ impl Renderer {
         // Silhouette last: its mask overwrites depth, so nothing
         // that depends on scene depth may draw after it.
         for (object, assignment) in scene.objects.iter().zip(&assignments) {
-            if assignment.silhouette == u32::MAX {
+            // Culled: the mask/shift copies would rasterize a
+            // heavy off-screen mesh for a few shifted pixels.
+            if assignment.silhouette == u32::MAX || assignment.culled {
                 continue;
             }
             let buffers = self.object_buffers(object);
@@ -2933,16 +3072,123 @@ fn point_quad_vertices(points: &[Vec3]) -> Vec<Vertex> {
 /// Builds the solid mesh and edge lines for one primitive kind from
 /// forge-core's CPU geometry.
 fn primitive_buffers(device: &wgpu::Device, kind: PrimitiveKind) -> PrimitiveBuffers {
-    mesh_buffers(device, &primitive_mesh(kind), &wireframe_edges(kind), None)
+    mesh_buffers(
+        device,
+        &primitive_mesh(kind),
+        &wireframe_edges(kind),
+        None,
+        &|_| false,
+    )
 }
 
 /// Builds GPU buffers for one dynamic (edited/modified) mesh.
 /// Runs only when the mesh's version key changes.
+/// Tipsify (Sander et al. 2007): reorders triangles for the
+/// post-transform vertex cache in linear time. Same triangles,
+/// same winding, so the image is unchanged.
+fn optimize_vertex_cache(indices: &mut [u32], vertex_count: usize) {
+    const CACHE: u32 = 16;
+    let mut live = vec![0u32; vertex_count];
+    for &v in indices.iter() {
+        live[v as usize] += 1;
+    }
+    let mut start = vec![0usize; vertex_count + 1];
+    for v in 0..vertex_count {
+        start[v + 1] = start[v] + live[v] as usize;
+    }
+    let mut fill = start.clone();
+    let mut adjacent = vec![0u32; indices.len()];
+    for (i, &v) in indices.iter().enumerate() {
+        adjacent[fill[v as usize]] = (i / 3) as u32;
+        fill[v as usize] += 1;
+    }
+    let source = indices.to_vec();
+    let mut emitted = vec![false; source.len() / 3];
+    let mut stamp = vec![0u32; vertex_count];
+    let mut time = CACHE + 1;
+    let mut dead_end: Vec<u32> = Vec::new();
+    let mut ring: Vec<u32> = Vec::new();
+    let (mut out, mut cursor) = (0, 0);
+    let mut fan = source.first().copied();
+    while let Some(center) = fan {
+        ring.clear();
+        for &t in &adjacent[start[center as usize]..start[center as usize + 1]] {
+            let t = t as usize;
+            if std::mem::replace(&mut emitted[t], true) {
+                continue;
+            }
+            for &v in &source[t * 3..t * 3 + 3] {
+                indices[out] = v;
+                out += 1;
+                dead_end.push(v);
+                ring.push(v);
+                live[v as usize] -= 1;
+                if time - stamp[v as usize] > CACHE {
+                    stamp[v as usize] = time;
+                    time += 1;
+                }
+            }
+        }
+        // Next fan: a neighbor still cached after its own fan.
+        fan = ring
+            .iter()
+            .copied()
+            .filter(|&v| live[v as usize] > 0)
+            .max_by_key(|&v| {
+                let age = time - stamp[v as usize];
+                if age + 2 * live[v as usize] <= CACHE {
+                    age
+                } else {
+                    0
+                }
+            });
+        while fan.is_none() {
+            let Some(v) = dead_end.pop() else { break };
+            fan = (live[v as usize] > 0).then_some(v);
+        }
+        while fan.is_none() && cursor < source.len() {
+            let v = source[cursor];
+            fan = (live[v as usize] > 0).then_some(v);
+            cursor += 1;
+        }
+    }
+}
+
+/// Whether a local box lies wholly outside one clip plane.
+fn outside_view(clip_from_local: Mat4, center: Vec3, half: Vec3) -> bool {
+    let mut outside = [true; 6];
+    for corner in 0..8 {
+        let sign = |bit: u32| if corner & bit == 0 { -1.0 } else { 1.0 };
+        let point = center + half * Vec3::new(sign(1), sign(2), sign(4));
+        let c = clip_from_local * point.extend(1.0);
+        let inside = [
+            c.x >= -c.w,
+            c.x <= c.w,
+            c.y >= -c.w,
+            c.y <= c.w,
+            c.z >= 0.0,
+            c.z <= c.w,
+        ];
+        for (plane, inside) in outside.iter_mut().zip(inside) {
+            *plane &= !inside;
+        }
+    }
+    outside.contains(&true)
+}
+
+/// Smallest material group (in indices) worth reordering for
+/// the vertex cache. Below this the reorder's scratch arrays
+/// (sized by the whole vertex count, per group) cost more
+/// than the cache misses they save, and primitive kinds stay
+/// in authored order even under a transparent material.
+const CACHE_OPTIMIZE_MIN_INDICES: u32 = 8192 * 3;
+
 fn mesh_buffers(
     device: &wgpu::Device,
     mesh: &MeshData,
     edges: &[(Vec3, Vec3)],
     colors: Option<&Vec<[f32; 3]>>,
+    preserve_slot: &dyn Fn(u16) -> bool,
 ) -> PrimitiveBuffers {
     // Scanned first so its scratch memory is freed before the
     // vertex copy below is allocated.
@@ -2970,6 +3216,21 @@ fn mesh_buffers(
         *index = remap[*index as usize];
     }
     drop(remap);
+    // Imported triangle order is often random; reorder each
+    // large opaque material run so the GPU reuses transformed
+    // vertices. Transparent runs keep authored order.
+    let mut preserved_slots = Vec::new();
+    for group in &groups {
+        if group.count < CACHE_OPTIMIZE_MIN_INDICES {
+            continue;
+        }
+        if preserve_slot(group.slot) {
+            preserved_slots.push(group.slot);
+            continue;
+        }
+        let range = group.start as usize..(group.start + group.count) as usize;
+        optimize_vertex_cache(&mut indices[range], verts.len());
+    }
     let mut edge_ids = edge_index_list(&mut verts, edges, neutral_edges);
     // A buffer past the device limit is a validation error, and
     // drawing from it kills the frame: leave the mesh out and
@@ -2984,6 +3245,7 @@ fn mesh_buffers(
         indices = Vec::new();
         edge_ids = Vec::new();
         groups = Vec::new();
+        preserved_slots.clear();
     }
     PrimitiveBuffers {
         index_count: indices.len() as u32,
@@ -2991,6 +3253,7 @@ fn mesh_buffers(
         indices: index_buffer(device, &indices),
         groups,
         open,
+        preserved_slots,
         edge_index_count: edge_ids.len() as u32,
         edge_indices: index_buffer(device, &edge_ids),
         too_large,
@@ -3286,6 +3549,95 @@ fn grid_lines() -> Vec<Vertex> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertex_cache_order_keeps_triangles_and_reduces_misses() {
+        // 40x40 quad grid with its triangles scattered.
+        let mut triangles = Vec::new();
+        for y in 0..40u32 {
+            for x in 0..40u32 {
+                let a = y * 41 + x;
+                triangles.push([a, a + 1, a + 41]);
+                triangles.push([a + 1, a + 42, a + 41]);
+            }
+        }
+        let count = triangles.len();
+        let mut indices: Vec<u32> = (0..count)
+            .flat_map(|i| triangles[i * 1201 % count])
+            .collect();
+        let misses = |indices: &[u32]| {
+            let mut cache = std::collections::VecDeque::new();
+            let mut misses = 0;
+            for &v in indices {
+                if !cache.contains(&v) {
+                    misses += 1;
+                    cache.push_back(v);
+                    if cache.len() > 16 {
+                        cache.pop_front();
+                    }
+                }
+            }
+            misses
+        };
+        let sorted = |indices: &[u32]| {
+            let mut t = indices.as_chunks::<3>().0.to_vec();
+            t.sort();
+            t
+        };
+        let (before, expected) = (misses(&indices), sorted(&indices));
+        optimize_vertex_cache(&mut indices, 41 * 41);
+        assert_eq!(sorted(&indices), expected);
+        println!("cache misses {before} -> {}", misses(&indices));
+        assert!(misses(&indices) * 2 < before);
+    }
+
+    #[test]
+    fn view_culling_only_drops_fully_outside_boxes() {
+        let half = Vec3::splat(0.1);
+        assert!(!outside_view(
+            Mat4::IDENTITY,
+            Vec3::new(0.0, 0.0, 0.5),
+            half
+        ));
+        assert!(!outside_view(
+            Mat4::IDENTITY,
+            Vec3::new(1.05, 0.0, 0.5),
+            half
+        ));
+        assert!(outside_view(Mat4::IDENTITY, Vec3::new(1.2, 0.0, 0.5), half));
+        // Fully behind the near plane.
+        assert!(outside_view(
+            Mat4::IDENTITY,
+            Vec3::new(0.0, 0.0, -0.5),
+            half
+        ));
+        // Crossing the near plane, and a box enclosing the
+        // camera: never culled.
+        assert!(!outside_view(
+            Mat4::IDENTITY,
+            Vec3::new(0.0, 0.0, 0.0),
+            half
+        ));
+        assert!(!outside_view(
+            Mat4::IDENTITY,
+            Vec3::new(0.0, 0.0, 0.5),
+            Vec3::splat(10.0)
+        ));
+    }
+
+    #[test]
+    fn vertex_cache_order_handles_empty_and_degenerate() {
+        let mut empty: Vec<u32> = Vec::new();
+        optimize_vertex_cache(&mut empty, 0);
+        assert!(empty.is_empty());
+        let mut indices = vec![0, 0, 0, 0, 1, 2, 2, 2, 1];
+        let mut expected = indices.clone();
+        expected.sort_unstable();
+        optimize_vertex_cache(&mut indices, 3);
+        let mut sorted = indices.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, expected);
+    }
     use glam::Quat;
 
     fn model(location: Vec3, rotation_deg: Vec3, scale: Vec3) -> Mat4 {
