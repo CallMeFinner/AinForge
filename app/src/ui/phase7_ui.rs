@@ -2021,7 +2021,12 @@ pub(crate) fn uv_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                         object.name.clone(),
                         object.uv_map.is_some(),
                         object.uv_seams.len(),
-                        object.base_mesh().map(|mesh| mesh.faces.len()).unwrap_or(0),
+                        // Read in place: this runs every frame, and
+                        // `base_mesh` copies the whole mesh.
+                        object.edited_mesh.as_ref().map_or_else(
+                            || object.base_mesh().map_or(0, |mesh| mesh.faces.len()),
+                            |mesh| mesh.faces.len(),
+                        ),
                     )
                 })
                 .unwrap_or_default();

@@ -4427,7 +4427,9 @@ impl Editor {
                     || cached.edit_cage != cage
                     || cached.frame_bits != frame_bits
                     || cached.overlay_stamp != overlay_stamp
-                    || cached.edges_wanted != edges_wanted
+                    // Built edges stay on deselect: dropping
+                    // them would rebuild the whole mesh.
+                    || (edges_wanted && !cached.edges_wanted)
             });
             if stale {
                 let entry =
@@ -4799,7 +4801,18 @@ impl Editor {
         let Some(id) = self.scene.selected else {
             return forge_core::min_distance_outside(self.camera.target, self.camera.target, 0.0);
         };
-        match self.scene.world_aabb(id) {
+        // Runs every frame. `world_aabb` re-evaluates an edited
+        // mesh (a full copy of it), so use the bounds the frame
+        // cache already holds.
+        let bounds = match self.eval_cache.get(&id) {
+            Some(cached) if cached.dynamic => {
+                let model = self.scene.world_matrix(id);
+                let (_, half) = forge_core::scene::world_aabb_from_model(model, cached.half);
+                Some((model.transform_point3(cached.center), half))
+            }
+            _ => self.scene.world_aabb(id),
+        };
+        match bounds {
             Some((center, half)) => {
                 forge_core::min_distance_outside(self.camera.target, center, half.length())
             }

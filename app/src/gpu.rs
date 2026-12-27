@@ -71,8 +71,23 @@ impl Gpu {
         .ok()?;
         let info = adapter.get_info();
         log::info!("GPU: {} ({:?})", info.name, info.backend);
-        let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        // The default buffer limit is 256 MiB even on GPUs that
+        // allow more; heavy imports need what the device offers.
+        let mut required_limits = wgpu::Limits::default();
+        required_limits.max_buffer_size = required_limits
+            .max_buffer_size
+            .max(adapter.limits().max_buffer_size);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits,
+            ..Default::default()
+        }))
+        .ok()?;
+        // wgpu's default handler panics, which aborts the app.
+        // Log instead, so one rejected allocation is not fatal.
+        device.on_uncaptured_error(Arc::new(|error| log::error!("GPU error: {error}")));
+        device.set_device_lost_callback(|reason, message| {
+            log::error!("GPU device lost ({reason:?}): {message}");
+        });
 
         let size = window.inner_size();
         let mut config =

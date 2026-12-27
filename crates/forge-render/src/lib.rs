@@ -589,8 +589,13 @@ struct PrimitiveBuffers {
     /// group draws with one material uniform. The full buffer
     /// still draws in one call for shadow/wireframe paths.
     groups: Vec<IndexGroup>,
-    edge_vertices: wgpu::Buffer,
-    edge_vertex_count: u32,
+    /// Line-list indices into `vertices`: 8 bytes per edge, so
+    /// wireframe and outlines need no second vertex copy.
+    edge_indices: wgpu::Buffer,
+    edge_index_count: u32,
+    /// Set when the mesh did not fit the GPU buffer limit and
+    /// was left empty.
+    too_large: bool,
     /// The surface has a hole or border, so its inside can be
     /// seen and back faces must draw.
     open: bool,
@@ -1228,6 +1233,12 @@ impl Renderer {
                         &mesh.edges,
                         mesh.colors.as_deref(),
                     );
+                    if buffers.too_large {
+                        self.node_error = Some(
+                            "Mesh too large for this GPU, not shown. Import a lighter model."
+                                .to_string(),
+                        );
+                    }
                     self.dynamic.insert(mesh.key, buffers);
                 }
             }
@@ -1235,6 +1246,12 @@ impl Renderer {
                 seen_meshes.insert(ghost.key);
                 if !self.dynamic.contains_key(&ghost.key) {
                     let buffers = mesh_buffers(&self.device, &ghost.data, &ghost.edges, None);
+                    if buffers.too_large {
+                        self.node_error = Some(
+                            "Mesh too large for this GPU, not shown. Import a lighter model."
+                                .to_string(),
+                        );
+                    }
                     self.dynamic.insert(ghost.key, buffers);
                 }
             }
@@ -1832,7 +1849,7 @@ impl Renderer {
                     object.model,
                     // Wireframe flat face color (vertex colors
                     // multiply it, so paint still reads).
-                    [FACE_COLOR[0], FACE_COLOR[1], FACE_COLOR[2], 1.0],
+                    line_tint([FACE_COLOR[0], FACE_COLOR[1], FACE_COLOR[2], 1.0]),
                     [0.0, 1.0, 0.0, object_mode],
                     0.0,
                     None,
@@ -1910,7 +1927,7 @@ impl Renderer {
                     assignment.wire = push_slot(
                         &mut staging,
                         object.model,
-                        [0.42, 0.44, 0.48, 0.9],
+                        line_tint([0.42, 0.44, 0.48, 0.9]),
                         [0.0, 1.0, 0.0, 2.0],
                         0.0,
                         None,
@@ -1960,7 +1977,7 @@ impl Renderer {
                 assignment.ghost = push_slot(
                     &mut staging,
                     object.model,
-                    [0.25, 0.85, 0.8, 0.4],
+                    line_tint([0.25, 0.85, 0.8, 0.4]),
                     [0.0, 1.0, 0.0, 2.0],
                     0.0,
                     None,
@@ -2190,8 +2207,12 @@ impl Renderer {
                     let buffers = self.object_buffers(object);
                     pass.set_pipeline(&self.line_pipeline);
                     pass.set_bind_group(0, &self.bind_group, &[assignment.object * SLOT as u32]);
-                    pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
-                    pass.draw(0..buffers.edge_vertex_count, 0..1);
+                    pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+                    pass.set_index_buffer(
+                        buffers.edge_indices.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..buffers.edge_index_count, 0, 0..1);
                 }
             }
         }
@@ -2202,16 +2223,21 @@ impl Renderer {
             if assignment.wire != u32::MAX {
                 pass.set_pipeline(&self.outline_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[assignment.wire * SLOT as u32]);
-                pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
-                pass.draw(0..buffers.edge_vertex_count, 0..1);
+                pass.set_vertex_buffer(0, buffers.vertices.slice(..));
+                pass.set_index_buffer(buffers.edge_indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..buffers.edge_index_count, 0, 0..1);
             }
             if assignment.ghost != u32::MAX {
                 if let Some(ghost) = &object.ghost {
                     let ghost_buffers = &self.dynamic[&ghost.key];
                     pass.set_pipeline(&self.outline_pipeline);
                     pass.set_bind_group(0, &self.bind_group, &[assignment.ghost * SLOT as u32]);
-                    pass.set_vertex_buffer(0, ghost_buffers.edge_vertices.slice(..));
-                    pass.draw(0..ghost_buffers.edge_vertex_count, 0..1);
+                    pass.set_vertex_buffer(0, ghost_buffers.vertices.slice(..));
+                    pass.set_index_buffer(
+                        ghost_buffers.edge_indices.slice(..),
+                        wgpu::IndexFormat::Uint32,
+                    );
+                    pass.draw_indexed(0..ghost_buffers.edge_index_count, 0, 0..1);
                 }
             }
             if let Some(overlay) = &object.overlay {
@@ -2269,12 +2295,12 @@ impl Renderer {
                 pass.set_bind_group(0, &self.bind_group, &[slot * SLOT as u32]);
                 pass.draw_indexed(0..buffers.index_count, 0, 0..1);
             }
-            if buffers.edge_vertex_count <= 60_000 {
+            if buffers.edge_index_count <= 60_000 {
                 pass.set_pipeline(&self.silhouette_line_pipeline);
-                pass.set_vertex_buffer(0, buffers.edge_vertices.slice(..));
+                pass.set_index_buffer(buffers.edge_indices.slice(..), wgpu::IndexFormat::Uint32);
                 for slot in shifted {
                     pass.set_bind_group(0, &self.bind_group, &[slot * SLOT as u32]);
-                    pass.draw(0..buffers.edge_vertex_count, 0..1);
+                    pass.draw_indexed(0..buffers.edge_index_count, 0, 0..1);
                 }
             }
         }
@@ -2851,6 +2877,12 @@ fn mesh_vertices(mesh: &MeshData, color: [f32; 3]) -> Vec<Vertex> {
         .collect()
 }
 
+/// Mesh edge lines share the white mesh vertices, so the line
+/// gray is applied through the uniform tint.
+fn line_tint([r, g, b, a]: [f32; 4]) -> [f32; 4] {
+    [r * EDGE_COLOR[0], g * EDGE_COLOR[1], b * EDGE_COLOR[2], a]
+}
+
 /// Line-list vertices for a set of edges in one flat color.
 fn edge_vertices(edges: &[(Vec3, Vec3)], color: [f32; 3]) -> Vec<Vertex> {
     let mut verts = Vec::with_capacity(edges.len() * 2);
@@ -2912,25 +2944,168 @@ fn mesh_buffers(
     edges: &[(Vec3, Vec3)],
     colors: Option<&Vec<[f32; 3]>>,
 ) -> PrimitiveBuffers {
+    // Scanned first so its scratch memory is freed before the
+    // vertex copy below is allocated.
+    let open = is_open(mesh);
     // White base: vertex colors (or white) are the multiplier;
-    // wireframe shading tints back to FACE_COLOR.
+    // wireframe shading tints the lines.
+    // Edge lines reuse mesh vertices, whose color multiplies
+    // the line tint: a black-painted or weight-overlay mesh
+    // would hide its own wireframe. Those get neutral white
+    // edge endpoints instead (see `edge_index_list`).
+    let neutral_edges = colors.is_some_and(|colors| colors.len() == mesh.positions.len())
+        || mesh
+            .colors
+            .iter()
+            .any(|color| color[..3] != [1.0, 1.0, 1.0]);
     let mut verts = mesh_vertices(mesh, [1.0, 1.0, 1.0]);
     if let Some(colors) = colors.filter(|colors| colors.len() == verts.len()) {
         for (vertex, color) in verts.iter_mut().zip(colors) {
             vertex.color = *color;
         }
     }
-    let edge_verts = edge_vertices(edges, EDGE_COLOR);
-    let (indices, groups) = grouped_indices(mesh);
+    let remap = weld_vertices(&mut verts);
+    let (mut indices, mut groups) = grouped_indices(mesh);
+    for index in &mut indices {
+        *index = remap[*index as usize];
+    }
+    drop(remap);
+    let mut edge_ids = edge_index_list(&mut verts, edges, neutral_edges);
+    // A buffer past the device limit is a validation error, and
+    // drawing from it kills the frame: leave the mesh out and
+    // report it instead.
+    let limit = device.limits().max_buffer_size;
+    let bytes = |len: usize, size: usize| len as u64 * size as u64;
+    let too_large = bytes(verts.len(), std::mem::size_of::<Vertex>()) > limit
+        || bytes(indices.len(), 4) > limit
+        || bytes(edge_ids.len(), 4) > limit;
+    if too_large {
+        verts = Vec::new();
+        indices = Vec::new();
+        edge_ids = Vec::new();
+        groups = Vec::new();
+    }
     PrimitiveBuffers {
         index_count: indices.len() as u32,
         vertices: vertex_buffer(device, &verts, "ainforge mesh vertices"),
         indices: index_buffer(device, &indices),
         groups,
-        open: is_open(mesh),
-        edge_vertex_count: edge_verts.len() as u32,
-        edge_vertices: vertex_buffer(device, &edge_verts, "ainforge mesh edges"),
+        open,
+        edge_index_count: edge_ids.len() as u32,
+        edge_indices: index_buffer(device, &edge_ids),
+        too_large,
     }
+}
+
+/// Fast non-cryptographic hasher for buffer-build maps. The
+/// default SipHash costs real milliseconds over a heavy
+/// import's million face corners, and these keys are our own
+/// vertex bytes, not attacker input.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        // FxHash-style rotate-multiply-xor.
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FastHasher>>;
+
+/// Merges bit-identical vertices in place and returns the old to
+/// new index map. Render meshes carry one vertex per face corner,
+/// so a smooth surface repeats each vertex about six times.
+fn weld_vertices(verts: &mut Vec<Vertex>) -> Vec<u32> {
+    let mut remap = Vec::with_capacity(verts.len());
+    // Hash to first index. A hash collision only costs one
+    // missed merge, because the bytes are compared.
+    let mut seen: FastMap<u64, u32> =
+        FastMap::with_capacity_and_hasher(verts.len() / 3, Default::default());
+    let mut kept = 0usize;
+    for read in 0..verts.len() {
+        let vertex = verts[read];
+        let mut hasher = FastHasher::default();
+        std::hash::Hasher::write(&mut hasher, bytemuck::bytes_of(&vertex));
+        let next = kept as u32;
+        let found = *seen
+            .entry(std::hash::Hasher::finish(&hasher))
+            .or_insert(next);
+        if found != next
+            && bytemuck::bytes_of(&verts[found as usize]) == bytemuck::bytes_of(&vertex)
+        {
+            remap.push(found);
+        } else {
+            verts[kept] = vertex;
+            remap.push(next);
+            kept += 1;
+        }
+    }
+    verts.truncate(kept);
+    verts.shrink_to_fit();
+    remap
+}
+
+/// Line-list indices for `edges`, matched to mesh vertices by
+/// position. Edges shared through split seam vertices draw once.
+/// An endpoint with no mesh vertex (ghost previews carry no
+/// mesh) is appended. With `neutral` the endpoints are always
+/// appended white, so painted/weight vertex colors cannot
+/// tint or hide the lines.
+fn edge_index_list(verts: &mut Vec<Vertex>, edges: &[(Vec3, Vec3)], neutral: bool) -> Vec<u32> {
+    if edges.is_empty() {
+        return Vec::new();
+    }
+    // Adding 0.0 turns -0.0 into 0.0 so both compare equal.
+    let key = |p: [f32; 3]| p.map(|v| (v + 0.0).to_bits());
+    let mut by_position: FastMap<[u32; 3], u32> = FastMap::default();
+    if !neutral {
+        by_position.reserve(verts.len());
+        for (index, vertex) in verts.iter().enumerate() {
+            by_position
+                .entry(key(vertex.position))
+                .or_insert(index as u32);
+        }
+    }
+    let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(edges.len());
+    for (a, b) in edges {
+        let [a, b] = [a, b].map(|p| {
+            *by_position.entry(key(p.to_array())).or_insert_with(|| {
+                verts.push(Vertex {
+                    position: p.to_array(),
+                    normal: [0.0, 0.0, 1.0],
+                    color: [1.0, 1.0, 1.0],
+                    data: [0.0, 0.0],
+                    uv: [0.0, 0.0],
+                });
+                verts.len() as u32 - 1
+            })
+        });
+        pairs.push((a.min(b), a.max(b)));
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs.into_iter().flat_map(|(a, b)| [a, b]).collect()
 }
 
 /// Whether any triangle edge lacks an opposite partner. Matches
@@ -3268,6 +3443,108 @@ mod tests {
         // stay inside it.
         assert!(std::mem::size_of::<Uniforms>() <= SLOT as usize);
     }
+    #[test]
+    fn welding_and_edge_indices_share_vertices() {
+        let mesh = primitive_mesh(PrimitiveKind::Cube);
+        let mut verts = mesh_vertices(&mesh, [1.0; 3]);
+        let doubled: Vec<Vertex> = verts.iter().chain(verts.iter()).copied().collect();
+        let count = verts.len();
+        verts = doubled;
+        let remap = weld_vertices(&mut verts);
+        assert_eq!(verts.len(), count);
+        assert_eq!(remap[0], remap[count]);
+        let edges = wireframe_edges(PrimitiveKind::Cube);
+        let indices = edge_index_list(&mut verts, &edges, false);
+        assert_eq!(indices.len(), 24, "12 cube edges");
+        assert_eq!(verts.len(), count, "no extra vertices needed");
+        // A ghost preview has edges and no mesh.
+        let mut empty = Vec::new();
+        assert_eq!(edge_index_list(&mut empty, &edges, false).len(), 24);
+        assert_eq!(empty.len(), 8);
+    }
+
+    #[test]
+    fn weld_keeps_uv_seams_and_hard_normals_split() {
+        // Same position, different UV or normal: shading and
+        // texture seams must survive welding bit-exactly.
+        let base = Vertex {
+            position: [1.0, 2.0, 3.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 3],
+            data: [0.0; 2],
+            uv: [0.25, 0.5],
+        };
+        let mut seam = base;
+        seam.uv = [0.75, 0.5];
+        let mut hard = base;
+        hard.normal = [1.0, 0.0, 0.0];
+        let mut verts = vec![base, seam, hard, base];
+        let remap = weld_vertices(&mut verts);
+        assert_eq!(verts.len(), 3);
+        assert_eq!(remap, vec![0, 1, 2, 0]);
+    }
+
+    #[test]
+    fn neutral_edges_stay_visible_on_black_paint() {
+        let mesh = primitive_mesh(PrimitiveKind::Cube);
+        let mut verts = mesh_vertices(&mesh, [1.0; 3]);
+        for vertex in &mut verts {
+            vertex.color = [0.0; 3];
+        }
+        let count = verts.len();
+        let edges = wireframe_edges(PrimitiveKind::Cube);
+        let indices = edge_index_list(&mut verts, &edges, true);
+        assert_eq!(indices.len(), 24);
+        assert!(indices.iter().all(|&index| index as usize >= count));
+        assert!(verts[count..].iter().all(|vertex| vertex.color == [1.0; 3]));
+    }
+
+    #[test]
+    fn heavy_grid_welds_to_shared_vertices() {
+        // 200x200 quads as face corners: 240k corners weld to
+        // the 201x201 grid, edges dedupe to the grid lines.
+        let n = 200usize;
+        let corner = |x: usize, y: usize| Vertex {
+            position: [x as f32, y as f32, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            color: [1.0; 3],
+            data: [0.0; 2],
+            uv: [x as f32 / n as f32, y as f32 / n as f32],
+        };
+        let mut verts = Vec::with_capacity(n * n * 6);
+        let mut edges = Vec::new();
+        for y in 0..n {
+            for x in 0..n {
+                for (cx, cy) in [
+                    (x, y),
+                    (x + 1, y),
+                    (x + 1, y + 1),
+                    (x, y),
+                    (x + 1, y + 1),
+                    (x, y + 1),
+                ] {
+                    verts.push(corner(cx, cy));
+                }
+                edges.push((
+                    Vec3::new(x as f32, y as f32, 0.0),
+                    Vec3::new(x as f32 + 1.0, y as f32, 0.0),
+                ));
+                edges.push((
+                    Vec3::new(x as f32, y as f32, 0.0),
+                    Vec3::new(x as f32, y as f32 + 1.0, 0.0),
+                ));
+            }
+        }
+        let started = std::time::Instant::now();
+        let remap = weld_vertices(&mut verts);
+        assert_eq!(verts.len(), (n + 1) * (n + 1));
+        assert_eq!(remap.len(), n * n * 6);
+        let indices = edge_index_list(&mut verts, &edges, false);
+        // Bottom + left edge per cell, deduped: 2 per cell.
+        assert_eq!(indices.len(), 4 * n * n);
+        eprintln!("heavy weld+edges: {:?}", started.elapsed());
+    }
+
     #[test]
     fn only_meshes_with_holes_are_open() {
         let mut mesh = forge_core::EditMesh::from_primitive(PrimitiveKind::Sphere);
