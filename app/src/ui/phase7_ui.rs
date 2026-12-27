@@ -7,14 +7,15 @@
 //! pill, and constraint/IK controls inside Props/Rig. Every
 //! control is at least 48 design points tall.
 
+use super::import_ui::{ImportJob, StagedFile};
 use super::*;
 use forge_core::{
     import_glb, import_obj_with_mtl, smart_unwrap, unwrap_with_seams, vertex_paint_dab,
     weight_paint_dab, AssetId, AssetKind, AssetLibrary, AssetMaterial, AssetPayload, AxisMask,
     BoneIk, Constraint, GeometryNodeGraph, GeometryNodeId, GeometryNodeKind, GeometrySocketType,
-    Material, ObjectConstraint, PaintBrush, PaintFalloff, SmartUnwrapSettings, TextureCanvas,
-    TrackAxis, VertexColors, WeightPaintBrush, WeightPaintMode, MAX_CONSTRAINTS,
-    MAX_GEOMETRY_CONNECTIONS, MAX_GEOMETRY_NODES,
+    ImportError, ImportedScene, Material, ObjectConstraint, PaintBrush, PaintFalloff,
+    SmartUnwrapSettings, TextureCanvas, TrackAxis, VertexColors, WeightPaintBrush, WeightPaintMode,
+    MAX_CONSTRAINTS, MAX_GEOMETRY_CONNECTIONS, MAX_GEOMETRY_NODES,
 };
 use std::collections::BTreeSet;
 
@@ -88,6 +89,10 @@ pub(crate) struct Phase7State {
     pub(crate) import_mode: ImportMode,
     pub(crate) import_files: Vec<PathBuf>,
     pub(crate) import_path: String,
+    /// Picked but not yet imported.
+    pub(crate) staged: Option<StagedFile>,
+    pub(crate) import_job: Option<ImportJob>,
+    pub(crate) import_error: Option<String>,
     pub(crate) asset_library: AssetLibrary,
     pub(crate) asset_status: String,
     pub(crate) asset_search: String,
@@ -122,6 +127,9 @@ impl Default for Phase7State {
             import_mode: ImportMode::Import,
             import_files: Vec::new(),
             import_path: String::new(),
+            staged: None,
+            import_job: None,
+            import_error: None,
             asset_library: AssetLibrary::new(),
             asset_status: String::new(),
             asset_search: String::new(),
@@ -225,7 +233,7 @@ impl Editor {
                 self.phase7.picker_waiting = None;
                 match kind {
                     crate::picker::PickerKind::Model => {
-                        self.import_file_path(file.path);
+                        self.stage_import(file.path, Some(file.display_name));
                     }
                     crate::picker::PickerKind::Texture => {
                         self.import_texture(file.path);
@@ -236,7 +244,7 @@ impl Editor {
     }
 
     pub(crate) fn reset_phase7_transient(&mut self) {
-        self.phase7.import_open = false;
+        self.close_import_panel();
         self.phase7.geometry_editor = None;
         self.phase7.paint_drag = None;
         self.phase7.paint_cursor = None;
@@ -261,7 +269,7 @@ impl Editor {
         }
     }
 
-    fn refresh_import_files(&mut self, announce: bool) {
+    pub(super) fn refresh_import_files(&mut self, announce: bool) {
         for dir in self.import_dirs() {
             let _ = std::fs::create_dir_all(&dir);
         }
@@ -296,7 +304,7 @@ impl Editor {
         }
     }
 
-    fn append_scene_undoable(&mut self, scene: Scene, what: &str) {
+    pub(super) fn append_scene_undoable(&mut self, scene: Scene, what: &str) -> bool {
         self.close_geometry_editor();
         self.commit_pending_edits();
         self.paint_release();
@@ -305,13 +313,14 @@ impl Editor {
         if report.objects.is_empty() {
             self.scene = before;
             self.status = format!("{what} contained no objects to append");
-            return;
+            return false;
         }
         self.record(&format!("Append {what}"), before);
         self.status = report.summary(what);
         if let Some(warning) = self.cap_warning() {
             self.status = format!("{} · {warning}", self.status);
         }
+        true
     }
 
     pub(crate) fn import_bytes_undoable(
@@ -321,19 +330,29 @@ impl Editor {
         obj: bool,
         mtl: Option<&[u8]>,
     ) {
-        self.close_geometry_editor();
-        self.commit_pending_edits();
-        self.paint_release();
         let imported = if obj {
             import_obj_with_mtl(bytes, mtl)
         } else {
             import_glb(bytes)
         };
+        self.land_imported(imported, name);
+    }
+
+    /// Add an already parsed file to the scene as one undo step.
+    /// False when nothing was added; `status` says why.
+    pub(crate) fn land_imported(
+        &mut self,
+        imported: Result<ImportedScene, ImportError>,
+        name: &str,
+    ) -> bool {
+        self.close_geometry_editor();
+        self.commit_pending_edits();
+        self.paint_release();
         let imported = match imported {
             Ok(imported) => imported,
             Err(error) => {
                 self.status = format!("Import failed: {error}");
-                return;
+                return false;
             }
         };
         let before = self.scene.clone();
@@ -342,7 +361,7 @@ impl Editor {
                 if report.objects.is_empty() {
                     self.scene = before;
                     self.status = format!("{name} contained no objects to import");
-                    return;
+                    return false;
                 }
                 let hint = self.place_imported(&report.objects);
                 self.record(&format!("Import {name}"), before);
@@ -353,10 +372,12 @@ impl Editor {
                 if let Some(warning) = self.cap_warning() {
                     self.status = format!("{} · {warning}", self.status);
                 }
+                true
             }
             Err(error) => {
                 self.scene = before;
                 self.status = format!("Import failed: {error}");
+                false
             }
         }
     }
@@ -427,85 +448,6 @@ impl Editor {
             Err(error) => self.status = format!("Gallery model is damaged: {error}"),
         }
         self.gallery_status = self.status.clone();
-    }
-
-    fn import_file_path(&mut self, path: PathBuf) {
-        let ext = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !matches!(ext.as_str(), "glb" | "obj" | "aforge") {
-            self.status = "Choose a .glb, .obj, or .aforge file".into();
-            return;
-        }
-        if self.phase7.import_mode == ImportMode::Import && ext == "aforge" {
-            self.status = "Use File > Append for .aforge projects".into();
-            return;
-        }
-        match std::fs::metadata(&path) {
-            Ok(meta) if meta.len() > 64 * 1024 * 1024 => {
-                self.status = "File is over the 64 MiB import cap".into();
-                return;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                self.status = format!("Cannot read {}: {error}", path.display());
-                return;
-            }
-        }
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                self.status = format!("Cannot read {}: {error}", path.display());
-                return;
-            }
-        };
-        let name = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| "Imported".into());
-        match ext.as_str() {
-            "aforge" => {
-                let text = match String::from_utf8(bytes) {
-                    Ok(text) => text,
-                    Err(_) => {
-                        self.status = ".aforge file is not UTF-8 JSON".into();
-                        return;
-                    }
-                };
-                match forge_core::project::load_json(&text) {
-                    Ok((project_name, scene, _camera)) => {
-                        let what = if project_name.trim().is_empty() {
-                            name
-                        } else {
-                            project_name
-                        };
-                        self.append_scene_undoable(scene, &what);
-                        self.phase7.import_open = false;
-                    }
-                    Err(error) => self.status = format!("Append failed: {error}"),
-                }
-            }
-            "obj" => {
-                let mtl_path = path.with_extension("mtl");
-                let mtl = std::fs::metadata(&mtl_path)
-                    .ok()
-                    .filter(|meta| meta.len() <= 16 * 1024 * 1024)
-                    .and_then(|_| std::fs::read(&mtl_path).ok());
-                self.import_bytes_undoable(&bytes, &name, true, mtl.as_deref());
-                if self.status.starts_with("Appended") {
-                    self.phase7.import_open = false;
-                }
-            }
-            _ => {
-                self.import_bytes_undoable(&bytes, &name, false, None);
-                if self.status.starts_with("Appended") {
-                    self.phase7.import_open = false;
-                }
-            }
-        }
     }
 
     // -- asset library ------------------------------------------
@@ -1635,148 +1577,6 @@ fn barycentric(point: Vec3, triangle: [Vec3; 3]) -> Option<[f32; 3]> {
     let v = (d11 * d20 - d01 * d21) / denominator;
     let w = (d00 * d21 - d01 * d20) / denominator;
     Some([1.0 - v - w, v, w])
-}
-
-// -- import panel ------------------------------------------------
-
-pub(crate) fn import_panel(ctx: &egui::Context, editor: &mut Editor) {
-    if !editor.phase7.import_open {
-        return;
-    }
-    let screen = ctx.content_rect();
-    let response = egui::Area::new(egui::Id::unique("ainforge_import"))
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            floating_frame().show(ui, |ui| {
-                ui.set_width(540.0);
-                panel_title(
-                    ui,
-                    match editor.phase7.import_mode {
-                        ImportMode::Import => "Import into Scene",
-                        ImportMode::Append => "Append into Scene",
-                    },
-                );
-                ui.horizontal(|ui| {
-                    let half = (ui.available_width() - 8.0) / 2.0;
-                    for mode in [ImportMode::Import, ImportMode::Append] {
-                        if button(
-                            ui,
-                            mode.label(),
-                            half,
-                            true,
-                            editor.phase7.import_mode == mode,
-                        )
-                        .clicked()
-                            && editor.phase7.import_mode != mode
-                        {
-                            editor.phase7.import_mode = mode;
-                            editor.refresh_import_files(false);
-                        }
-                    }
-                });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(match editor.phase7.import_mode {
-                        ImportMode::Import => {
-                            "GLB/OBJ nodes, materials, skins, morphs, and sampled animation append into this scene. OBJ uses a same-name .mtl beside it when present."
-                        }
-                        ImportMode::Append => {
-                            ".aforge, GLB, and OBJ append into this scene with fresh IDs. One undo step removes the whole append."
-                        }
-                    })
-                    .size(12.5)
-                    .color(MUTED),
-                );
-                ui.add_space(8.0);
-                if button(
-                    ui,
-                    "Choose file…",
-                    ui.available_width(),
-                    editor.phase7.picker_waiting.is_none(),
-                    true,
-                )
-                .clicked()
-                {
-                    editor.open_system_picker(crate::picker::PickerKind::Model);
-                }
-                ui.add_space(6.0);
-                if button(ui, "Refresh file list", ui.available_width(), true, false).clicked() {
-                    editor.refresh_import_files(true);
-                }
-                ui.add_space(6.0);
-                let files = editor.phase7.import_files.clone();
-                egui::ScrollArea::vertical()
-                    .max_height(280.0)
-                    .show(ui, |ui| {
-                        if files.is_empty() {
-                            ui.label(
-                                egui::RichText::new(
-                                    "No files in the app folder. Tap Choose file above to pick from Downloads or anywhere.",
-                                )
-                                .color(MUTED),
-                            );
-                        }
-                        for path in &files {
-                            let label = match (path.parent().and_then(|p| p.file_name()), path.file_name()) {
-                                (Some(parent), Some(name)) => format!(
-                                    "{}/{}",
-                                    parent.to_string_lossy(),
-                                    name.to_string_lossy()
-                                ),
-                                _ => path.display().to_string(),
-                            };
-                            if button(
-                                ui,
-                                &truncate(&label, 52),
-                                ui.available_width(),
-                                true,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                editor.import_file_path(path.clone());
-                            }
-                            ui.add_space(4.0);
-                        }
-                    });
-                ui.add_space(8.0);
-                ui.label(egui::RichText::new("Typed path").color(MUTED).size(13.0));
-                ui.add_sized(
-                    [ui.available_width(), 48.0],
-                    egui::TextEdit::singleline(&mut editor.phase7.import_path)
-                        .hint_text("Desktop/app-folder path, e.g. imports/model.glb"),
-                );
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    let half = (ui.available_width() - 8.0) / 2.0;
-                    if button(ui, "Close", half, true, false).clicked() {
-                        editor.phase7.import_open = false;
-                    }
-                    if button(
-                        ui,
-                        match editor.phase7.import_mode {
-                            ImportMode::Import => "Import path",
-                            ImportMode::Append => "Append path",
-                        },
-                        half,
-                        true,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        let path = editor.phase7.import_path.trim().to_string();
-                        if path.is_empty() {
-                            editor.status = "Type a file path first".into();
-                        } else {
-                            editor.import_file_path(PathBuf::from(path));
-                        }
-                    }
-                });
-            });
-        });
-    editor.floating_rects.push(screen);
-    editor.floating_rects.push(response.response.rect);
 }
 
 // -- asset / UV dock panels --------------------------------------

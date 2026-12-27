@@ -12,17 +12,19 @@
 //! something real; unavailable actions render dimmed instead of
 //! pretending to work.
 
+mod import_ui;
 mod node_editor;
 mod phase6_ui;
 mod phase7_ui;
 mod rig_ui;
 mod timeline;
 
+use import_ui::import_panel;
 use node_editor::node_editor_overlay;
 use phase6_ui::{curve_props, curve_strip, draw_curve_overlay, text_dialog, text_props};
 use phase7_ui::{
-    assets_panel, constraints_section, draw_paint_cursor, geometry_editor_overlay, import_panel,
-    paint_rail, paint_strip, uv_panel, GalleryDownloadIntent, ImportMode,
+    assets_panel, constraints_section, draw_paint_cursor, geometry_editor_overlay, paint_rail,
+    paint_strip, uv_panel, GalleryDownloadIntent, ImportMode,
 };
 use rig_ui::{draw_bones, rig_panel};
 use std::collections::{BTreeSet, HashMap};
@@ -7139,6 +7141,7 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
     // panels never draw one frame of stale account state.
     editor.poll_cloud(ctx);
     editor.poll_system_picker(ctx);
+    editor.poll_import_job(ctx);
     editor.ensure_avatar();
     editor.floating_rects.clear();
     ctx.root_ui(|ui| {
