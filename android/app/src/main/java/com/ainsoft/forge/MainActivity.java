@@ -5,8 +5,11 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.view.Display;
+import android.view.WindowManager;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -54,6 +57,51 @@ public class MainActivity extends NativeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        preferHighRefreshRate();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // The system may have reset the mode while another app
+        // was in front; asking again is one attribute write.
+        preferHighRefreshRate();
+    }
+
+    /**
+     * Many phones keep an app at 60 Hz unless it asks for more.
+     * Picks the fastest mode up to the renderer's 90 FPS cap at
+     * the current resolution. On a 120 Hz phone that means the
+     * 90 Hz mode when one exists, so the 90 FPS pacing lands on
+     * even refreshes instead of alternating; with no mode near
+     * 90 the current mode stays.
+     */
+    private void preferHighRefreshRate() {
+        Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                ? getDisplay()
+                : getWindowManager().getDefaultDisplay();
+        if (display == null) {
+            return;
+        }
+        Display.Mode current = display.getMode();
+        Display.Mode best = null;
+        for (Display.Mode mode : display.getSupportedModes()) {
+            if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                    && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                    && mode.getRefreshRate() < 91f
+                    && (best == null || mode.getRefreshRate() > best.getRefreshRate())) {
+                best = mode;
+            }
+        }
+        if (best == null
+                || (current.getRefreshRate() > 91f && best.getRefreshRate() < 89f)) {
+            return;
+        }
+        WindowManager.LayoutParams params = getWindow().getAttributes();
+        if (params.preferredDisplayModeId != best.getModeId()) {
+            params.preferredDisplayModeId = best.getModeId();
+            getWindow().setAttributes(params);
+        }
     }
 
     /**

@@ -1204,10 +1204,17 @@ fn validate_objects(
         // Shape keys / vertex groups: caps, lengths parallel to
         // the base mesh, finite, values in range, unique names.
         if object.is_mesh() {
-            let base_count = object
-                .base_mesh()
-                .map(|base| base.vertices.len())
-                .unwrap_or(0);
+            // `base_mesh` copies the whole mesh, so only ask for
+            // it when there is data to check against it, and
+            // read an edited mesh's count in place: a rigged
+            // heavy import must not copy itself on every save.
+            let base_count = if object.shape_keys.is_empty() && object.vertex_groups.is_empty() {
+                0
+            } else if let Some(mesh) = &object.edited_mesh {
+                mesh.vertices.len()
+            } else {
+                object.base_mesh().map_or(0, |base| base.vertices.len())
+            };
             if object.shape_keys.len() > MAX_SHAPE_KEYS {
                 return Err(format!(
                     "object {} has over {MAX_SHAPE_KEYS} shape keys",
@@ -1534,6 +1541,19 @@ fn clamped_camera(camera: &OrbitCamera) -> OrbitCamera {
 /// write NaN/inf as `null`, which load then rejects — validating
 /// first is what makes the failure honest and immediate.
 pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<String, String> {
+    let mut bytes = Vec::new();
+    save_to_writer(&mut bytes, name, scene, camera)?;
+    String::from_utf8(bytes).map_err(|e| format!("could not serialize project: {e}"))
+}
+
+/// Same output as [`save_json`], written as it is produced, so a
+/// heavy scene never needs the whole file in memory.
+pub fn save_to_writer(
+    writer: &mut dyn std::io::Write,
+    name: &str,
+    scene: &Scene,
+    camera: &OrbitCamera,
+) -> Result<(), String> {
     validate_objects(scene.objects(), scene.materials(), &scene.animation)?;
     validate_camera(camera)?;
     let camera = clamped_camera(camera);
@@ -1744,12 +1764,12 @@ pub fn save_json(name: &str, scene: &Scene, camera: &OrbitCamera) -> Result<Stri
         .map(|mesh| mesh.faces.len())
         .sum::<usize>()
         > COMPACT_ABOVE_FACES;
-    let write = if heavy {
-        serde_json::to_string
+    let written = if heavy {
+        serde_json::to_writer(writer, &file)
     } else {
-        serde_json::to_string_pretty
+        serde_json::to_writer_pretty(writer, &file)
     };
-    write(&file).map_err(|e| format!("could not serialize project: {e}"))
+    written.map_err(|e| format!("could not serialize project: {e}"))
 }
 
 pub fn load_json(text: &str) -> Result<(String, Scene, OrbitCamera), String> {
@@ -2577,6 +2597,27 @@ mod tests {
         let text = save_json("Good", &Scene::starter(), &camera).expect("valid saves");
         assert!(text.contains(r#""format": "aforge""#));
         assert!(load_json(&text).is_ok());
+    }
+
+    #[test]
+    fn save_to_writer_matches_save_json_and_writes_nothing_on_invalid() {
+        let camera = OrbitCamera::starter();
+        let scene = Scene::starter();
+        let mut bytes = Vec::new();
+        save_to_writer(&mut bytes, "Streamed", &scene, &camera).expect("streamed saves");
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            save_json("Streamed", &scene, &camera).unwrap(),
+            "streamed output is byte-identical"
+        );
+
+        // Validation runs before any byte is written, so an
+        // autosave temp file never holds a partial scene.
+        let mut bad = Scene::starter();
+        bad.get_mut(ObjectId(0)).unwrap().transform.location = Vec3::splat(f32::NAN);
+        let mut bytes = Vec::new();
+        assert!(save_to_writer(&mut bytes, "Bad", &bad, &camera).is_err());
+        assert!(bytes.is_empty(), "nothing written for an invalid scene");
     }
 
     #[test]

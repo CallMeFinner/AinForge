@@ -9,9 +9,10 @@
 //! times to refresh multiples — a 12-16 ms frame presents every
 //! other refresh, which is the ~45 FPS kaizen measured, never 60.
 //! Mailbox presents the newest finished frame at each refresh, so
-//! a 60 FPS frame rate actually displays as 60. It does not tear
+//! a 90 FPS frame rate actually displays as 90. It does not tear
 //! (that is Immediate); its cost is rendering frames that may be
-//! replaced before display, which the app's 60 FPS pacing cap and
+//! replaced before display, which the app's pacing caps (90 FPS
+//! while active, 60 FPS idle) and
 //! the reduced viewport resolution keep in check. Where Mailbox
 //! is unavailable (some GLES drivers), Fifo is the honest
 //! fallback and the quality tiers still cut frame time.
@@ -93,7 +94,7 @@ impl Gpu {
         let mut config =
             surface.get_default_config(&adapter, size.width.max(1), size.height.max(1))?;
         // Mailbox if offered (see module docs): on a 90 Hz panel
-        // Fifo turns a 60 FPS frame time into 45 displayed FPS.
+        // Fifo quantizes a late frame to a later refresh.
         let present_modes = surface.get_capabilities(&adapter).present_modes;
         config.present_mode = if present_modes.contains(&wgpu::PresentMode::Mailbox) {
             wgpu::PresentMode::Mailbox

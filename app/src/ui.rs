@@ -1114,6 +1114,9 @@ impl Editor {
                         || o.uv_map.is_some()
                         || !o.uv_seams.is_empty())
             })
+            // Same mesh as before the edit (a move, say): there
+            // is nothing to resize, and checking copies the mesh.
+            .filter(|o| !before.get(o.id).is_some_and(|old| same_topology(old, o)))
             .map(|o| o.id)
             .collect();
         for id in rig_meshes {
@@ -5819,6 +5822,48 @@ fn scene_face_count(scene: &Scene) -> usize {
         .sum()
 }
 
+/// Whether an imported or edited mesh and the data parallel to
+/// it are untouched between two snapshots.
+fn same_topology(old: &SceneObject, new: &SceneObject) -> bool {
+    let shared = match (&old.edited_mesh, &new.edited_mesh) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    };
+    let same_uv = match (&old.uv_map, &new.uv_map) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    // Lengths, not contents: sync only resizes parallel data
+    // to the base count, so a repaint or a weight edit with
+    // the same lengths needs no sync, and comparing a heavy
+    // mesh's whole color array on every record would give
+    // back the copy this check exists to avoid. Seams still
+    // compare in full: sync validates them against the mesh,
+    // so a changed seam set must re-run it.
+    let same_color_len = match (&old.vertex_colors, &new.vertex_colors) {
+        (Some(a), Some(b)) => a.colors.len() == b.colors.len(),
+        (None, None) => true,
+        _ => false,
+    };
+    shared
+        && same_uv
+        && old.uv_seams == new.uv_seams
+        && same_color_len
+        && old.shape_keys.len() == new.shape_keys.len()
+        && old
+            .shape_keys
+            .iter()
+            .zip(&new.shape_keys)
+            .all(|(a, b)| a.deltas.len() == b.deltas.len())
+        && old.vertex_groups.len() == new.vertex_groups.len()
+        && old
+            .vertex_groups
+            .iter()
+            .zip(&new.vertex_groups)
+            .all(|(a, b)| a.weights.len() == b.weights.len())
+}
+
 fn write_autosave_files(
     dir: &std::path::Path,
     name: &str,
@@ -5826,14 +5871,36 @@ fn write_autosave_files(
     camera: &OrbitCamera,
     link_value: Option<serde_json::Value>,
 ) -> Result<(), AutosaveError> {
-    let text = forge_core::project::save_json(name, scene, camera).map_err(AutosaveError::Scene)?;
-    // Removed first: a crash in between must lose the link,
-    // never attach it to a different scene.
+    std::fs::create_dir_all(dir).map_err(|error| AutosaveError::Write(error.to_string()))?;
     let link = dir.join(CLOUD_LINK_FILE);
-    let _ = std::fs::remove_file(&link);
-    std::fs::create_dir_all(dir)
-        .and_then(|()| write_atomic(&dir.join("autosave.aforge"), text.as_bytes()))
-        .map_err(|error| AutosaveError::Write(error.to_string()))?;
+    // Streamed to disk: building the file as one string first
+    // is a large memory spike with several heavy meshes. The
+    // cloud link is removed only once the new file is fully
+    // written, just before it replaces the old autosave: a
+    // scene that fails validation keeps its old autosave and
+    // link, while a crash after removal loses the link rather
+    // than attaching it to a different scene.
+    let mut scene_error = None;
+    write_atomic_with_before_rename(
+        &dir.join("autosave.aforge"),
+        |file| {
+            let mut out = std::io::BufWriter::with_capacity(256 * 1024, file);
+            forge_core::project::save_to_writer(&mut out, name, scene, camera).map_err(
+                |error| {
+                    scene_error = Some(error.clone());
+                    std::io::Error::other(error)
+                },
+            )?;
+            std::io::Write::flush(&mut out)
+        },
+        || {
+            let _ = std::fs::remove_file(&link);
+        },
+    )
+    .map_err(|error| match scene_error.take() {
+        Some(scene) => AutosaveError::Scene(scene),
+        None => AutosaveError::Write(error.to_string()),
+    })?;
     if let Some(value) = link_value {
         let _ = write_atomic(&link, value.to_string().as_bytes());
     }
@@ -5841,16 +5908,34 @@ fn write_autosave_files(
 }
 
 fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
+    write_atomic_with(path, |file| std::io::Write::write_all(file, bytes))
+}
+
+fn write_atomic_with(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    write_atomic_with_before_rename(path, write, || {})
+}
+
+/// Like `write_atomic_with`, plus a hook that runs after the
+/// temp file is complete and synced, just before the rename
+/// replaces the target.
+fn write_atomic_with_before_rename(
+    path: &std::path::Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    before_rename: impl FnOnce(),
+) -> std::io::Result<()> {
     let tmp = path.with_file_name(format!(
         "{}.tmp",
         path.file_name().unwrap_or_default().to_string_lossy()
     ));
     let result = (|| {
         let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
+        before_rename();
         std::fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -6515,6 +6600,18 @@ impl Editor {
         self.gizmo_drag.is_some()
     }
 
+    /// True while something on screen moves every frame
+    /// (playback, a drag, the import spinner), so the app
+    /// loop paces to 90 FPS instead of the 60 FPS idle cap.
+    pub fn wants_fast_frames(&self) -> bool {
+        self.playing
+            || self.gizmo_drag.is_some()
+            || self.sculpt_drag.is_some()
+            || self.paint_active()
+            || self.phase7.import_job.is_some()
+            || self.phase7.picker_waiting.is_some()
+    }
+
     /// A viewport press (egui points) tries to grab a gizmo axis.
     /// Returns true when the press belongs to the gizmo.
     pub fn gizmo_press(&mut self, pos: Pos2) -> bool {
@@ -6716,7 +6813,12 @@ impl Editor {
             );
             // Deformed meshes depend on mesh/armature world
             // matrices, so an object drag must re-evaluate them.
-            if self.scene.objects().iter().any(|o| o.has_deformation()) {
+            if self
+                .scene
+                .objects()
+                .iter()
+                .any(|o| o.armature_binding.is_some())
+            {
                 self.revision += 1;
             }
             // Live autokey: the evaluated pose at this frame
@@ -13477,6 +13579,42 @@ mod import_tests {
             }
         }
         obj.into_bytes()
+    }
+
+    #[test]
+    fn failed_autosave_keeps_old_file_and_cloud_link() {
+        let dir =
+            std::env::temp_dir().join(format!("ainforge-autosave-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("autosave.aforge"), "old scene").unwrap();
+        std::fs::write(dir.join(CLOUD_LINK_FILE), "old link").unwrap();
+
+        let mut scene = Scene::starter();
+        scene.get_mut(ObjectId(0)).unwrap().transform.location = Vec3::splat(f32::NAN);
+        let result = write_autosave_files(
+            &dir,
+            "Bad",
+            &scene,
+            &OrbitCamera::starter(),
+            Some(serde_json::json!({"id": "new"})),
+        );
+        assert!(matches!(result, Err(AutosaveError::Scene(_))));
+        assert_eq!(
+            std::fs::read_to_string(dir.join("autosave.aforge")).unwrap(),
+            "old scene",
+            "old autosave untouched"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(CLOUD_LINK_FILE)).unwrap(),
+            "old link",
+            "cloud link survives a validation failure"
+        );
+        assert!(
+            !dir.join("autosave.aforge.tmp").exists(),
+            "temp file cleaned up"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -41,11 +41,23 @@ const MIN_PINCH_DISTANCE_PX: f64 = 16.0;
 /// recently before lift. A drag that stopped, then lifted,
 /// must stay stopped — no drift after lift.
 const INERTIA_RECENCY_MS: u128 = 80;
-/// Frame pacing cap. The viewport target is 60 FPS; rendering
-/// faster only heats the phone (Mailbox would happily present
-/// every frame it gets), so frames are paced to this interval.
-/// Slightly under 1/60 to absorb sleep overshoot on Android.
-const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_200);
+/// Frame pacing caps. While the user is touching, the camera
+/// is gliding, or animation/import work is on screen, frames
+/// pace to 90 FPS, the test phone's panel rate. An idle editor
+/// stays at the old 60 FPS cap: the redraw loop is continuous,
+/// so 90 FPS idle would render half again as many frames for
+/// no visible gain and only heat the phone. Slightly under
+/// 1/90 and 1/60 to absorb sleep overshoot on Android.
+const ACTIVE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(10_900);
+const IDLE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_200);
+
+fn frame_interval(active: bool) -> std::time::Duration {
+    if active {
+        ACTIVE_FRAME_INTERVAL
+    } else {
+        IDLE_FRAME_INTERVAL
+    }
+}
 
 /// Clean-tap classification for tap-to-select/deselect: small
 /// maximum excursion from the press point and short duration.
@@ -585,12 +597,17 @@ impl App {
     }
 
     fn render(&mut self) {
-        // Pace to 60 FPS (see FRAME_INTERVAL). Sleeping here, at
-        // the top of the redraw, keeps input handling between
-        // frames responsive; the wait is at most one interval.
+        // Pace to 90 FPS while active, 60 FPS idle (see
+        // frame_interval). Sleeping here, at the top of the
+        // redraw, keeps input handling between frames
+        // responsive; the wait is at most one interval.
+        let active = !self.presses.is_empty()
+            || self.motion.is_animating()
+            || self.editor.wants_fast_frames();
+        let interval = frame_interval(active);
         let elapsed = self.last_frame.elapsed();
-        if elapsed < FRAME_INTERVAL {
-            std::thread::sleep(FRAME_INTERVAL - elapsed);
+        if elapsed < interval {
+            std::thread::sleep(interval - elapsed);
         }
         // Before the mutable gpu borrow below.
         let viewport_height = self.viewport_px().3;
@@ -875,7 +892,17 @@ impl ApplicationHandler for App {
 
 #[cfg(test)]
 mod tests {
-    use super::is_clean_tap;
+    use super::{frame_interval, is_clean_tap, ACTIVE_FRAME_INTERVAL, IDLE_FRAME_INTERVAL};
+
+    #[test]
+    fn active_frames_pace_to_90_idle_stays_60() {
+        assert_eq!(frame_interval(true), ACTIVE_FRAME_INTERVAL);
+        assert_eq!(frame_interval(false), IDLE_FRAME_INTERVAL);
+        // 10.9 ms is just under the 90 Hz refresh (11.11 ms);
+        // 16.2 ms is just under 60 Hz (16.67 ms).
+        assert!(ACTIVE_FRAME_INTERVAL.as_micros() < 11_111);
+        assert!(IDLE_FRAME_INTERVAL.as_micros() < 16_667);
+    }
 
     #[test]
     fn clean_tap_selects() {

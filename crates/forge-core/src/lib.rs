@@ -95,7 +95,7 @@ pub use paint::{
     paint_falloff, vertex_paint_dab, weight_paint_dab, PaintBrush, PaintFalloff, TextureCanvas,
     VertexColors, WeightPaintBrush, WeightPaintMode, MAX_PAINT_DIMENSION, MAX_PAINT_PIXELS,
 };
-pub use project::{load_json, save_json};
+pub use project::{load_json, save_json, save_to_writer};
 pub use rig::{
     normalize_all_weights, weight_color, Armature, ArmatureBinding, Bone, BoneId, BoneIk, ShapeKey,
     VertexGroup, MAX_BONES, MAX_BONES_PER_VERTEX, MAX_DEFORM_VERTICES, MAX_SHAPE_KEYS,
