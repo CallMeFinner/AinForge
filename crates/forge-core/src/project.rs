@@ -993,10 +993,16 @@ fn validate_objects(
             materials.len()
         ));
     }
+    // Shared textures (one Arc behind several materials, the
+    // usual import shape) count once: that is the decoded
+    // memory actually held, and counting per material made
+    // valid imports fail autosave.
+    let mut seen_textures: HashSet<*const crate::material::TextureData> = HashSet::new();
     check_texture_budget(
         materials
             .iter()
             .filter_map(|material| material.texture.as_ref())
+            .filter(|texture| seen_textures.insert(std::sync::Arc::as_ptr(texture)))
             .map(|texture| texture.rgba.len())
             .sum(),
     )?;
@@ -1882,6 +1888,9 @@ fn load_json_inner(
     }
     let mut texture_bytes = 0usize;
     let mut dropped_textures = 0usize;
+    // Identical encoded textures decode once and share one Arc,
+    // matching save-side validation (shared counts once).
+    let mut decoded_textures: Vec<std::sync::Arc<crate::material::TextureData>> = Vec::new();
     let mut materials: Vec<Material> = Vec::with_capacity(file.materials.len());
     for material in &file.materials {
         let texture = match &material.texture {
@@ -1897,11 +1906,25 @@ fn load_json_inner(
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(&texture.data)
                     .map_err(|_| "texture data is not valid base64 in project".to_string())?;
-                let decoded = TextureData::from_encoded(bytes)?;
+                let decoded = match decoded_textures.iter().find(|kept| kept.encoded == bytes) {
+                    Some(kept) => kept.clone(),
+                    None => {
+                        let decoded = TextureData::from_encoded(bytes)?;
+                        decoded_textures.push(decoded.clone());
+                        decoded
+                    }
+                };
                 if decoded.format != format {
                     return Err("texture format does not match its data in project".to_string());
                 }
-                if check_texture_budget(texture_bytes + decoded.rgba.len()).is_err() {
+                let already_counted = materials.iter().any(|kept: &Material| {
+                    kept.texture
+                        .as_ref()
+                        .is_some_and(|texture| std::sync::Arc::ptr_eq(texture, &decoded))
+                });
+                if !already_counted
+                    && check_texture_budget(texture_bytes + decoded.rgba.len()).is_err()
+                {
                     if !drop_over_budget_textures {
                         return Err(format!(
                             "project textures are over the {} MiB total cap",
@@ -1911,7 +1934,9 @@ fn load_json_inner(
                     dropped_textures += 1;
                     None
                 } else {
-                    texture_bytes += decoded.rgba.len();
+                    if !already_counted {
+                        texture_bytes += decoded.rgba.len();
+                    }
                     Some(decoded)
                 }
             }
@@ -3212,23 +3237,44 @@ mod tests {
 
     #[test]
     fn rejects_textures_over_the_total_budget() {
+        // Distinct textures: 33 x 4 MiB decoded passes the cap.
         let mut scene = Scene::starter();
-        let png = crate::material::TextureData::import(&big_png()).expect("imports");
+        for value in 0..33u8 {
+            let png = crate::material::TextureData::import(&big_png(value)).expect("imports");
+            let id = scene.add_material();
+            scene.material_mut(id).unwrap().texture = Some(png);
+        }
+        let error = save_json("x", &scene, &OrbitCamera::starter()).expect_err("over budget");
+        assert!(error.contains("total cap"), "{error}");
+
+        // One shared texture behind many materials (the import
+        // shape) is one decoded copy and saves fine.
+        let mut scene = Scene::starter();
+        let png = crate::material::TextureData::import(&big_png(128)).expect("imports");
         for _ in 0..33 {
             let id = scene.add_material();
             scene.material_mut(id).unwrap().texture = Some(png.clone());
         }
-        let error = save_json("x", &scene, &OrbitCamera::starter()).expect_err("over budget");
-        assert!(error.contains("total cap"), "{error}");
+        let text = save_json("x", &scene, &OrbitCamera::starter()).expect("shared fits");
+        let (_, loaded, _) = load_json(&text).expect("reloads");
+        let textures: Vec<_> = loaded
+            .materials()
+            .iter()
+            .filter_map(|m| m.texture.as_ref())
+            .collect();
+        assert_eq!(textures.len(), 33);
+        assert!(textures
+            .iter()
+            .all(|texture| std::sync::Arc::ptr_eq(texture, textures[0])));
     }
 
-    fn big_png() -> Vec<u8> {
+    fn big_png(value: u8) -> Vec<u8> {
         let mut out = Vec::new();
         let mut encoder = png::Encoder::new(&mut out, 1024, 1024);
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(&vec![128; 1024 * 1024]).unwrap();
+        writer.write_image_data(&vec![value; 1024 * 1024]).unwrap();
         writer.finish().unwrap();
         out
     }
@@ -3238,15 +3284,22 @@ mod tests {
         // Build a file by hand: save_json refuses over-budget scenes,
         // so serialize a fitting scene then clone its texture entry.
         let mut scene = Scene::starter();
-        let png = crate::material::TextureData::import(&big_png()).expect("imports");
+        let png = crate::material::TextureData::import(&big_png(128)).expect("imports");
         let id = scene.add_material();
         scene.material_mut(id).unwrap().texture = Some(png);
         let text = save_json("x", &scene, &OrbitCamera::starter()).expect("fits");
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let entry = value["materials"][1].clone();
         let mut next = 2;
-        for _ in 0..33 {
-            let mut e = entry.clone();
+        for shade in 0..33u8 {
+            // Distinct texture per entry (identical ones dedupe
+            // to one shared copy and fit, by design).
+            let mut other = Scene::starter();
+            let png = crate::material::TextureData::import(&big_png(shade)).expect("imports");
+            let other_id = other.add_material();
+            other.material_mut(other_id).unwrap().texture = Some(png);
+            let other_text = save_json("x", &other, &OrbitCamera::starter()).expect("fits alone");
+            let other_value: serde_json::Value = serde_json::from_str(&other_text).unwrap();
+            let mut e = other_value["materials"][1].clone();
             e["id"] = next.into();
             next += 1;
             value["materials"].as_array_mut().unwrap().push(e);

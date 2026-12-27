@@ -627,7 +627,17 @@ impl GlbBuilder {
     /// `None` when the object has no faces: a zero-count
     /// accessor is invalid glTF.
     fn mesh_for(&mut self, scene: &Scene, object: &ExportObject) -> Option<usize> {
-        let (positions, normals, uvs, indices, triangle_slots, colors) = baked_geometry(object);
+        self.mesh_from(scene, object, baked_geometry(object))
+    }
+
+    /// `mesh_for` over geometry the caller already baked.
+    fn mesh_from(
+        &mut self,
+        scene: &Scene,
+        object: &ExportObject,
+        geometry: BakedGeometry,
+    ) -> Option<usize> {
+        let (positions, normals, uvs, indices, triangle_slots, colors) = geometry;
         if indices.is_empty() {
             return None;
         }
@@ -1730,6 +1740,87 @@ fn export_glb_static(scene: &Scene) -> Vec<u8> {
     builder.finish(nodes, roots, cameras, Vec::new())
 }
 
+/// Roblox Studio's per-mesh triangle limit.
+pub const ROBLOX_MAX_TRIANGLES: usize = 20_000;
+
+/// Whether RBXMX Parts can carry every visible shape. RBXMX
+/// cannot embed mesh geometry, so edited/imported meshes,
+/// curves, text, cones and tori need `export_roblox_glb_at`.
+pub fn rbxmx_keeps_shape(scene: &Scene) -> bool {
+    exported_objects(scene, None).iter().all(|object| {
+        object.evaluated.is_none()
+            && matches!(
+                object.kind,
+                Some(
+                    PrimitiveKind::Cube
+                        | PrimitiveKind::Sphere
+                        | PrimitiveKind::Cylinder
+                        | PrimitiveKind::Plane
+                )
+            )
+    })
+}
+
+/// Split geometry into pieces of one material slot and at most
+/// `max` triangles, each with only the vertices it uses.
+fn split_geometry(geometry: &BakedGeometry, max: usize) -> Vec<BakedGeometry> {
+    let (positions, normals, uvs, indices, triangle_slots, colors) = geometry;
+    let mut pieces = Vec::new();
+    for slot in used_slots(triangle_slots) {
+        let triangles: Vec<[u32; 3]> = indices
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(triangle_slots)
+            .filter(|(_, &s)| s == slot)
+            .map(|(triangle, _)| *triangle)
+            .collect();
+        for chunk in triangles.chunks(max) {
+            let mut piece = BakedGeometry::default();
+            let mut remap: HashMap<u32, u32> = HashMap::new();
+            for &old in chunk.iter().flatten() {
+                let new = *remap.entry(old).or_insert_with(|| {
+                    let i = old as usize;
+                    piece.0.push(positions[i]);
+                    piece.1.push(normals[i]);
+                    piece.2.push(uvs[i]);
+                    if !colors.is_empty() {
+                        piece.5.push(colors[i]);
+                    }
+                    (piece.0.len() - 1) as u32
+                });
+                piece.3.push(new);
+            }
+            piece.4 = vec![slot; chunk.len()];
+            pieces.push(piece);
+        }
+    }
+    pieces
+}
+
+/// Static GLB for Roblox Studio's 3D Importer: the pose at
+/// `frame`, one mesh per material, none over the triangle limit.
+pub fn export_roblox_glb_at(scene: &Scene, frame: Option<f32>) -> Vec<u8> {
+    let mut builder = GlbBuilder::default();
+    let mut nodes = Vec::new();
+    for object in &exported_objects(scene, frame) {
+        let pieces = split_geometry(&baked_geometry(object), ROBLOX_MAX_TRIANGLES);
+        let count = pieces.len();
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let mut name = clean_name(&object.name);
+            if count > 1 {
+                name = format!("{name}_{}", index + 1);
+            }
+            if let Some(mesh) = builder.mesh_from(scene, object, piece) {
+                builder.meshes[mesh]["name"] = serde_json::json!(name);
+                nodes.push(serde_json::json!({ "name": name, "mesh": mesh }));
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..nodes.len()).collect();
+    builder.finish(nodes, roots, Vec::new(), Vec::new())
+}
+
 /// Roblox part data for one object: (position, rotation, size,
 /// Shape token). PartType tokens: Ball=0, Block=1, Cylinder=2.
 ///
@@ -2458,6 +2549,54 @@ mod tests {
         assert!(xml.contains("<token name=\"Shape\">1</token>"), "Block");
         let size = xml.split("<Vector3 name=\"Size\">").nth(1).unwrap();
         assert!(size.contains("<X>2</X>") && size.contains("<Y>2</Y>"));
+    }
+
+    #[test]
+    fn roblox_glb_splits_oversized_meshes() {
+        let quad: BakedGeometry = (
+            vec![Vec3::ZERO; 4],
+            vec![Vec3::Y; 4],
+            vec![[0.0; 2]; 4],
+            vec![0, 1, 2, 0, 2, 3],
+            vec![0, 0],
+            Vec::new(),
+        );
+        let pieces = split_geometry(&quad, 1);
+        assert_eq!(pieces.len(), 2);
+        assert!(pieces.iter().all(|p| p.0.len() == 3 && p.3 == [0, 1, 2]));
+
+        // Slots never mix in one piece, and UVs/colors ride
+        // along with the vertices they belong to.
+        let two_slots: BakedGeometry = (
+            vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z],
+            vec![Vec3::Y; 4],
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            vec![0, 1, 2, 1, 3, 2],
+            vec![0, 1],
+            vec![[1.0, 0.0, 0.0, 1.0]; 4],
+        );
+        let pieces = split_geometry(&two_slots, ROBLOX_MAX_TRIANGLES);
+        assert_eq!(pieces.len(), 2);
+        assert_eq!(pieces[0].4, [0]);
+        assert_eq!(pieces[1].4, [1]);
+        assert!(pieces
+            .iter()
+            .all(|p| p.2.len() == p.0.len() && p.5.len() == p.0.len()));
+        assert!(pieces.iter().all(|p| p.3.len() / 3 <= ROBLOX_MAX_TRIANGLES));
+    }
+
+    #[test]
+    fn roblox_export_picks_glb_for_edited_meshes() {
+        let mut scene = Scene::starter();
+        assert!(rbxmx_keeps_shape(&scene));
+        scene
+            .ensure_editable(ObjectId(0))
+            .unwrap()
+            .extrude_faces(&[0], 3.0)
+            .expect("extrude");
+        assert!(!rbxmx_keeps_shape(&scene));
+        let json = glb_json(&export_roblox_glb_at(&scene, None));
+        assert_eq!(json["meshes"].as_array().unwrap().len(), 1);
     }
 
     #[test]

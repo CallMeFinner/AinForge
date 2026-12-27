@@ -37,7 +37,7 @@ use crate::animation::{BoneTrack, Interpolation, Keyframe, ObjectAnimation, Shap
 use crate::import::{
     ImportedAlphaMode, ImportedInterpolation, ImportedPath, ImportedScene, ImportedValues,
 };
-use crate::material::{Material, MaterialId};
+use crate::material::{Material, MaterialId, MAX_PROJECT_TEXTURE_BYTES};
 use crate::paint::VertexColors;
 use crate::rig::{Armature, ArmatureBinding, Bone, BoneId, ShapeKey, VertexGroup, MAX_BONES};
 use crate::scene::{ObjectId, ObjectKind, PrimitiveKind, Scene, SceneObject, Transform};
@@ -66,6 +66,59 @@ impl AppendReport {
             text.push_str(&format!(" — {}", self.warnings.join("; ")));
         }
         text
+    }
+}
+
+/// Decoded-texture budget across an append: seeded with the
+/// textures already in the scene (shared `Arc`s counted once,
+/// as in project validation), then each appended material's
+/// texture is admitted only while the total stays within the
+/// project cap. Past it the material appends without its
+/// texture and a warning says so, instead of the whole scene
+/// failing autosave later.
+struct TextureBudget {
+    kept_bytes: usize,
+    seen: HashSet<*const crate::material::TextureData>,
+}
+
+impl TextureBudget {
+    fn for_scene(scene: &Scene) -> Self {
+        let mut budget = Self {
+            kept_bytes: 0,
+            seen: HashSet::new(),
+        };
+        for material in scene.materials() {
+            if let Some(texture) = &material.texture {
+                if budget.seen.insert(Arc::as_ptr(texture)) {
+                    budget.kept_bytes += texture.rgba.len();
+                }
+            }
+        }
+        budget
+    }
+
+    fn admit(&mut self, material: &mut Material, report: &mut AppendReport) {
+        let Some(texture) = &material.texture else {
+            return;
+        };
+        if self.seen.contains(&Arc::as_ptr(texture)) {
+            return;
+        }
+        if self
+            .kept_bytes
+            .checked_add(texture.rgba.len())
+            .is_none_or(|total| total > MAX_PROJECT_TEXTURE_BYTES)
+        {
+            report.warnings.push(format!(
+                "material {:?} texture dropped: decoded textures would pass the {} MiB project budget (autosave cap)",
+                material.name,
+                MAX_PROJECT_TEXTURE_BYTES / (1024 * 1024)
+            ));
+            material.texture = None;
+        } else {
+            self.seen.insert(Arc::as_ptr(texture));
+            self.kept_bytes += texture.rgba.len();
+        }
     }
 }
 
@@ -106,11 +159,13 @@ impl Scene {
     /// scene's (warned when the source differed).
     pub fn append_scene(&mut self, other: Scene) -> AppendReport {
         let mut report = AppendReport::default();
+        let mut texture_budget = TextureBudget::for_scene(self);
         let mut material_map: HashMap<MaterialId, MaterialId> = HashMap::new();
         for material in other.materials() {
             let id = self.alloc_material_id();
             let mut copy = material.clone();
             copy.id = id;
+            texture_budget.admit(&mut copy, &mut report);
             material_map.insert(material.id, id);
             self.push_material(copy);
             report.materials += 1;
@@ -232,6 +287,7 @@ impl Scene {
             ..AppendReport::default()
         };
         // Materials first so slots can point at them.
+        let mut texture_budget = TextureBudget::for_scene(self);
         let mut material_ids: Vec<MaterialId> = Vec::new();
         for material in &imported.materials {
             let id = self.alloc_material_id();
@@ -264,6 +320,7 @@ impl Scene {
                     extra.join("/")
                 ));
             }
+            texture_budget.admit(&mut copy, &mut report);
             self.push_material(copy);
             material_ids.push(id);
             report.materials += 1;

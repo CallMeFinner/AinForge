@@ -1624,6 +1624,15 @@ impl Editor {
         self.commit_pending_edits();
         self.commit_shape_edit();
         let stem = file_stem(&self.project_name);
+        // RBXMX cannot hold mesh geometry: Roblox export falls
+        // back to a GLB for Studio's 3D Importer.
+        let roblox_glb = matches!(kind, ExportKind::Rbxmx)
+            && !forge_core::export::rbxmx_keeps_shape(&self.scene);
+        let stem = if roblox_glb {
+            format!("{stem}-roblox")
+        } else {
+            stem
+        };
         let (ext, mime, bytes) = match kind {
             ExportKind::Obj => (
                 "obj",
@@ -1635,6 +1644,11 @@ impl Editor {
                 "glb",
                 "model/gltf-binary",
                 forge_core::export::export_glb(&self.scene),
+            ),
+            ExportKind::Rbxmx if roblox_glb => (
+                "glb",
+                "model/gltf-binary",
+                forge_core::export::export_roblox_glb_at(&self.scene, Some(self.current_frame)),
             ),
             ExportKind::Rbxmx => (
                 "rbxmx",
@@ -1654,7 +1668,11 @@ impl Editor {
         match crate::downloads::save_export(&file_name, &bytes, mime) {
             Ok(location) => {
                 self.exported_names.push(file_name);
-                self.status = format!("Exported to {location}");
+                self.status = if roblox_glb {
+                    format!("Exported to {location}. In Roblox Studio use Import 3D")
+                } else {
+                    format!("Exported to {location}")
+                };
             }
             Err(error) => self.status = format!("Export failed: {error}"),
         }
@@ -7375,7 +7393,7 @@ fn file_menu(ui: &mut egui::Ui, editor: &mut Editor) {
         if menu_item(ui, "Export GLB") {
             editor.export(ExportKind::Glb);
         }
-        if menu_item(ui, "Export Roblox (.rbxmx)") {
+        if menu_item(ui, "Export for Roblox") {
             editor.export(ExportKind::Rbxmx);
         }
         ui.label(

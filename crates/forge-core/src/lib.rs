@@ -58,7 +58,10 @@ pub use curve::{
     MAX_CURVE_EXTRUDE, MAX_CURVE_POINTS, MAX_CURVE_RESOLUTION,
 };
 pub use edit_mesh::{EditError, EditMesh, MergeMode};
-pub use export::{export_glb, export_obj, export_obj_at, export_rbxmx, export_rbxmx_at};
+pub use export::{
+    export_glb, export_obj, export_obj_at, export_rbxmx, export_rbxmx_at, export_roblox_glb_at,
+    rbxmx_keeps_shape,
+};
 pub use font_ttf::{
     bundled_font_bytes, flatten_outline, signed_area, triangulate_polygons, FontError,
     GlyphOutline, OutlinePoint, TtfFont, BUNDLED_FONT_LICENSE, DEFAULT_CURVE_SEGMENTS,

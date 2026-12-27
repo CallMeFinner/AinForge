@@ -70,11 +70,12 @@ public class MainActivity extends NativeActivity {
 
     /**
      * Many phones keep an app at 60 Hz unless it asks for more.
-     * Picks the fastest mode up to the renderer's 90 FPS cap at
-     * the current resolution. On a 120 Hz phone that means the
-     * 90 Hz mode when one exists, so the 90 FPS pacing lands on
-     * even refreshes instead of alternating; with no mode near
-     * 90 the current mode stays.
+     * Picks the fastest mode up to the renderer's 144 FPS cap
+     * at the current resolution (90 Hz on the A3x test phone,
+     * 120/144 Hz where the panel offers it). A panel faster
+     * than the cap steps down to the fastest mode under it so
+     * pacing lands on even refreshes; if that would mean
+     * dropping under 90 Hz, the current mode stays.
      */
     private void preferHighRefreshRate() {
         Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
@@ -88,13 +89,13 @@ public class MainActivity extends NativeActivity {
         for (Display.Mode mode : display.getSupportedModes()) {
             if (mode.getPhysicalWidth() == current.getPhysicalWidth()
                     && mode.getPhysicalHeight() == current.getPhysicalHeight()
-                    && mode.getRefreshRate() < 91f
+                    && mode.getRefreshRate() < 145f
                     && (best == null || mode.getRefreshRate() > best.getRefreshRate())) {
                 best = mode;
             }
         }
         if (best == null
-                || (current.getRefreshRate() > 91f && best.getRefreshRate() < 89f)) {
+                || (current.getRefreshRate() > 145f && best.getRefreshRate() < 89f)) {
             return;
         }
         WindowManager.LayoutParams params = getWindow().getAttributes();

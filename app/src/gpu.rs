@@ -9,9 +9,9 @@
 //! times to refresh multiples — a 12-16 ms frame presents every
 //! other refresh, which is the ~45 FPS kaizen measured, never 60.
 //! Mailbox presents the newest finished frame at each refresh, so
-//! a 90 FPS frame rate actually displays as 90. It does not tear
+//! the frame rate actually displays at panel rate. It does not tear
 //! (that is Immediate); its cost is rendering frames that may be
-//! replaced before display, which the app's pacing caps (90 FPS
+//! replaced before display, which the app's pacing caps (144 FPS cap
 //! while active, 60 FPS idle) and
 //! the reduced viewport resolution keep in check. Where Mailbox
 //! is unavailable (some GLES drivers), Fifo is the honest

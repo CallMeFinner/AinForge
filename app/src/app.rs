@@ -43,12 +43,14 @@ const MIN_PINCH_DISTANCE_PX: f64 = 16.0;
 const INERTIA_RECENCY_MS: u128 = 80;
 /// Frame pacing caps. While the user is touching, the camera
 /// is gliding, or animation/import work is on screen, frames
-/// pace to 90 FPS, the test phone's panel rate. An idle editor
-/// stays at the old 60 FPS cap: the redraw loop is continuous,
-/// so 90 FPS idle would render half again as many frames for
-/// no visible gain and only heat the phone. Slightly under
-/// 1/90 and 1/60 to absorb sleep overshoot on Android.
-const ACTIVE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(10_900);
+/// pace to a 144 FPS cap; the panel is the real limit (the
+/// A3x test phone tops out at 90 Hz, so it paces to 90 there,
+/// and MainActivity asks Android for the fastest mode up to
+/// 144 Hz). An idle editor stays at the old 60 FPS cap: the
+/// redraw loop is continuous, so fast idle would render many
+/// more frames for no visible gain and only heat the phone.
+/// Slightly under 1/144 and 1/60 to absorb sleep overshoot.
+const ACTIVE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(6_800);
 const IDLE_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_micros(16_200);
 
 fn frame_interval(active: bool) -> std::time::Duration {
@@ -597,7 +599,7 @@ impl App {
     }
 
     fn render(&mut self) {
-        // Pace to 90 FPS while active, 60 FPS idle (see
+        // Pace to the 144 FPS cap while active, 60 idle (see
         // frame_interval). Sleeping here, at the top of the
         // redraw, keeps input handling between frames
         // responsive; the wait is at most one interval.
@@ -895,12 +897,13 @@ mod tests {
     use super::{frame_interval, is_clean_tap, ACTIVE_FRAME_INTERVAL, IDLE_FRAME_INTERVAL};
 
     #[test]
-    fn active_frames_pace_to_90_idle_stays_60() {
+    fn active_frames_pace_to_144_idle_stays_60() {
         assert_eq!(frame_interval(true), ACTIVE_FRAME_INTERVAL);
         assert_eq!(frame_interval(false), IDLE_FRAME_INTERVAL);
-        // 10.9 ms is just under the 90 Hz refresh (11.11 ms);
-        // 16.2 ms is just under 60 Hz (16.67 ms).
-        assert!(ACTIVE_FRAME_INTERVAL.as_micros() < 11_111);
+        // 6.8 ms is just under the 144 Hz refresh (6.94 ms);
+        // 16.2 ms is just under 60 Hz (16.67 ms). On the 90 Hz
+        // A3x the panel itself caps active frames at 90.
+        assert!(ACTIVE_FRAME_INTERVAL.as_micros() < 6_944);
         assert!(IDLE_FRAME_INTERVAL.as_micros() < 16_667);
     }
 

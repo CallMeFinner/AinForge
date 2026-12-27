@@ -54,7 +54,9 @@ use glam::{Mat4, Quat, Vec3};
 use serde_json::Value;
 
 use crate::edit_mesh::EditMesh;
-use crate::material::{Material, MaterialId, TextureData, MAX_TEXTURE_BYTES};
+use crate::material::{
+    Material, MaterialId, TextureData, MAX_PROJECT_TEXTURE_BYTES, MAX_TEXTURE_BYTES,
+};
 use crate::mesh::MeshData;
 use crate::rig::{MAX_BONES, MAX_SHAPE_KEYS};
 use crate::scene::{Transform, MAX_MATERIAL_SLOTS};
@@ -887,6 +889,9 @@ struct GlbParser<'a> {
     /// Decoded image cache: image index -> texture or skip.
     image_cache: HashMap<usize, Option<Arc<TextureData>>>,
     texture_bytes_decoded: usize,
+    /// Decoded RGBA bytes kept so far; capped at the project
+    /// texture budget so an import cannot poison autosave.
+    texture_rgba_kept: usize,
     total_vertices: usize,
     total_indices: usize,
     total_primitives: usize,
@@ -1075,6 +1080,7 @@ impl<'a> GlbParser<'a> {
             accessors,
             image_cache: HashMap::new(),
             texture_bytes_decoded: 0,
+            texture_rgba_kept: 0,
             total_vertices: 0,
             total_indices: 0,
             total_primitives: 0,
@@ -1375,7 +1381,20 @@ impl GlbParser<'_> {
                 } else {
                     self.texture_bytes_decoded += bytes.len();
                     match TextureData::import(&bytes) {
+                        Ok(texture)
+                            if self
+                                .texture_rgba_kept
+                                .checked_add(texture.rgba.len())
+                                .is_none_or(|total| total > MAX_PROJECT_TEXTURE_BYTES) =>
+                        {
+                            self.warnings.warn(format!(
+                                "texture {name:?} was skipped: decoded textures would pass the {} MiB project budget (autosave cap)",
+                                MAX_PROJECT_TEXTURE_BYTES / (1024 * 1024)
+                            ));
+                            None
+                        }
                         Ok(texture) => {
+                            self.texture_rgba_kept += texture.rgba.len();
                             if bytes.len() > MAX_TEXTURE_BYTES
                                 || texture.encoded.len() != bytes.len()
                             {
