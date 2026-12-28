@@ -16,10 +16,12 @@ mod header;
 mod import_ui;
 mod left;
 mod node_editor;
+mod overlay;
 mod phase6_ui;
 mod phase7_ui;
 mod ribbon;
 mod rig_ui;
+mod studio_timeline;
 mod timeline;
 
 use import_ui::import_panel;
@@ -705,6 +707,10 @@ pub struct Editor {
     /// Screen rects of floating panels from last frame, so the app
     /// never starts a viewport gesture on top of them.
     floating_rects: Vec<Rect>,
+    /// The studio overlay chips (with the clickable view cube)
+    /// are showing this frame, so the plain axis viewcube stays
+    /// off instead of doubling it.
+    studio_overlay: bool,
     // -- cloud (Phase 1B) ------------------------------------------
     /// Background network service; results arrive via
     /// `poll_cloud` once per frame. Idle while signed out.
@@ -926,6 +932,7 @@ impl Editor {
             confirm: None,
             exported_names: Vec::new(),
             floating_rects: Vec::new(),
+            studio_overlay: false,
             cloud: CloudService::new(),
             session: None,
             show_account: false,
@@ -7272,22 +7279,24 @@ fn apply_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Dark, style);
 }
 
-/// Studio header/left column only on genuinely larger screens.
-/// `logical_size` is the surface in density-independent points
-/// (physical px / native scale), NOT the egui content rect: the
-/// layout is zoom-fitted to a fixed 1604x720 design space, so
-/// content-rect breakpoints would show the studio chrome on a
-/// phone too and squeeze the viewport. A landscape phone is
-/// roughly 800x360 logical points; tablets/desktops clear 600
-/// points of height.
+/// Studio header/left column, on landscape phones too: the
+/// header replaces the old toolbar and the overlay chips take
+/// over its Solid/Wire/FPS readouts. `logical_size` is the
+/// surface in density-independent points (physical px / native
+/// scale), NOT the egui content rect: the layout is zoom-fitted
+/// to a fixed 1604x720 design space, so a content-rect
+/// breakpoint could not tell a phone from a tablet. A landscape
+/// phone is roughly 800x360 logical points and gets the full
+/// studio layout; only genuinely small surfaces keep the old
+/// toolbar.
 fn studio_chrome(logical_size: egui::Vec2) -> bool {
-    logical_size.y >= 600.0
+    logical_size.y >= 300.0
 }
 
 /// The left scene column additionally needs real width, or it
-/// steals 190 design points from an already narrow viewport.
+/// steals 236 design points from an already narrow viewport.
 fn studio_left_column(logical_size: egui::Vec2) -> bool {
-    studio_chrome(logical_size) && logical_size.x >= 1100.0
+    studio_chrome(logical_size) && logical_size.x >= 700.0
 }
 
 /// Object mode tools live in the ribbon; other modes keep
@@ -7314,13 +7323,23 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32, logical_size: eg
     editor.poll_import_job(ctx);
     editor.ensure_avatar();
     editor.floating_rects.clear();
+    editor.studio_overlay = studio_chrome(logical_size);
     ctx.root_ui(|ui| {
         if studio_chrome(logical_size) {
             header::show(ui, editor);
         }
         menu_bar(ui, editor);
-        toolbar(ui, editor, fps);
-        ribbon::show(ui, editor, !studio_chrome(logical_size));
+        // The studio header replaces the old toolbar.
+        if !studio_chrome(logical_size) {
+            toolbar(ui, editor, fps);
+        }
+        ribbon::show(ui, editor);
+        // Compact studio timeline at the very bottom in Object
+        // mode; the full timeline replaces it when open, so the
+        // transport never shows twice.
+        if studio_chrome(logical_size) && editor.mode == Mode::Object && !editor.timeline_open() {
+            studio_timeline::show(ui, editor);
+        }
         // With the timeline open the sidebar takes its full
         // height first, so outliner and properties stay usable.
         if editor.timeline_open() {
@@ -7337,6 +7356,9 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32, logical_size: eg
         }
         viewport(ui, editor);
     });
+    if studio_chrome(logical_size) {
+        overlay::show(ctx, editor, fps);
+    }
     // Floating panels after the layout, back to front.
     redo_panel(ctx, editor);
     op_redo_panel(ctx, editor);
@@ -11218,7 +11240,9 @@ fn viewport(ui: &mut egui::Ui, editor: &mut Editor) {
             draw_gizmo(ui, editor);
             draw_sculpt_cursor(ui, editor);
             draw_paint_cursor(ui, editor);
-            draw_viewcube(ui, editor);
+            if !editor.studio_overlay {
+                draw_viewcube(ui, editor);
+            }
             reopen_tabs(ui, editor);
         });
 }
@@ -12345,6 +12369,8 @@ enum Icon {
     Import,
     Export,
     Camera,
+    Text,
+    Curve,
 }
 
 /// Icons are drawn, not font glyphs: the default egui font has no
@@ -12468,6 +12494,22 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
             );
             painter.circle_stroke(center + vec2(0.0, 2.0), 4.5, stroke);
             painter.circle_filled(center + vec2(0.0, 2.0), 1.8, color);
+        }
+        Icon::Text => {
+            painter.line_segment(
+                [center + vec2(-8.0, -9.0), center + vec2(8.0, -9.0)],
+                stroke,
+            );
+            painter.line_segment([center + vec2(0.0, -9.0), center + vec2(0.0, 9.0)], stroke);
+        }
+        Icon::Curve => {
+            let points = (0..=16)
+                .map(|i| {
+                    let t = i as f32 / 16.0;
+                    center + vec2(t * 22.0 - 11.0, (t * std::f32::consts::TAU).sin() * 7.0)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, stroke));
         }
         Icon::Duplicate => {
             for offset in [vec2(-3.0, -3.0), vec2(3.0, 3.0)] {
@@ -12852,21 +12894,23 @@ mod tests {
 
     #[test]
     fn studio_chrome_hidden_on_phone_shown_on_larger_screens() {
-        // Landscape phone logical points: no header, no left
-        // column, compact ribbon. The design-space content
-        // rect (1604x720) must not decide this.
-        let phone = vec2(800.0, 360.0);
-        assert!(!studio_chrome(phone));
-        assert!(!studio_left_column(phone));
-        // Wide-but-short phone still gets no studio chrome.
-        assert!(!studio_left_column(vec2(915.0, 412.0)));
-        // Tablet / desktop logical points: full studio chrome.
-        let tablet = vec2(1280.0, 800.0);
-        assert!(studio_chrome(tablet));
-        assert!(studio_left_column(tablet));
-        // Tall but narrow: header yes, left column no.
-        assert!(studio_chrome(vec2(900.0, 700.0)));
-        assert!(!studio_left_column(vec2(900.0, 700.0)));
+        // Landscape phones get the studio layout too, left
+        // column included. The design-space content rect
+        // (1604x720) must not decide this.
+        assert!(studio_chrome(vec2(800.0, 360.0)));
+        assert!(studio_left_column(vec2(800.0, 360.0)));
+        assert!(studio_chrome(vec2(915.0, 412.0)));
+        assert!(studio_left_column(vec2(915.0, 412.0)));
+        // Genuinely small surface: old toolbar, no studio chrome.
+        assert!(!studio_chrome(vec2(500.0, 280.0)));
+        assert!(!studio_left_column(vec2(500.0, 280.0)));
+        // Tall enough for the header but too narrow for the
+        // left column.
+        assert!(studio_chrome(vec2(600.0, 360.0)));
+        assert!(!studio_left_column(vec2(600.0, 360.0)));
+        // Tablet / desktop: full studio chrome.
+        assert!(studio_chrome(vec2(1280.0, 800.0)));
+        assert!(studio_left_column(vec2(1280.0, 800.0)));
     }
 
     #[test]

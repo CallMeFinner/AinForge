@@ -3,29 +3,27 @@
 use super::*;
 use forge_core::PrimitiveKind as P;
 
-const GROUPS: [(&str, &[&str]); 5] = [
-    ("CREATE", &["Cube", "Sphere", "Plane"]),
+const GROUPS: [(&str, &[&str]); 6] = [
+    ("CREATE", &["Cube", "Sphere", "Plane", "Text", "Curve"]),
     (
         "TRANSFORM",
         &["Select", "Move", "Rotate", "Scale", "Orbit", "Pan"],
     ),
     ("MESH", &["Extrude", "Inset", "Bevel", "Loop Cut", "Mirror"]),
-    (
-        "SCULPT / RIG",
-        &[
-            "Draw", "Smooth", "Inflate", "Paint", "Bones", "Keyframe", "Camera",
-        ],
-    ),
+    ("SCULPT / PAINT", &["Draw", "Smooth", "Inflate", "Paint"]),
+    ("RIG / ANIM", &["Bones", "Keyframe", "Camera"]),
+    // No Render here: it lives on the studio header, or the
+    // toolbar on screens too small for the header.
     ("OUTPUT", &["Import", "Export", "Gallery"]),
 ];
 
-pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor, compact: bool) {
+pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
     egui::Panel::top("ainforge_ribbon")
         // 60-point tiles (icon over label needs the height or the
-        // label overlaps the glyph) plus clearance for the floating
-        // scrollbar; non-compact adds the group title row. Taller
-        // panels only steal viewport height on a phone.
-        .exact_size(if compact { 68.0 } else { 84.0 })
+        // label overlaps the glyph), the 14-point group title,
+        // and clearance for the floating scrollbar. Taller only
+        // steals viewport height on a phone.
+        .exact_size(84.0)
         .resizable(false)
         .frame(Frame::new().fill(PANEL))
         .show(ui, |ui| {
@@ -33,17 +31,22 @@ pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor, compact: bool) {
                 ui.horizontal_top(|ui| {
                     for (title, items) in GROUPS {
                         ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
-                            ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(2.0, 1.0);
+                            let row = ui.horizontal(|ui| {
                                 for name in items {
                                     button(ui, editor, name);
                                 }
                             });
-                            if !compact {
-                                ui.label(
-                                    egui::RichText::new(title).size(10.0).strong().color(MUTED),
-                                );
-                            }
+                            let width = row.response.rect.width();
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(width, 14.0), Sense::hover());
+                            ui.painter().text(
+                                rect.center(),
+                                Align2::CENTER_CENTER,
+                                title,
+                                FontId::proportional(10.0),
+                                MUTED,
+                            );
                         });
                         ui.separator();
                     }
@@ -88,6 +91,8 @@ fn button(ui: &mut egui::Ui, editor: &mut Editor, name: &str) {
         "Cube" => Icon::Cube,
         "Sphere" => Icon::Sphere,
         "Plane" => Icon::Plane,
+        "Text" => Icon::Text,
+        "Curve" => Icon::Curve,
         _ => Icon::Add,
     };
     if !tile(ui, vec2(62.0, 60.0), name, glyph, active).clicked() {
@@ -132,6 +137,8 @@ fn button(ui: &mut egui::Ui, editor: &mut Editor, name: &str) {
         "Cube" => editor.add_primitive(P::Cube),
         "Sphere" => editor.add_primitive(P::Sphere),
         "Plane" => editor.add_primitive(P::Plane),
+        "Text" => editor.add_text_action(),
+        "Curve" => editor.add_curve_action(forge_core::CurvePreset::Curve),
         "Draw" | "Smooth" | "Inflate" => {
             editor.set_mode(Mode::Sculpt);
             editor.sculpt_brush = match name {

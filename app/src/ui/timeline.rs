@@ -34,7 +34,7 @@ pub(super) struct TimelineState {
 }
 
 impl Editor {
-    fn go_to_frame(&mut self, frame: i32) {
+    pub(super) fn go_to_frame(&mut self, frame: i32) {
         let animation = &self.scene.animation;
         self.playing = false;
         self.posed_unkeyed = None;
@@ -42,7 +42,7 @@ impl Editor {
     }
 
     /// Previous (`forward == false`) or next key of the row.
-    fn jump_key(&mut self, forward: bool) {
+    pub(super) fn jump_key(&mut self, forward: bool) {
         let Some(id) = self.scene.selected else {
             return;
         };
@@ -455,9 +455,9 @@ fn sheet(ui: &mut egui::Ui, editor: &mut Editor) {
                     c + vec2(-r, 0.0),
                 ],
                 if selected && shown_at == now {
-                    ORANGE
-                } else {
                     TEXT
+                } else {
+                    ORANGE
                 },
                 Stroke::new(1.0, BG),
             ));
@@ -466,7 +466,7 @@ fn sheet(ui: &mut egui::Ui, editor: &mut Editor) {
     painter.vline(
         x_of(editor.current_frame),
         rect.y_range(),
-        Stroke::new(2.0, ORANGE),
+        Stroke::new(2.0, AXIS_COLORS[0]),
     );
     if id.is_some_and(|id| {
         editor
