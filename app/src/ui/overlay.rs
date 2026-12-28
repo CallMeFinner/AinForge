@@ -1,11 +1,11 @@
 //! Floating viewport chips from the studio mockup. The name,
 //! mode, and FPS chips are read-only labels, not buttons; the
-//! actions are Environment (opens the left scene column),
-//! Solid/Wire (the toolbar that held them is replaced by the
-//! studio header), and Reset View in Edit/Rig or while the
-//! timeline is open (the bottom strip carries it in Object,
-//! Sculpt, and Paint). Render stays
-//! on the header, so it is not repeated here. The top-right
+//! actions are Solid/Wire (the toolbar that held them is
+//! replaced by the studio header), the vertical Environment
+//! tab when that dock is closed, and Reset View in Edit/Rig
+//! or while the timeline is open (the bottom strip carries
+//! it in Object, Sculpt, and Paint). Render stays on the
+//! header, so it is not repeated here. The top-right
 //! view cube is clickable: tap a face to look straight at it.
 use super::*;
 use glam::Vec3;
@@ -31,21 +31,27 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
         "name",
         view.left_top(),
         Align2::LEFT_TOP,
-        |ui, editor| {
-            if editor.scene_column {
-                let on = editor.environment_open;
-                let text = egui::RichText::new("Environment").color(if on { BG } else { TEXT });
-                let button = egui::Button::new(text)
-                    .fill(if on { ORANGE } else { PANEL })
-                    .min_size(vec2(110.0, 48.0));
-                if ui.add(button).clicked() {
-                    editor.environment_open = !on;
-                }
-            }
+        |ui, _| {
             info_chip(ui, egui::RichText::new(name).strong().color(ORANGE));
             info_chip(ui, egui::RichText::new(mode).color(TEXT));
         },
     );
+    if editor.scene_column && !editor.environment_open {
+        // Mirrors the Outliner tab on the left edge, stepping
+        // past the tool rail's ">" tab when that is showing.
+        // Only Edit/Rig have that tab; Object, Sculpt, and
+        // Paint carry their tools in the ribbon.
+        let rail_tab = matches!(editor.mode, Mode::Edit | Mode::Rig) && !editor.show_tools;
+        let x = view.left() + if rail_tab { 36.0 } else { 0.0 };
+        chips(
+            ctx,
+            editor,
+            "environment",
+            pos2(x, editor.viewport_rect.center().y),
+            Align2::LEFT_CENTER,
+            environment_tab,
+        );
+    }
     chips(
         ctx,
         editor,
@@ -106,6 +112,28 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
                 }
             },
         );
+    }
+}
+
+/// Vertical tab that reopens the Environment dock, styled
+/// like the Outliner tab with its label reading bottom-to-top.
+fn environment_tab(ui: &mut egui::Ui, editor: &mut Editor) {
+    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 120.0), Sense::click());
+    card(ui, rect, &response, true, false);
+    let galley = ui.painter().layout_no_wrap(
+        "Environment".to_string(),
+        FontId::proportional(15.0),
+        ORANGE,
+    );
+    // Offset the rotation pivot so the label stays centred.
+    let size = galley.size();
+    let pivot = rect.center() + vec2(-size.y / 2.0, size.x / 2.0);
+    ui.painter().add(egui::Shape::Text(
+        egui::epaint::TextShape::new(pivot, galley, ORANGE)
+            .with_angle(-std::f32::consts::FRAC_PI_2),
+    ));
+    if response.clicked() {
+        editor.environment_open = true;
     }
 }
 

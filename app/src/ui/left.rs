@@ -1,5 +1,7 @@
-//! Left Environment panel: object tools and the scene tree.
-//! Opened and closed by the Environment button over the view.
+//! Left Environment dock: object tools and the scene tree.
+//! Title bar with an X to hide it, resizable; a vertical tab
+//! on the view brings it back. Rows keep the 48-point touch
+//! height every other control uses.
 use super::*;
 
 pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
@@ -8,16 +10,45 @@ pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
     }
     // Caller gates this on the real logical screen size; the
     // egui content rect is design-space on every device.
-    egui::Panel::left("ainforge_scene_left")
-        .exact_size(236.0)
-        .resizable(false)
-        .frame(Frame::new().fill(PANEL).inner_margin(8.0))
+    let shown = egui::Panel::left("ainforge_scene_left")
+        .default_size(236.0)
+        .size_range(220.0..=360.0)
+        .resizable(true)
+        .frame(Frame::new().fill(PANEL))
         .show(ui, |ui| {
-            heading(ui, "ENVIRONMENT");
-            object_tools(ui, editor);
-            ui.separator();
-            scene_tree(ui, editor);
+            title_bar(ui, editor);
+            Frame::new().inner_margin(8.0).show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                object_tools(ui, editor);
+                ui.separator();
+                scene_tree(ui, editor);
+            });
         });
+    // Dragging the resize edge must not orbit the view.
+    let edge = shown.response.rect;
+    editor.floating_rects.push(Rect::from_x_y_ranges(
+        edge.right()..=edge.right() + RESIZE_GRAB,
+        edge.y_range(),
+    ));
+}
+
+/// Title bar matching the Outliner dock head, with its X.
+fn title_bar(ui: &mut egui::Ui, editor: &mut Editor) {
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::hover());
+    ui.painter().rect_filled(bar, 0.0, BG);
+    ui.painter()
+        .hline(bar.x_range(), bar.bottom(), Stroke::new(1.0, LINE));
+    ui.painter().text(
+        pos2(bar.left() + 10.0, bar.center().y),
+        Align2::LEFT_CENTER,
+        "ENVIRONMENT",
+        FontId::proportional(12.5),
+        MUTED,
+    );
+    let close = Rect::from_min_size(pos2(bar.right() - 48.0, bar.top()), vec2(48.0, 48.0));
+    if close_button(ui, close, "ainforge_close_environment") {
+        editor.environment_open = false;
+    }
 }
 
 /// Add, Duplicate and Delete for the scene tree below.
@@ -26,7 +57,9 @@ fn object_tools(ui: &mut egui::Ui, editor: &mut Editor) {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.spacing_mut().button_padding.x = 2.0;
         let usable = editor.scene.selected.is_some();
-        let size = vec2(70.0, 48.0);
+        // Stretch with the dock as it is dragged wider.
+        let width = ((ui.available_width() - 8.0) / 3.0).floor();
+        let size = vec2(width, 48.0);
         let text = |s: &str| egui::RichText::new(s.to_owned()).size(13.0).strong();
         let add = egui::Button::new(text("Add").color(BG)).fill(ORANGE);
         if ui.add(add.min_size(size)).clicked() {
@@ -41,10 +74,6 @@ fn object_tools(ui: &mut egui::Ui, editor: &mut Editor) {
             editor.delete_selected();
         }
     });
-}
-
-fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(12.0).strong().color(MUTED));
 }
 
 /// One visible tree row.
@@ -198,7 +227,7 @@ fn tree_row(ui: &mut egui::Ui, editor: &mut Editor, row: &Row, folded: &mut BTre
     );
     // Truncate to the space actually left, so deep rows do not
     // hard-clip mid-glyph against the eye.
-    let name_chars = ((text_clip.width() / 7.0) as usize).clamp(4, 22);
+    let name_chars = ((text_clip.width() / 7.0) as usize).clamp(4, 40);
     ui.painter().with_clip_rect(text_clip).text(
         pos2(fold_rect.right(), rect.center().y),
         Align2::LEFT_CENTER,
