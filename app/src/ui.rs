@@ -710,9 +710,13 @@ pub struct Editor {
     /// are showing this frame, so the plain axis viewcube stays
     /// off instead of doubling it.
     studio_overlay: bool,
-    /// The left scene column is showing this frame, so the
-    /// bottom strip leaves Add/Duplicate/Delete to it.
+    /// The surface is wide enough for the left Environment
+    /// column this frame.
     scene_column: bool,
+    /// The Environment column is open. Closed by default so
+    /// the viewport keeps the width; while it is closed the
+    /// bottom strip carries Add/Duplicate/Delete instead.
+    environment_open: bool,
     /// Folded parents in the left scene tree. Cleared when the
     /// scene is replaced, so ids from the old project cannot
     /// fold unrelated parents in the new one.
@@ -873,7 +877,7 @@ impl Editor {
             mode: Mode::Object,
             shading: Shading::Solid,
             quality: Quality::platform_default(),
-            panel: Some(RightPanel::Props),
+            panel: None,
             viewport_rect: Rect::NOTHING,
             show_tools: true,
             history: History::new(),
@@ -940,6 +944,7 @@ impl Editor {
             floating_rects: Vec::new(),
             studio_overlay: false,
             scene_column: false,
+            environment_open: false,
             scene_folded: BTreeSet::new(),
             cloud: CloudService::new(),
             session: None,
@@ -7982,9 +7987,11 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     );
                     return;
                 }
-                // With the scene column showing, these live at
-                // the top of that panel instead.
-                if !editor.scene_column {
+                // With the Environment column open, these live
+                // at the top of that panel instead. Closed (the
+                // default) or too narrow for the column, they
+                // stay here so they are always reachable.
+                if !(editor.scene_column && editor.environment_open) {
                     if primary_action(ui, Icon::Add, "Add", 104.0).clicked() {
                         editor.show_add = !editor.show_add;
                     }
@@ -8295,8 +8302,11 @@ fn rail_tile_row(ui: &mut egui::Ui, label: &str, icon: Icon, active: bool) -> eg
     .inner
 }
 
-/// Docked sidebar: the outliner stays on top, the properties
-/// tabs sit under it, like a desktop 3D editor.
+/// Docked sidebar: closed by default so the viewport keeps
+/// the width. On studio screens the scene tree lives in the
+/// Environment column, so the dock is just the panel tabs;
+/// on surfaces too narrow for that column the outliner tree
+/// stays on top of the dock or there would be no tree at all.
 fn dock(ui: &mut egui::Ui, editor: &mut Editor) {
     if editor.panel.is_none() {
         return;
@@ -8310,20 +8320,39 @@ fn dock(ui: &mut egui::Ui, editor: &mut Editor) {
             let rect = ui.max_rect();
             ui.painter()
                 .vline(rect.left(), rect.y_range(), Stroke::new(1.0, LINE));
-            let outliner_h = (rect.height() * 0.45).clamp(140.0, 260.0);
-            egui::Panel::top("ainforge_outliner")
-                .exact_size(outliner_h)
-                .resizable(false)
-                .frame(Frame::new().fill(BG))
-                .show(ui, |ui| {
-                    let corner = ui.max_rect().right_top();
-                    tree_panel(ui, editor);
-                    // Drawn last so it stays above the outliner.
-                    let close = Rect::from_min_size(corner + vec2(-48.0, 6.0), vec2(40.0, 36.0));
-                    if close_button(ui, close, "ainforge_close_sidebar") {
-                        editor.set_panel(None);
-                    }
-                });
+            if editor.scene_column {
+                egui::Panel::top("ainforge_dock_head")
+                    .exact_size(48.0)
+                    .resizable(false)
+                    .frame(Frame::new().fill(BG).inner_margin(PANEL_PAD))
+                    .show(ui, |ui| {
+                        panel_title(ui, "Panels");
+                        let close = Rect::from_min_size(
+                            pos2(rect.right() - 48.0, rect.top()),
+                            vec2(48.0, 48.0),
+                        );
+                        if close_button(ui, close, "ainforge_close_sidebar") {
+                            editor.set_panel(None);
+                        }
+                    });
+            } else {
+                let outliner_h = (rect.height() * 0.45).clamp(140.0, 260.0);
+                egui::Panel::top("ainforge_outliner")
+                    .exact_size(outliner_h)
+                    .resizable(false)
+                    .frame(Frame::new().fill(BG))
+                    .show(ui, |ui| {
+                        tree_panel(ui, editor);
+                        // Drawn last so it stays above the outliner.
+                        let close = Rect::from_min_size(
+                            pos2(rect.right() - 48.0, rect.top()),
+                            vec2(48.0, 48.0),
+                        );
+                        if close_button(ui, close, "ainforge_close_sidebar") {
+                            editor.set_panel(None);
+                        }
+                    });
+            }
             egui::Panel::top("ainforge_tabs")
                 .exact_size(124.0)
                 .resizable(false)
@@ -8408,16 +8437,37 @@ fn reopen_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
     {
         editor.show_tools = true;
     }
-    if editor.panel.is_none()
-        && tab(
-            ui,
-            editor,
-            view.right() - size.x - 4.0,
-            "<",
-            "ainforge_open_sidebar",
-        )
-    {
-        editor.set_panel(Some(RightPanel::Props));
+    if editor.panel.is_none() {
+        let size = vec2(104.0, 48.0);
+        // Mid-right edge, clear of the view cube above and the
+        // Reset View chip below. The label names what actually
+        // opens: on studio screens the tree is in Environment
+        // and this opens Properties; on narrow surfaces the
+        // dock still carries the outliner tree on top.
+        let label = if editor.scene_column {
+            "Properties"
+        } else {
+            "Outliner"
+        };
+        let min = pos2(view.right() - size.x - 8.0, view.center().y - size.y / 2.0);
+        let rect = Rect::from_min_size(min, size);
+        let response = ui.interact(
+            rect,
+            egui::Id::unique("ainforge_open_sidebar"),
+            Sense::click(),
+        );
+        card(ui, rect, &response, true, false);
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(15.0),
+            ORANGE,
+        );
+        editor.floating_rects.push(rect);
+        if response.clicked() {
+            editor.set_panel(Some(RightPanel::Props));
+        }
     }
 }
 
@@ -13771,10 +13821,10 @@ mod tests {
             pressed,
             modifiers: Default::default(),
         };
-        // Track geometry at 1540x720, left of the docked sidebar:
-        // frames 1..60 span x 104..1208 and the Location row is
+        // Track geometry at 1540x720, with the sidebar closed:
+        // frames 1..60 span x 104..1528 and the Location row is
         // centred near y 619.
-        let x = |frame: i32| 104.0 + (frame - 1) as f32 * (1104.0 / 59.0);
+        let x = |frame: i32| 104.0 + (frame - 1) as f32 * (1424.0 / 59.0);
         let (from, to) = (pos2(x(20), 619.0), pos2(x(30), 619.0));
         run(&mut editor, vec![]);
         run(&mut editor, vec![egui::Event::PointerMoved(from)]);

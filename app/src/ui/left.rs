@@ -1,18 +1,11 @@
-//! Left studio column: object tools, folded quick-add assets,
-//! and the scene tree.
+//! Left Environment panel: object tools and the scene tree.
+//! Opened and closed by the Environment button over the view.
 use super::*;
-use forge_core::PrimitiveKind as P;
-
-const ASSETS: [(&str, P); 6] = [
-    ("Cube", P::Cube),
-    ("Sphere", P::Sphere),
-    ("Cylinder", P::Cylinder),
-    ("Cone", P::Cone),
-    ("Plane", P::Plane),
-    ("Torus", P::Torus),
-];
 
 pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
+    if !editor.environment_open {
+        return;
+    }
     // Caller gates this on the real logical screen size; the
     // egui content rect is design-space on every device.
     egui::Panel::left("ainforge_scene_left")
@@ -20,9 +13,8 @@ pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
         .resizable(false)
         .frame(Frame::new().fill(PANEL).inner_margin(8.0))
         .show(ui, |ui| {
-            heading(ui, "SCENE");
+            heading(ui, "ENVIRONMENT");
             object_tools(ui, editor);
-            egui::CollapsingHeader::new("Assets").show(ui, |ui| assets(ui, editor));
             ui.separator();
             scene_tree(ui, editor);
         });
@@ -47,28 +39,6 @@ fn object_tools(ui: &mut egui::Ui, editor: &mut Editor) {
         let delete = egui::Button::new(text("Delete")).min_size(size);
         if ui.add_enabled(usable, delete).clicked() {
             editor.delete_selected();
-        }
-    });
-}
-
-fn assets(ui: &mut egui::Ui, editor: &mut Editor) {
-    let library = egui::Button::new("Library").min_size(vec2(216.0, 48.0));
-    if ui.add(library).clicked() {
-        editor.set_panel(Some(RightPanel::Assets));
-    }
-    egui::Grid::new("ainforge_quick_assets").show(ui, |ui| {
-        for (index, (name, kind)) in ASSETS.into_iter().enumerate() {
-            let button = egui::Button::new(name)
-                .fill(BG)
-                .stroke(egui::Stroke::new(1.0, LINE))
-                .corner_radius(10.0)
-                .min_size(vec2(104.0, 48.0));
-            if ui.add(button).clicked() {
-                editor.add_primitive(kind);
-            }
-            if index % 2 == 1 {
-                ui.end_row();
-            }
         }
     });
 }
@@ -197,6 +167,13 @@ fn tree_row(ui: &mut egui::Ui, editor: &mut Editor, row: &Row, folded: &mut BTre
         ui.painter()
             .vline(line_x, rect.y_range(), Stroke::new(1.0, LINE));
     }
+    // Elbow from the parent's guide line, like a file tree.
+    if (1..=5).contains(&row.depth) {
+        let from = rect.left() + (row.depth - 1) as f32 * 16.0 + 24.0;
+        let to = if row.has_children { x + 16.0 } else { x + 40.0 };
+        ui.painter()
+            .hline(from..=to, rect.center().y, Stroke::new(1.0, LINE));
+    }
     if row.has_children {
         let c = fold_rect.center();
         let points = if row.open {
@@ -252,6 +229,7 @@ fn tree_row(ui: &mut egui::Ui, editor: &mut Editor, row: &Row, folded: &mut BTre
 #[cfg(test)]
 mod tests {
     use super::*;
+    use forge_core::PrimitiveKind;
 
     fn ids(rows: &[Row]) -> Vec<(ObjectId, usize)> {
         rows.iter().map(|r| (r.id, r.depth)).collect()

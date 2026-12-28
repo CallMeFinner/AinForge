@@ -274,6 +274,38 @@ impl Scene {
         report
     }
 
+    /// Keep one import together in the tree: when `ids` has
+    /// several top-level objects, parent them under a new Empty
+    /// called `name` and return it. A single root is already a
+    /// tree, so nothing is added.
+    pub fn group_roots(&mut self, ids: &[ObjectId], name: &str) -> Option<ObjectId> {
+        let mut roots: Vec<ObjectId> = Vec::new();
+        for &id in ids {
+            if !roots.contains(&id) && self.get(id).is_some_and(|o| o.parent.is_none()) {
+                roots.push(id);
+            }
+        }
+        if roots.len() < 2 {
+            return None;
+        }
+        let group = self.alloc_object_id();
+        let name = if name.trim().is_empty() {
+            "Imported model"
+        } else {
+            name
+        };
+        self.push_object(blank_object(
+            group,
+            name.to_string(),
+            ObjectKind::Empty,
+            Transform::default(),
+        ));
+        for root in roots {
+            self.set_parent(root, Some(group));
+        }
+        Some(group)
+    }
+
     /// Append a parsed GLB/OBJ. See module docs for the
     /// mapping and its honest limits. Errors only when there
     /// is nothing to append; partial data appends with
@@ -1319,5 +1351,22 @@ mod tests {
             root_pose.length() + tip_pose.length() > 1.0,
             "{root_pose} {tip_pose}"
         );
+    }
+
+    #[test]
+    fn several_roots_share_one_parent_and_one_root_is_left_alone() {
+        let mut scene = Scene::starter();
+        let a = scene.add_primitive(PrimitiveKind::Cube);
+        let b = scene.add_primitive(PrimitiveKind::Cone);
+        scene.get_mut(a).unwrap().transform.location = Vec3::new(1.0, 2.0, 3.0);
+        let world_before = scene.world_matrix(a);
+        // One root (even listed twice) is already a tree.
+        assert!(scene.group_roots(&[a, a], "one").is_none());
+        let group = scene.group_roots(&[a, b], "model").expect("group");
+        assert_eq!(scene.get(a).and_then(|o| o.parent), Some(group));
+        assert_eq!(scene.get(b).and_then(|o| o.parent), Some(group));
+        assert_eq!(scene.get(group).map(|o| o.name.as_str()), Some("model"));
+        // The identity group must not move the parts.
+        assert_eq!(scene.world_matrix(a), world_before);
     }
 }

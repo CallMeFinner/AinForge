@@ -1,8 +1,9 @@
 //! Floating viewport chips from the studio mockup. The name,
 //! mode, and FPS chips are read-only labels, not buttons; the
-//! only actions are Solid/Wire (the toolbar that held them is
-//! replaced by the studio header) and Reset View outside
-//! Object mode (the bottom strip carries it there). Render stays
+//! actions are Environment (opens the left scene column),
+//! Solid/Wire (the toolbar that held them is replaced by the
+//! studio header), and Reset View outside Object mode (the
+//! bottom strip carries it there). Render stays
 //! on the header, so it is not repeated here. The top-right
 //! view cube is clickable: tap a face to look straight at it.
 use super::*;
@@ -29,7 +30,17 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
         "name",
         view.left_top(),
         Align2::LEFT_TOP,
-        |ui, _| {
+        |ui, editor| {
+            if editor.scene_column {
+                let on = editor.environment_open;
+                let text = egui::RichText::new("Environment").color(if on { BG } else { TEXT });
+                let button = egui::Button::new(text)
+                    .fill(if on { ORANGE } else { PANEL })
+                    .min_size(vec2(110.0, 48.0));
+                if ui.add(button).clicked() {
+                    editor.environment_open = !on;
+                }
+            }
             info_chip(ui, egui::RichText::new(name).strong().color(ORANGE));
             info_chip(ui, egui::RichText::new(mode).color(TEXT));
         },

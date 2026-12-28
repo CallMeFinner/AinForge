@@ -374,7 +374,18 @@ impl Editor {
                     self.status = format!("{name} not imported. {limit}");
                     return false;
                 }
-                let hint = self.place_imported(&report.objects);
+                let mut hint = self.place_imported(&report.objects);
+                // Grouped after placement, so the floor offset
+                // stays on the parts themselves.
+                if let Some(group) = self.scene.group_roots(&report.objects, name) {
+                    self.scene.selected = Some(group);
+                    hint = Some("whole model selected");
+                }
+                if let Err(limit) = forge_core::project::check_save_limits(&self.scene) {
+                    self.scene = before;
+                    self.status = format!("{name} not imported. {limit}");
+                    return false;
+                }
                 self.record(&format!("Import {name}"), before);
                 self.status = report.summary(name);
                 if let Some(hint) = hint {
