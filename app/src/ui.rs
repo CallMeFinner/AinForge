@@ -21,7 +21,6 @@ mod phase6_ui;
 mod phase7_ui;
 mod ribbon;
 mod rig_ui;
-mod studio_timeline;
 mod timeline;
 
 use import_ui::import_panel;
@@ -711,6 +710,13 @@ pub struct Editor {
     /// are showing this frame, so the plain axis viewcube stays
     /// off instead of doubling it.
     studio_overlay: bool,
+    /// The left scene column is showing this frame, so the
+    /// bottom strip leaves Add/Duplicate/Delete to it.
+    scene_column: bool,
+    /// Folded parents in the left scene tree. Cleared when the
+    /// scene is replaced, so ids from the old project cannot
+    /// fold unrelated parents in the new one.
+    scene_folded: BTreeSet<ObjectId>,
     // -- cloud (Phase 1B) ------------------------------------------
     /// Background network service; results arrive via
     /// `poll_cloud` once per frame. Idle while signed out.
@@ -933,6 +939,8 @@ impl Editor {
             exported_names: Vec::new(),
             floating_rects: Vec::new(),
             studio_overlay: false,
+            scene_column: false,
+            scene_folded: BTreeSet::new(),
             cloud: CloudService::new(),
             session: None,
             show_account: false,
@@ -7324,22 +7332,18 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32, logical_size: eg
     editor.ensure_avatar();
     editor.floating_rects.clear();
     editor.studio_overlay = studio_chrome(logical_size);
+    editor.scene_column = studio_left_column(logical_size);
     ctx.root_ui(|ui| {
         if studio_chrome(logical_size) {
             header::show(ui, editor);
         }
-        menu_bar(ui, editor);
-        // The studio header replaces the old toolbar.
+        // The studio header replaces the old menu bar and toolbar;
+        // their menus live in the File panel.
         if !studio_chrome(logical_size) {
+            menu_bar(ui, editor);
             toolbar(ui, editor, fps);
         }
         ribbon::show(ui, editor);
-        // Compact studio timeline at the very bottom in Object
-        // mode; the full timeline replaces it when open, so the
-        // transport never shows twice.
-        if studio_chrome(logical_size) && editor.mode == Mode::Object && !editor.timeline_open() {
-            studio_timeline::show(ui, editor);
-        }
         // With the timeline open the sidebar takes its full
         // height first, so outliner and properties stay usable.
         if editor.timeline_open() {
@@ -7978,28 +7982,33 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                     );
                     return;
                 }
-                if primary_action(ui, Icon::Add, "Add", 104.0).clicked() {
-                    editor.show_add = !editor.show_add;
+                // With the scene column showing, these live at
+                // the top of that panel instead.
+                if !editor.scene_column {
+                    if primary_action(ui, Icon::Add, "Add", 104.0).clicked() {
+                        editor.show_add = !editor.show_add;
+                    }
+                    ui.add_space(8.0);
+                    let usable = editor.scene.selected.is_some();
+                    tray(ui, |ui| {
+                        if action(ui, Icon::Duplicate, "Duplicate", 132.0, usable, false).clicked()
+                        {
+                            if usable {
+                                editor.duplicate_selected();
+                            } else {
+                                editor.status = "Select an object to duplicate".to_string();
+                            }
+                        }
+                        if action(ui, Icon::Delete, "Delete", 112.0, usable, false).clicked() {
+                            if usable {
+                                editor.delete_selected();
+                            } else {
+                                editor.status = "Select an object to delete".to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
                 }
-                ui.add_space(8.0);
-                let usable = editor.scene.selected.is_some();
-                tray(ui, |ui| {
-                    if action(ui, Icon::Duplicate, "Duplicate", 132.0, usable, false).clicked() {
-                        if usable {
-                            editor.duplicate_selected();
-                        } else {
-                            editor.status = "Select an object to duplicate".to_string();
-                        }
-                    }
-                    if action(ui, Icon::Delete, "Delete", 112.0, usable, false).clicked() {
-                        if usable {
-                            editor.delete_selected();
-                        } else {
-                            editor.status = "Select an object to delete".to_string();
-                        }
-                    }
-                });
-                ui.add_space(8.0);
                 tray(ui, |ui| {
                     if action(ui, Icon::Reset, "Reset View", 140.0, true, false).clicked() {
                         editor.camera.reset();
@@ -10400,6 +10409,27 @@ fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
         // One scroll area for local + cloud: both lists can
         // grow past the panel height.
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // Studio chrome has no menu bar, so its menus and
+            // account live here; small screens keep the menu
+            // bar and would only duplicate them.
+            if editor.studio_overlay {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().interact_size.y = 48.0;
+                    ui.spacing_mut().button_padding = vec2(12.0, 8.0);
+                    file_menu(ui, editor);
+                    quality_menu(ui, editor);
+                    help_menu(ui, editor);
+                    let account = if editor.session.is_some() {
+                        "Account"
+                    } else {
+                        "Sign in"
+                    };
+                    if button(ui, account, 96.0, true, editor.show_account).clicked() {
+                        editor.show_account = !editor.show_account;
+                    }
+                });
+                ui.add_space(8.0);
+            }
             ui.label(egui::RichText::new("Save as").color(MUTED).size(13.0));
             ui.add_sized(
                 [ui.available_width(), 48.0],

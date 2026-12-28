@@ -244,6 +244,7 @@ impl Editor {
     }
 
     pub(crate) fn reset_phase7_transient(&mut self) {
+        self.scene_folded.clear();
         self.close_import_panel();
         self.phase7.geometry_editor = None;
         self.phase7.paint_drag = None;

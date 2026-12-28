@@ -1,7 +1,8 @@
 //! Floating viewport chips from the studio mockup. The name,
 //! mode, and FPS chips are read-only labels, not buttons; the
 //! only actions are Solid/Wire (the toolbar that held them is
-//! replaced by the studio header) and Reset View. Render stays
+//! replaced by the studio header) and Reset View outside
+//! Object mode (the bottom strip carries it there). Render stays
 //! on the header, so it is not repeated here. The top-right
 //! view cube is clickable: tap a face to look straight at it.
 use super::*;
@@ -76,19 +77,22 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
             );
         },
     );
-    chips(
-        ctx,
-        editor,
-        "home",
-        view.right_bottom(),
-        Align2::RIGHT_BOTTOM,
-        |ui, editor| {
-            let button = egui::Button::new("Reset View").min_size(vec2(110.0, 48.0));
-            if ui.add(button).clicked() {
-                editor.camera.reset();
-            }
-        },
-    );
+    // Object mode has Reset View in the bottom strip already.
+    if editor.mode != Mode::Object || editor.timeline_open() {
+        chips(
+            ctx,
+            editor,
+            "home",
+            view.right_bottom(),
+            Align2::RIGHT_BOTTOM,
+            |ui, editor| {
+                let button = egui::Button::new("Reset View").min_size(vec2(110.0, 48.0));
+                if ui.add(button).clicked() {
+                    editor.camera.reset();
+                }
+            },
+        );
+    }
 }
 
 /// A read-only chip the same height as the action chips, so the
