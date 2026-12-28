@@ -58,18 +58,18 @@ use crate::cloud::{
 };
 use crate::quality::Quality;
 
-pub const BG: Color32 = Color32::from_rgb(0x16, 0x18, 0x1D);
-pub const PANEL: Color32 = Color32::from_rgb(0x22, 0x26, 0x2E);
-pub const LINE: Color32 = Color32::from_rgb(0x34, 0x39, 0x45);
-pub const TEXT: Color32 = Color32::from_rgb(0xE5, 0xE7, 0xEB);
-pub const MUTED: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
+pub const BG: Color32 = Color32::from_rgb(0x17, 0x1C, 0x28);
+pub const PANEL: Color32 = Color32::from_rgb(0x1B, 0x21, 0x2E);
+pub const LINE: Color32 = Color32::from_rgb(0x2C, 0x34, 0x46);
+pub const TEXT: Color32 = Color32::from_rgb(0xF1, 0xF4, 0xFA);
+pub const MUTED: Color32 = Color32::from_rgb(0x93, 0xA0, 0xB8);
 pub const ORANGE: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x3D);
 /// Raised fill for the active tile/row (orange edge marks it).
-const PANEL_2: Color32 = Color32::from_rgb(0x26, 0x2A, 0x33);
+const PANEL_2: Color32 = Color32::from_rgb(0x23, 0x2B, 0x3D);
 /// Hover fill for tiles, rows, and buttons.
-const HOVER: Color32 = Color32::from_rgb(0x2B, 0x30, 0x3B);
+const HOVER: Color32 = Color32::from_rgb(0x26, 0x2E, 0x3F);
 /// Pressed fill, one step lighter than hover.
-const ACTIVE_BG: Color32 = Color32::from_rgb(0x33, 0x39, 0x46);
+const ACTIVE_BG: Color32 = Color32::from_rgb(0x3A, 0x33, 0x29);
 
 // Fixed Thumb Forge slots. These never change with mode or
 // panel, so the viewport only resizes when a right panel opens
@@ -10171,30 +10171,54 @@ fn transform_editor(ui: &mut egui::Ui, editor: &mut Editor, id: ObjectId, show_s
         if show_scale {
             sections.push(("Scale", &mut shown.scale, 0.02, scale_range));
         }
+        // One row per section (Loc/Rot/Scale), axis letter as
+        // the field prefix, so Props stays short enough to
+        // reach material/modifier tabs without long scrolling.
+        // Rows keep the 48-point touch height.
+        let field = ((ui.available_width() - 62.0) / 3.0).max(44.0);
         for (title, values, speed, range_of) in sections {
-            ui.label(egui::RichText::new(title).color(MUTED).size(13.0));
-            for axis in 0..3 {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(AXIS_NAMES[axis])
-                            .strong()
-                            .color(AXIS_COLORS[axis]),
-                    );
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let title = match title {
+                    "Location" => "Loc",
+                    "Scale" => "Scale",
+                    _ => "Rot",
+                };
+                ui.add_sized(
+                    [42.0, 48.0],
+                    egui::Label::new(egui::RichText::new(title).color(MUTED)),
+                );
+                for axis in 0..3 {
                     let range = range_of(values[axis]);
-                    let response = ui.add_sized(
-                        [168.0, 48.0],
-                        egui::DragValue::new(&mut values[axis])
-                            .speed(speed)
-                            .fixed_decimals(2)
-                            .range(range),
-                    );
+                    let response = ui
+                        .scope(|ui| {
+                            ui.visuals_mut().override_text_color = Some(AXIS_COLORS[axis]);
+                            ui.add_sized(
+                                [field, 48.0],
+                                egui::DragValue::new(&mut values[axis])
+                                    .prefix(format!("{} ", AXIS_NAMES[axis]))
+                                    .speed(speed)
+                                    .fixed_decimals(2)
+                                    .range(range),
+                            )
+                        })
+                        .inner;
                     edit_started |= response.drag_started();
                     edit_changed |= response.changed();
                     edit_ended |= response.drag_stopped() || response.lost_focus();
-                });
-            }
-            ui.add_space(6.0);
+                }
+            });
+            ui.add_space(4.0);
         }
+    }
+    if button(ui, "Reset transform", ui.available_width(), true, false).clicked() {
+        editor.commit_pending_edits();
+        editor.mutate("Reset transform", |scene| {
+            if let Some(object) = scene.get_mut(id) {
+                object.transform = Transform::default();
+            }
+        });
+        return;
     }
     if (edit_started || edit_changed) && editor.pending_edit.is_none() {
         editor.pending_edit = frame_before;
