@@ -1,4 +1,5 @@
-//! Studio header: brand, workspace tabs, project name and history.
+//! Studio header: brand, workspace tabs, project name, history
+//! and the pinned account button.
 use super::*;
 
 // Paint stays a tab: the header replaces the old toolbar, whose
@@ -13,7 +14,13 @@ pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
         .resizable(false)
         .frame(Frame::new().fill(BG).inner_margin(4.0))
         .show(ui, |ui| {
-            egui::ScrollArea::horizontal().show(ui, |ui| {
+            // The account button is pinned to the right edge; the
+            // rest of the header scrolls in the space beside it.
+            let bar = ui.max_rect();
+            let account_room = account_button_width(editor) + 16.0;
+            let scroll =
+                egui::ScrollArea::horizontal().max_width((bar.width() - account_room).max(0.0));
+            scroll.show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let text = |s: &str| egui::RichText::new(s.to_owned()).strong();
                     let (logo, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
@@ -48,18 +55,47 @@ pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.add_space(24.0);
                     ui.label(text(&truncate(&editor.project_name, 24)).color(TEXT));
                     let can_undo = editor.history.can_undo();
-                    let undo = egui::Button::new("Undo").min_size(vec2(56.0, 48.0));
-                    if ui.add_enabled(can_undo, undo).clicked() {
+                    if history_button(ui, Icon::Undo, "Undo", can_undo) {
                         editor.undo();
                     }
                     let can_redo = editor.history.can_redo();
-                    let redo = egui::Button::new("Redo").min_size(vec2(56.0, 48.0));
-                    if ui.add_enabled(can_redo, redo).clicked() {
+                    if history_button(ui, Icon::Redo, "Redo", can_redo) {
                         editor.redo();
                     }
                 });
             });
+            account_button(ui, editor, bar.right() - 8.0, bar.center().y);
         });
+}
+
+/// Themed icon button for undo and redo. Returns true on a tap.
+fn history_button(ui: &mut egui::Ui, icon: Icon, label: &str, enabled: bool) -> bool {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(48.0, 48.0), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let (fill, color) = if pressed {
+        (ORANGE, BG)
+    } else if enabled {
+        (PANEL, ORANGE)
+    } else {
+        (PANEL, MUTED)
+    };
+    ui.painter().rect_filled(rect, 8.0, fill);
+    ui.painter().rect_stroke(
+        rect,
+        8.0,
+        egui::Stroke::new(1.0, LINE),
+        egui::StrokeKind::Inside,
+    );
+    draw_icon(ui.painter(), icon, rect.center(), color);
+    let clicked = enabled && response.clicked();
+    response.on_hover_text(label);
+    clicked
 }
 
 fn tab(ui: &mut egui::Ui, editor: &mut Editor, name: &str) {

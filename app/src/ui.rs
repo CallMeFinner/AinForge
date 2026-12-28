@@ -7708,6 +7708,16 @@ fn draw_avatar(
     );
 }
 
+/// Width `account_button` will take, so a bar can leave room
+/// beside it. Label at 14pt (~7.5pt/char) plus padding; the
+/// avatar circle takes its own space when signed in.
+fn account_button_width(editor: &Editor) -> f32 {
+    match &editor.session {
+        Some(session) => truncate(&session.user.username, 14).chars().count() as f32 * 7.5 + 72.0,
+        None => "Sign in".len() as f32 * 7.5 + 36.0,
+    }
+}
+
 fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, center_y: f32) {
     let (label, initial) = match &editor.session {
         Some(session) => (
@@ -7716,11 +7726,10 @@ fn account_button(ui: &mut egui::Ui, editor: &mut Editor, right_edge: f32, cente
         ),
         None => ("Sign in".to_string(), None),
     };
-    // Width from the label at 14pt (~7.5pt/char) plus padding;
-    // the avatar circle takes its own 40 when present.
-    let text_w = label.chars().count() as f32 * 7.5;
-    let width = text_w + if initial.is_some() { 72.0 } else { 36.0 };
-    let rect = Rect::from_min_size(pos2(right_edge - width, center_y - 20.0), vec2(width, 40.0));
+    let width = account_button_width(editor);
+    // 48 tall like every other touch target; both bars that
+    // host it (menu bar 48, studio header 60) fit it.
+    let rect = Rect::from_min_size(pos2(right_edge - width, center_y - 24.0), vec2(width, 48.0));
     let response = ui.interact(rect, ui.scope_id().with("account"), Sense::click());
     ui.painter().rect_filled(
         rect,
@@ -10458,9 +10467,10 @@ fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
         // One scroll area for local + cloud: both lists can
         // grow past the panel height.
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Studio chrome has no menu bar, so its menus and
-            // account live here; small screens keep the menu
-            // bar and would only duplicate them.
+            // Studio chrome has no menu bar, so its menus live
+            // here; small screens keep the menu bar and would
+            // only duplicate them. The account button is pinned
+            // in the studio header, so it is not repeated here.
             if editor.studio_overlay {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().interact_size.y = 48.0;
@@ -10468,14 +10478,6 @@ fn files_panel(ui: &mut egui::Ui, editor: &mut Editor) {
                     file_menu(ui, editor);
                     quality_menu(ui, editor);
                     help_menu(ui, editor);
-                    let account = if editor.session.is_some() {
-                        "Account"
-                    } else {
-                        "Sign in"
-                    };
-                    if button(ui, account, 96.0, true, editor.show_account).clicked() {
-                        editor.show_account = !editor.show_account;
-                    }
                 });
                 ui.add_space(8.0);
             }
