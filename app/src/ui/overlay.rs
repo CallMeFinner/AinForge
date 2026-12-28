@@ -2,8 +2,9 @@
 //! mode, and FPS chips are read-only labels, not buttons; the
 //! actions are Environment (opens the left scene column),
 //! Solid/Wire (the toolbar that held them is replaced by the
-//! studio header), and Reset View outside Object mode (the
-//! bottom strip carries it there). Render stays
+//! studio header), and Reset View in Edit/Rig or while the
+//! timeline is open (the bottom strip carries it in Object,
+//! Sculpt, and Paint). Render stays
 //! on the header, so it is not repeated here. The top-right
 //! view cube is clickable: tap a face to look straight at it.
 use super::*;
@@ -88,8 +89,10 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32) {
             );
         },
     );
-    // Object mode has Reset View in the bottom strip already.
-    if editor.mode != Mode::Object || editor.timeline_open() {
+    // Object, Sculpt, and Paint carry Reset View in the
+    // bottom strip; Edit/Rig strips have no room for it, and
+    // the open timeline replaces the strip in every mode.
+    if matches!(editor.mode, Mode::Edit | Mode::Rig) || editor.timeline_open() {
         chips(
             ctx,
             editor,

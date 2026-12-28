@@ -49,7 +49,7 @@ pub(crate) enum PaintKind {
 }
 
 impl PaintKind {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Vertex => "Vertex",
             Self::Texture => "Texture",
@@ -2034,7 +2034,7 @@ pub(crate) fn paint_strip(ui: &mut egui::Ui, editor: &mut Editor) {
     ui.add_space(8.0);
     ui.label(egui::RichText::new("Size").size(13.5).color(MUTED));
     ui.add_sized(
-        [132.0, 48.0],
+        [104.0, 48.0],
         egui::Slider::new(&mut editor.phase7.paint_radius, 0.05..=2.0).show_value(false),
     );
     ui.label(
@@ -2045,7 +2045,7 @@ pub(crate) fn paint_strip(ui: &mut egui::Ui, editor: &mut Editor) {
     ui.add_space(6.0);
     ui.label(egui::RichText::new("Strength").size(13.5).color(MUTED));
     ui.add_sized(
-        [132.0, 48.0],
+        [104.0, 48.0],
         egui::Slider::new(&mut editor.phase7.paint_strength, 0.01..=1.0).show_value(false),
     );
     ui.label(
@@ -2108,34 +2108,34 @@ pub(crate) fn paint_strip(ui: &mut egui::Ui, editor: &mut Editor) {
         }
         ui.add_space(2.0);
     }
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+    // Reset View lives here in Paint: the floating overlay
+    // chip is gone in this mode.
+    if button(ui, "Reset View", 128.0, true, false).clicked() {
+        editor.camera.reset();
+    }
 }
 
-pub(crate) fn paint_rail(ui: &mut egui::Ui, editor: &mut Editor) {
-    rail_section(ui, "Paint");
-    ui.add_space(8.0);
-    for (kind, icon) in [
-        (PaintKind::Vertex, Icon::BrushDraw),
-        (PaintKind::Texture, Icon::Mat),
-        (PaintKind::Weight, Icon::Bone),
-    ] {
-        if rail_tile_row(ui, kind.label(), icon, editor.phase7.paint_kind == kind).clicked() {
-            editor.paint_release();
-            editor.phase7.paint_kind = kind;
-            if kind == PaintKind::Weight {
-                editor.weight_overlay = true;
-                editor.revision += 1;
-                editor.status =
-                    "Weight paint — bound mesh + selected bone group; blue 0, red 1".into();
-            } else if kind == PaintKind::Texture {
-                editor.status =
-                    "Texture paint — hit face material; stroke stays on it, dabs clip at UV/canvas edges".into();
-            } else {
-                editor.status = "Vertex paint — colors multiply the material base".into();
-            }
-        }
-        ui.add_space(8.0);
+/// Switch paint kind from the ribbon (the old Paint rail is
+/// gone; Vertex/Texture/Weight live in the Sculpt/Paint
+/// ribbon group). Releases any live stroke first, exactly as
+/// the rail tiles did.
+pub(crate) fn set_paint_kind(editor: &mut Editor, kind: PaintKind) {
+    editor.paint_release();
+    editor.phase7.paint_kind = kind;
+    if kind == PaintKind::Weight {
+        editor.weight_overlay = true;
+        editor.revision += 1;
+        editor.status = "Weight paint — bound mesh + selected bone group; blue 0, red 1".into();
+    } else if kind == PaintKind::Texture {
+        editor.status =
+            "Texture paint — hit face material; stroke stays on it, dabs clip at UV/canvas edges"
+                .into();
+    } else {
+        editor.status = "Vertex paint — colors multiply the material base".into();
     }
-    ui.add_space(4.0);
 }
 
 pub(crate) fn draw_paint_cursor(ui: &egui::Ui, editor: &mut Editor) {

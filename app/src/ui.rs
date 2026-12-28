@@ -27,8 +27,8 @@ use import_ui::import_panel;
 use node_editor::node_editor_overlay;
 use phase6_ui::{curve_props, curve_strip, draw_curve_overlay, text_dialog, text_props};
 use phase7_ui::{
-    assets_panel, constraints_section, draw_paint_cursor, geometry_editor_overlay, paint_rail,
-    paint_strip, uv_panel, GalleryDownloadIntent, ImportMode,
+    assets_panel, constraints_section, draw_paint_cursor, geometry_editor_overlay, paint_strip,
+    set_paint_kind, uv_panel, GalleryDownloadIntent, ImportMode, PaintKind,
 };
 use rig_ui::{draw_bones, rig_panel};
 use std::collections::{BTreeSet, HashMap};
@@ -7312,10 +7312,11 @@ fn studio_left_column(logical_size: egui::Vec2) -> bool {
     studio_chrome(logical_size) && logical_size.x >= 700.0
 }
 
-/// Object mode tools live in the ribbon; other modes keep
-/// their rail (Edit mesh ops, Sculpt brushes, Paint, Rig).
+/// Object tools live in the ribbon, and so do the Sculpt
+/// brushes and Paint kinds; only Edit mesh ops and Rig keep
+/// the old left rail.
 fn object_rail(ui: &mut egui::Ui, editor: &mut Editor) {
-    if editor.mode != Mode::Object {
+    if matches!(editor.mode, Mode::Edit | Mode::Rig) {
         tool_rail(ui, editor);
     }
 }
@@ -7939,6 +7940,16 @@ fn bottom_strip(ui: &mut egui::Ui, editor: &mut Editor) {
                             .strong()
                             .color(if near_cap { ORANGE } else { TEXT }),
                     );
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    // Reset View lives here in Sculpt: the
+                    // floating overlay chip is gone in this
+                    // mode, and the bottom strip is its home
+                    // in Object mode too.
+                    if button(ui, "Reset View", 128.0, true, false).clicked() {
+                        editor.camera.reset();
+                    }
                     return;
                 }
                 if editor.curve_edit_active() {
@@ -8118,53 +8129,6 @@ fn tool_rail(ui: &mut egui::Ui, editor: &mut Editor) {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
                     ui.add_space(2.0);
-                    if editor.mode == Mode::Paint {
-                        paint_rail(ui, editor);
-                        return;
-                    }
-                    if editor.mode == Mode::Sculpt {
-                        // Brushes in the same 76x64 tiles; size,
-                        // strength, and symmetry live in the
-                        // bottom strip. No remesh tile: remesh
-                        // is not built, and a dead button would
-                        // pretend otherwise (see ROADMAP).
-                        rail_section(ui, "Brushes");
-                        ui.add_space(8.0);
-                        for (brush, icon) in [
-                            (SculptBrush::Draw, Icon::BrushDraw),
-                            (SculptBrush::Smooth, Icon::BrushSmooth),
-                            (SculptBrush::Inflate, Icon::BrushInflate),
-                            (SculptBrush::Flatten, Icon::BrushFlatten),
-                            (SculptBrush::Pinch, Icon::BrushPinch),
-                        ] {
-                            if rail_tile_row(ui, brush.label(), icon, editor.sculpt_brush == brush)
-                                .clicked()
-                            {
-                                editor.sculpt_brush = brush;
-                                editor.status = match brush {
-                                    SculptBrush::Draw => {
-                                        "Draw — drag to build clay up along the surface"
-                                    }
-                                    SculptBrush::Smooth => {
-                                        "Smooth — drag to relax bumps and spikes"
-                                    }
-                                    SculptBrush::Inflate => {
-                                        "Inflate — drag to swell the surface outward"
-                                    }
-                                    SculptBrush::Flatten => {
-                                        "Flatten — drag to level the surface to the touch plane"
-                                    }
-                                    SculptBrush::Pinch => {
-                                        "Pinch — drag to pull vertices together and sharpen"
-                                    }
-                                }
-                                .to_string();
-                            }
-                            ui.add_space(8.0);
-                        }
-                        ui.add_space(4.0);
-                        return;
-                    }
                     rail_section(ui, "Tools");
                     ui.add_space(8.0);
                     if editor.mode == Mode::Rig {
@@ -8440,7 +8404,7 @@ fn reopen_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
         editor.floating_rects.push(rect);
         response.clicked()
     };
-    if editor.mode != Mode::Object
+    if matches!(editor.mode, Mode::Edit | Mode::Rig)
         && !editor.show_tools
         && tab(ui, editor, view.left() + 4.0, ">", "ainforge_open_tools")
     {

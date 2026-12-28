@@ -10,7 +10,12 @@ const GROUPS: [(&str, &[&str]); 6] = [
         &["Select", "Move", "Rotate", "Scale", "Orbit", "Pan"],
     ),
     ("MESH", &["Extrude", "Inset", "Bevel", "Loop Cut", "Mirror"]),
-    ("SCULPT / PAINT", &["Draw", "Smooth", "Inflate", "Paint"]),
+    (
+        "SCULPT / PAINT",
+        &[
+            "Draw", "Smooth", "Inflate", "Flatten", "Pinch", "Vertex", "Texture", "Weight",
+        ],
+    ),
     ("RIG / ANIM", &["Bones", "Keyframe", "Camera"]),
     // No Render here: it lives on the studio header, or the
     // toolbar on screens too small for the header.
@@ -65,7 +70,13 @@ fn button(ui: &mut egui::Ui, editor: &mut Editor, name: &str) {
         "Orbit" => Some(Tool::Orbit),
         _ => None,
     };
-    let active = editor.mode == Mode::Object && tool.is_some_and(|t| editor.active_tool() == t);
+    let active = (editor.mode == Mode::Object && tool.is_some_and(|t| editor.active_tool() == t))
+        || (editor.mode == Mode::Sculpt
+            && matches!(name, "Draw" | "Smooth" | "Inflate" | "Flatten" | "Pinch")
+            && editor.sculpt_brush.label() == name)
+        || (editor.mode == Mode::Paint
+            && matches!(name, "Vertex" | "Texture" | "Weight")
+            && editor.phase7.paint_kind.label() == name);
     let glyph = match name {
         "Select" => Icon::Cursor,
         "Pan" => Icon::Pan,
@@ -81,7 +92,11 @@ fn button(ui: &mut egui::Ui, editor: &mut Editor, name: &str) {
         "Draw" => Icon::BrushDraw,
         "Smooth" => Icon::BrushSmooth,
         "Inflate" => Icon::BrushInflate,
-        "Paint" => Icon::Mat,
+        "Flatten" => Icon::BrushFlatten,
+        "Pinch" => Icon::BrushPinch,
+        "Vertex" => Icon::BrushDraw,
+        "Texture" => Icon::Mat,
+        "Weight" => Icon::Bone,
         "Bones" => Icon::Bone,
         "Keyframe" => Icon::Anim,
         "Camera" => Icon::Camera,
@@ -139,15 +154,49 @@ fn button(ui: &mut egui::Ui, editor: &mut Editor, name: &str) {
         "Plane" => editor.add_primitive(P::Plane),
         "Text" => editor.add_text_action(),
         "Curve" => editor.add_curve_action(forge_core::CurvePreset::Curve),
-        "Draw" | "Smooth" | "Inflate" => {
+        "Draw" | "Smooth" | "Inflate" | "Flatten" | "Pinch" => {
             editor.set_mode(Mode::Sculpt);
-            editor.sculpt_brush = match name {
-                "Smooth" => forge_core::SculptBrush::Smooth,
-                "Inflate" => forge_core::SculptBrush::Inflate,
-                _ => forge_core::SculptBrush::Draw,
-            };
+            if editor.mode == Mode::Sculpt {
+                editor.sculpt_brush = match name {
+                    "Smooth" => forge_core::SculptBrush::Smooth,
+                    "Inflate" => forge_core::SculptBrush::Inflate,
+                    "Flatten" => forge_core::SculptBrush::Flatten,
+                    "Pinch" => forge_core::SculptBrush::Pinch,
+                    _ => forge_core::SculptBrush::Draw,
+                };
+                editor.status = match editor.sculpt_brush {
+                    forge_core::SculptBrush::Draw => {
+                        "Draw — drag to build clay up along the surface"
+                    }
+                    forge_core::SculptBrush::Smooth => "Smooth — drag to relax bumps and spikes",
+                    forge_core::SculptBrush::Inflate => {
+                        "Inflate — drag to swell the surface outward"
+                    }
+                    forge_core::SculptBrush::Flatten => {
+                        "Flatten — drag to level the surface to the touch plane"
+                    }
+                    forge_core::SculptBrush::Pinch => {
+                        "Pinch — drag to pull vertices together and sharpen"
+                    }
+                }
+                .to_string();
+            }
         }
-        "Paint" => editor.set_mode(Mode::Paint),
+        // Paint kinds enter Paint mode directly; there is no
+        // separate Paint button or rail anymore.
+        "Vertex" | "Texture" | "Weight" => {
+            editor.set_mode(Mode::Paint);
+            if editor.mode == Mode::Paint {
+                set_paint_kind(
+                    editor,
+                    match name {
+                        "Texture" => PaintKind::Texture,
+                        "Weight" => PaintKind::Weight,
+                        _ => PaintKind::Vertex,
+                    },
+                );
+            }
+        }
         "Bones" => editor.set_mode(Mode::Rig),
         "Keyframe" => editor.insert_key(),
         "Camera" => editor.add_camera(),
