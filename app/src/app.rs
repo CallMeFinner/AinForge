@@ -675,8 +675,14 @@ impl App {
         let camera_before_ui = self.editor.camera;
         let editor = &mut self.editor;
         let fps = self.fps;
+        // Real screen size in density-independent points, for
+        // the studio-chrome breakpoint. The egui content rect
+        // cannot answer this: zoom fitting pins it to the
+        // 1604x720 design space on every device.
+        let scale = (window.scale_factor() as f32).max(0.01);
+        let logical_size = egui::vec2(size.width as f32 / scale, size.height as f32 / scale);
         let full_output = self.egui_ctx.run_pass(raw_input, |ctx| {
-            ui::show(ctx, editor, fps);
+            ui::show(ctx, editor, fps, logical_size);
         });
         // The UI swapped the camera itself (project load, Reset
         // View): drop all queued motion so a stale zoom goal

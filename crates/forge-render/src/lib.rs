@@ -333,8 +333,9 @@ struct LightsUniform {
 /// so that skip is only reachable from a hand-edited or older
 /// project file with more objects than the cap.
 const SLOT: u64 = 256;
-/// Forge orange (#FF8A3D) in linear space, for the sRGB target.
-const OUTLINE_COLOR: [f32; 4] = [1.0, 0.254, 0.047, 1.0];
+/// Studio amber (#FFB02E) in linear space, for the sRGB target.
+/// Matches the UI accent so selection reads as one color.
+const OUTLINE_COLOR: [f32; 4] = [1.0, 0.434, 0.027, 1.0];
 /// Screen directions the mesh is shifted in to form its outline.
 const SILHOUETTE_SHIFTS: [(f32, f32); 8] = [
     (1.0, 0.0),
