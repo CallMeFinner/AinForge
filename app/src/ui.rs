@@ -8326,7 +8326,7 @@ fn dock(ui: &mut egui::Ui, editor: &mut Editor) {
                     .resizable(false)
                     .frame(Frame::new().fill(BG).inner_margin(PANEL_PAD))
                     .show(ui, |ui| {
-                        panel_title(ui, "Panels");
+                        panel_title(ui, "Outliner");
                         let close = Rect::from_min_size(
                             pos2(rect.right() - 48.0, rect.top()),
                             vec2(48.0, 48.0),
@@ -8438,17 +8438,11 @@ fn reopen_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
         editor.show_tools = true;
     }
     if editor.panel.is_none() {
-        let size = vec2(104.0, 48.0);
-        // Mid-right edge, clear of the view cube above and the
-        // Reset View chip below. The label names what actually
-        // opens: on studio screens the tree is in Environment
-        // and this opens Properties; on narrow surfaces the
-        // dock still carries the outliner tree on top.
-        let label = if editor.scene_column {
-            "Properties"
-        } else {
-            "Outliner"
-        };
+        // Vertical tab on the mid-right edge, clear of the view
+        // cube above and the Reset View chip below. It keeps
+        // the full 48-point touch width while taking far less
+        // viewport width than the old horizontal button.
+        let size = vec2(48.0, 120.0);
         let min = pos2(view.right() - size.x - 8.0, view.center().y - size.y / 2.0);
         let rect = Rect::from_min_size(min, size);
         let response = ui.interact(
@@ -8457,13 +8451,18 @@ fn reopen_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
             Sense::click(),
         );
         card(ui, rect, &response, true, false);
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(15.0),
-            ORANGE,
-        );
+        let galley =
+            ui.painter()
+                .layout_no_wrap("Outliner".to_string(), FontId::proportional(15.0), ORANGE);
+        // Rotating -90 degrees around the galley's top-left
+        // pivot makes the text read bottom-to-top; offset the
+        // pivot so the rotated bounds stay centered in the tab.
+        let text_size = galley.size();
+        let pivot = rect.center() + vec2(-text_size.y / 2.0, text_size.x / 2.0);
+        ui.painter().add(egui::Shape::Text(
+            egui::epaint::TextShape::new(pivot, galley, ORANGE)
+                .with_angle(-std::f32::consts::FRAC_PI_2),
+        ));
         editor.floating_rects.push(rect);
         if response.clicked() {
             editor.set_panel(Some(RightPanel::Props));
