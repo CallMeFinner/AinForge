@@ -21,7 +21,11 @@ const GROUPS: [(&str, &[&str]); 5] = [
 
 pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor, compact: bool) {
     egui::Panel::top("ainforge_ribbon")
-        .exact_size(if compact { 56.0 } else { 76.0 })
+        // 60-point tiles (icon over label needs the height or the
+        // label overlaps the glyph) plus clearance for the floating
+        // scrollbar; non-compact adds the group title row. Taller
+        // panels only steal viewport height on a phone.
+        .exact_size(if compact { 68.0 } else { 84.0 })
         .resizable(false)
         .frame(Frame::new().fill(PANEL))
         .show(ui, |ui| {
@@ -86,7 +90,7 @@ fn button(ui: &mut egui::Ui, editor: &mut Editor, name: &str) {
         "Plane" => Icon::Plane,
         _ => Icon::Add,
     };
-    if !tile(ui, vec2(62.0, 50.0), name, glyph, active).clicked() {
+    if !tile(ui, vec2(62.0, 60.0), name, glyph, active).clicked() {
         return;
     }
     let op = match name {
