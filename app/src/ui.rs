@@ -7290,6 +7290,14 @@ fn studio_left_column(logical_size: egui::Vec2) -> bool {
     studio_chrome(logical_size) && logical_size.x >= 1100.0
 }
 
+/// Object mode tools live in the ribbon; other modes keep
+/// their rail (Edit mesh ops, Sculpt brushes, Paint, Rig).
+fn object_rail(ui: &mut egui::Ui, editor: &mut Editor) {
+    if editor.mode != Mode::Object {
+        tool_rail(ui, editor);
+    }
+}
+
 pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32, logical_size: egui::Vec2) {
     apply_theme(ctx);
     // Playback advances on the egui clock; repaint only while
@@ -7318,10 +7326,10 @@ pub fn show(ctx: &egui::Context, editor: &mut Editor, fps: f32, logical_size: eg
         if editor.timeline_open() {
             dock(ui, editor);
             bottom_strip(ui, editor);
-            tool_rail(ui, editor);
+            object_rail(ui, editor);
         } else {
             bottom_strip(ui, editor);
-            tool_rail(ui, editor);
+            object_rail(ui, editor);
             dock(ui, editor);
         }
         if studio_left_column(logical_size) {
@@ -8363,7 +8371,10 @@ fn reopen_tabs(ui: &mut egui::Ui, editor: &mut Editor) {
         editor.floating_rects.push(rect);
         response.clicked()
     };
-    if !editor.show_tools && tab(ui, editor, view.left() + 4.0, ">", "ainforge_open_tools") {
+    if editor.mode != Mode::Object
+        && !editor.show_tools
+        && tab(ui, editor, view.left() + 4.0, ">", "ainforge_open_tools")
+    {
         editor.show_tools = true;
     }
     if editor.panel.is_none()
@@ -12327,6 +12338,13 @@ enum Icon {
     BrushInflate,
     BrushFlatten,
     BrushPinch,
+    Cube,
+    Sphere,
+    Plane,
+    Mirror,
+    Import,
+    Export,
+    Camera,
 }
 
 /// Icons are drawn, not font glyphs: the default egui font has no
@@ -12337,6 +12355,119 @@ fn draw_icon(painter: &egui::Painter, icon: Icon, center: Pos2, color: Color32) 
         Icon::Add => {
             painter.line_segment([center + vec2(-8.0, 0.0), center + vec2(8.0, 0.0)], stroke);
             painter.line_segment([center + vec2(0.0, -8.0), center + vec2(0.0, 8.0)], stroke);
+        }
+        Icon::Cube => {
+            // Isometric cube: hexagon outline + Y junction.
+            let top = center + vec2(0.0, -11.0);
+            let upper_right = center + vec2(10.0, -5.0);
+            let lower_right = center + vec2(10.0, 6.0);
+            let bottom = center + vec2(0.0, 11.0);
+            let lower_left = center + vec2(-10.0, 6.0);
+            let upper_left = center + vec2(-10.0, -5.0);
+            let middle = center + vec2(0.0, 1.0);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    top,
+                    upper_right,
+                    lower_right,
+                    bottom,
+                    lower_left,
+                    upper_left,
+                ],
+                stroke,
+            ));
+            for corner in [top, lower_left, lower_right] {
+                painter.line_segment([middle, corner], stroke);
+            }
+        }
+        Icon::Sphere => {
+            // Ball: outline + latitude/longitude arcs.
+            painter.circle_stroke(center, 11.0, stroke);
+            let mut latitude = Vec::new();
+            let mut longitude = Vec::new();
+            for step in 0..=24 {
+                let angle = step as f32 / 24.0 * std::f32::consts::TAU;
+                latitude.push(center + vec2(angle.cos() * 11.0, angle.sin() * 4.0));
+                longitude.push(center + vec2(angle.cos() * 4.5, angle.sin() * 11.0));
+            }
+            painter.add(egui::Shape::closed_line(latitude, stroke));
+            painter.add(egui::Shape::closed_line(longitude, stroke));
+        }
+        Icon::Plane => {
+            // Flat ground plane in perspective, with a grid cross.
+            let back_left = center + vec2(-6.0, -7.0);
+            let back_right = center + vec2(12.0, -7.0);
+            let front_right = center + vec2(6.0, 8.0);
+            let front_left = center + vec2(-12.0, 8.0);
+            painter.add(egui::Shape::closed_line(
+                vec![back_left, back_right, front_right, front_left],
+                stroke,
+            ));
+            painter.line_segment([center + vec2(3.0, -7.0), center + vec2(-3.0, 8.0)], stroke);
+            painter.line_segment([center + vec2(-9.0, 0.5), center + vec2(9.0, 0.5)], stroke);
+        }
+        Icon::Mirror => {
+            // Two triangles facing across a center mirror line.
+            painter.line_segment(
+                [center + vec2(0.0, -11.0), center + vec2(0.0, 11.0)],
+                stroke,
+            );
+            for sign in [-1.0_f32, 1.0] {
+                painter.add(egui::Shape::closed_line(
+                    vec![
+                        center + vec2(sign * 3.0, -7.0),
+                        center + vec2(sign * 11.0, 0.0),
+                        center + vec2(sign * 3.0, 7.0),
+                    ],
+                    stroke,
+                ));
+            }
+        }
+        Icon::Import | Icon::Export => {
+            // Tray with an arrow pointing in (import) or out (export).
+            let tray = vec![
+                center + vec2(-11.0, 2.0),
+                center + vec2(-11.0, 10.0),
+                center + vec2(11.0, 10.0),
+                center + vec2(11.0, 2.0),
+            ];
+            painter.add(egui::Shape::line(tray, stroke));
+            let (tail, tip) = if matches!(icon, Icon::Import) {
+                (center + vec2(0.0, -11.0), center + vec2(0.0, 4.0))
+            } else {
+                (center + vec2(0.0, 4.0), center + vec2(0.0, -11.0))
+            };
+            let dir = if matches!(icon, Icon::Import) {
+                1.0
+            } else {
+                -1.0
+            };
+            painter.line_segment([tail, tip], stroke);
+            painter.line_segment([tip, tip + vec2(-5.0, -dir * 5.0)], stroke);
+            painter.line_segment([tip, tip + vec2(5.0, -dir * 5.0)], stroke);
+        }
+        Icon::Camera => {
+            // Camera body + lens + top bump, distinct from Render.
+            painter.rect_stroke(
+                Rect::from_center_size(center + vec2(0.0, 2.0), vec2(22.0, 15.0)),
+                egui::CornerRadius::same(3),
+                stroke,
+                StrokeKind::Middle,
+            );
+            painter.line_segment(
+                [center + vec2(-5.0, -5.5), center + vec2(-3.0, -10.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + vec2(-3.0, -10.0), center + vec2(4.0, -10.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + vec2(4.0, -10.0), center + vec2(6.0, -5.5)],
+                stroke,
+            );
+            painter.circle_stroke(center + vec2(0.0, 2.0), 4.5, stroke);
+            painter.circle_filled(center + vec2(0.0, 2.0), 1.8, color);
         }
         Icon::Duplicate => {
             for offset in [vec2(-3.0, -3.0), vec2(3.0, 3.0)] {

@@ -71,7 +71,7 @@ fn scene_list(ui: &mut egui::Ui, editor: &mut Editor) {
                 editor.scene.selected = Some(id);
                 editor.revision += 1;
             }
-            let eye = if visible { "◉" } else { "○" };
+            let eye = if visible { "Hide" } else { "Show" };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let eye_button = egui::Button::new(eye).min_size(vec2(48.0, 48.0));
                 if ui.add(eye_button).clicked() {

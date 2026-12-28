@@ -30,11 +30,11 @@ pub(super) fn show(ui: &mut egui::Ui, editor: &mut Editor) {
                     }
                     ui.add_space(16.0);
                     ui.label(text(&editor.project_name).color(TEXT));
-                    let undo = egui::Button::new("↩").min_size(vec2(48.0, 48.0));
+                    let undo = egui::Button::new("Undo").min_size(vec2(48.0, 48.0));
                     if ui.add(undo).clicked() {
                         editor.undo();
                     }
-                    let redo = egui::Button::new("↪").min_size(vec2(48.0, 48.0));
+                    let redo = egui::Button::new("Redo").min_size(vec2(48.0, 48.0));
                     if ui.add(redo).clicked() {
                         editor.redo();
                     }
